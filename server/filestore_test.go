@@ -19838,3 +19838,102 @@ func TestFileStoreLogBackedFollowsWriteMode(t *testing.T) {
 		})
 	})
 }
+
+// Removing a message whose block is not in memory reads the block from disk. A store must not wait
+// for that read: an interest stream removes acknowledged messages from all over the stream, and
+// every publish waited on each such read.
+func TestFileStoreRemoveMsgReadsBlockWithoutBlockingStores(t *testing.T) {
+	fs, err := newFileStore(
+		FileStoreConfig{StoreDir: t.TempDir(), BlockSize: 1024, AsyncFlush: true},
+		StreamConfig{Name: "zzz", Subjects: []string{"foo.*"}, Storage: FileStorage})
+	require_NoError(t, err)
+	defer fs.Stop()
+
+	msg := bytes.Repeat([]byte("Z"), 64)
+	for range 95 {
+		_, _, err = fs.StoreMsg("foo.a", nil, msg, 0)
+		require_NoError(t, err)
+	}
+	// Every block but the last written out and out of memory; the last keeps room for two more
+	// messages and the removal's tombstone, so neither store needs a new block.
+	fs.mu.RLock()
+	blks := append([]*msgBlock(nil), fs.blks...)
+	lmb := fs.lmb
+	fs.mu.RUnlock()
+	require_True(t, len(blks) > 2)
+	for _, mb := range blks {
+		require_NoError(t, mb.flushPendingMsgs())
+		if mb != lmb {
+			mb.tryForceExpireCache()
+		}
+	}
+	require_True(t, lmb.blkSize()+3*fileStoreMsgSize("foo.b", nil, msg) <= 1024)
+
+	// A disk that does not answer until the test lets it.
+	dios := newDiskIOSemaphore(minConcurrentIOs)
+	block := func() {
+		for range dios.cap() {
+			dios.acquire()
+		}
+	}
+	unblock := func() {
+		for range dios.cap() {
+			dios.release()
+		}
+	}
+	block()
+	fs.mu.Lock()
+	fs.dios = dios
+	fs.mu.Unlock()
+
+	store := func() error {
+		t.Helper()
+		stored := make(chan error, 1)
+		go func() {
+			_, _, err := fs.StoreMsg("foo.b", nil, msg, 0)
+			stored <- err
+		}()
+		select {
+		case err := <-stored:
+			return err
+		case <-time.After(time.Second):
+			return errors.New("timed out")
+		}
+	}
+	// A store needs no disk: the test can only see it wait for the removal. Its write to disk,
+	// made after it returns, waits for the disk while it holds the last block, so let it finish.
+	require_NoError(t, store())
+	unblock()
+	checkFor(t, 2*time.Second, time.Millisecond, func() error {
+		if pending := lmb.pendingWriteSize(); pending > 0 || dios.waiters.Load() > 0 {
+			return fmt.Errorf("%d bytes not flushed", pending)
+		}
+		return nil
+	})
+	block()
+	release := sync.OnceFunc(unblock)
+	defer release()
+
+	removed := make(chan error, 1)
+	go func() {
+		_, err := fs.RemoveMsg(2)
+		removed <- err
+	}()
+	checkFor(t, 2*time.Second, time.Millisecond, func() error {
+		if dios.waiters.Load() == 0 {
+			return errors.New("the removal is not reading yet")
+		}
+		return nil
+	})
+	err = store()
+	release()
+	require_NoError(t, <-removed)
+	if err != nil {
+		t.Fatalf("A store waited on a removal's read of a block from disk: %v", err)
+	}
+	fs.mu.RLock()
+	require_True(t, fs.lmb == lmb)
+	fs.mu.RUnlock()
+	_, err = fs.LoadMsg(2, nil)
+	require_Error(t, err)
+}
