@@ -458,6 +458,7 @@ type consumer struct {
 	adflr             uint64             // ack delivery floor
 	asflr             uint64             // ack store floor
 	chkflr            uint64             // our check floor, interest streams only.
+	chkgen            uint64             // Counts resets: a check of an older count is discarded.
 	cisrun            atomic.Bool        // Indicates one background interest check is running.
 	cisreq            atomic.Bool        // Indicates another background interest check has been requested.
 	npc               int64              // Num Pending Count
@@ -3088,6 +3089,10 @@ func (o *consumer) resetLocalStartingSeq(seq uint64) (bool, error) {
 	o.sseq, o.dseq = seq, 1
 	o.adflr, o.asflr = o.dseq-1, o.sseq-1
 	o.ldt, o.lat = time.Time{}, time.Time{}
+	// The consumer may need messages again from seq on, so its check floor goes back with it, and
+	// a check that read its state before this reset must not raise the floor again.
+	o.chkflr = min(o.chkflr, seq)
+	o.chkgen++
 	return recalcPending, nil
 }
 
@@ -7431,6 +7436,7 @@ type interestFloor struct {
 	retry    uint64 // The check floor found so far, 0 if none yet.
 	next     uint64 // The first sequence above the ack floor that the filters match, 0 if none seen.
 	seen     uint64 // The last sequence a pass over the stream visited for this consumer.
+	gen      uint64 // The consumer's reset count when the check read its state (chkgen).
 }
 
 // interestFloor reads what an interest check needs of the consumer's state. It returns nil when
@@ -7455,6 +7461,7 @@ func (o *consumer) interestFloor(ss *StreamState) (*interestFloor, error) {
 		f.filter, f.wc = o.subjf[0].subject, o.subjf[0].hasWildcard
 	}
 	chkfloor := o.chkflr
+	f.gen = o.chkgen
 	o.mu.RUnlock()
 	f.store = mset.Store()
 
@@ -7478,7 +7485,7 @@ func (o *consumer) interestFloor(ss *StreamState) (*interestFloor, error) {
 	// We have no interest in any of the stream's messages, so our check floor is our ack floor+1.
 	if f.asflr > ss.LastSeq {
 		o.mu.Lock()
-		if f.asflr+1 > o.chkflr {
+		if f.gen == o.chkgen && f.asflr+1 > o.chkflr {
 			o.chkflr = f.asflr + 1
 		}
 		o.mu.Unlock()
@@ -7560,6 +7567,12 @@ func (f *interestFloor) finish(next uint64) {
 	}
 	o := f.o
 	o.mu.Lock()
+	// A reset since the check read the consumer's state makes the check's result stale: the
+	// consumer may need messages again that the check found it no longer needed.
+	if f.gen != o.chkgen {
+		o.mu.Unlock()
+		return
+	}
 	// Update our check floor.
 	// Check floor must never be greater than the next message we may still need to check,
 	// otherwise subsequent calls to this function would skip work.
