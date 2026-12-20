@@ -11441,6 +11441,244 @@ func TestJetStreamClusterApplyDeleteRangeOpIdempotent(t *testing.T) {
 	require_Equal(t, after.LastSeq, 2500)
 }
 
+// A consumer that drains an interest stream acknowledges messages in order, and the stream leader
+// proposes a delete for each, so every replica applies runs of consecutive deletes, many of them
+// in one block. An interest walk meanwhile reads blocks under the store's read lock. The apply must
+// not wait for that lock once per message.
+func TestJetStreamClusterApplyDeleteRunDoesNotWaitForTheStoreOncePerMessage(t *testing.T) {
+	const numMsgs = 1000
+	c := createJetStreamClusterExplicit(t, "R3S", 3)
+	defer c.shutdown()
+	nc, js := jsClientConnect(t, c.randomServer())
+	defer nc.Close()
+
+	_, err := js.AddStream(&nats.StreamConfig{Name: "TEST", Subjects: []string{"foo"}, Replicas: 3})
+	require_NoError(t, err)
+	for range numMsgs {
+		_, err = js.PublishAsync("foo", nil)
+		require_NoError(t, err)
+	}
+	select {
+	case <-js.PublishAsyncComplete():
+	case <-time.After(10 * time.Second):
+		t.Fatalf("Did not receive completion signal")
+	}
+
+	sl := c.streamLeader(globalAccountName, "TEST")
+	mset, err := sl.globalAccount().lookupStream("TEST")
+	require_NoError(t, err)
+	fs := mset.store.(*fileStore)
+
+	entries := make([]*Entry, 0, numMsgs)
+	for seq := uint64(1); seq <= numMsgs; seq++ {
+		md := streamMsgDelete{Seq: seq, NoErase: true, Stream: "TEST"}
+		entries = append(entries, newEntry(EntryNormal, encodeMsgDelete(&md)))
+	}
+	ce := newCommittedEntry(2, entries)
+
+	// A reader that holds the store's read lock 1 ms at a time, as a walk does across its block
+	// loads.
+	done := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-done:
+				return
+			default:
+			}
+			fs.mu.RLock()
+			time.Sleep(time.Millisecond)
+			fs.mu.RUnlock()
+		}
+	}()
+	start := time.Now()
+	_, err = sl.getJetStream().applyStreamEntries(mset, mset.raftNode(), ce, false, &batchApply{})
+	elapsed := time.Since(start)
+	close(done)
+	wg.Wait()
+	require_NoError(t, err)
+
+	var state StreamState
+	mset.store.FastState(&state)
+	require_Equal(t, state.Msgs, 0)
+	t.Logf("Applied %d deletes in %v beside a 1 ms reader", numMsgs, elapsed.Round(time.Millisecond))
+	require_LessThan(t, elapsed, 200*time.Millisecond)
+}
+
+// Each delete entry of a committed batch gets the result, the response and the state it gets when
+// the entries are applied one at a time, in log order: a delete of a message already gone, of
+// sequence 0, below the first sequence and past the last, a duplicate, a store between deletes and
+// an erase among them.
+func TestJetStreamClusterApplyDeleteEntriesKeepEachResultInLogOrder(t *testing.T) {
+	for _, storage := range []nats.StorageType{nats.FileStorage, nats.MemoryStorage} {
+		t.Run(storage.String(), func(t *testing.T) {
+			c := createJetStreamClusterExplicit(t, "R3S", 3)
+			defer c.shutdown()
+			nc, js := jsClientConnect(t, c.randomServer())
+			defer nc.Close()
+
+			_, err := js.AddStream(&nats.StreamConfig{Name: "TEST", Subjects: []string{"foo.*"}, Replicas: 3, Storage: storage})
+			require_NoError(t, err)
+			// Sequences 1-10: foo.a on odd sequences, foo.b on even.
+			for seq := 1; seq <= 10; seq++ {
+				subj := "foo.b"
+				if seq%2 == 1 {
+					subj = "foo.a"
+				}
+				_, err = js.Publish(subj, nil)
+				require_NoError(t, err)
+			}
+			sl := c.streamLeader(globalAccountName, "TEST")
+			mset, err := sl.globalAccount().lookupStream("TEST")
+			require_NoError(t, err)
+			// Sequence 2 is gone already, so its delete finds an interior gap.
+			removed, err := mset.removeMsg(2)
+			require_NoError(t, err)
+			require_True(t, removed)
+
+			// The leader answers each client delete on the system account.
+			snc, err := nats.Connect(sl.ClientURL(), nats.UserInfo("admin", "s3cr3t!"))
+			require_NoError(t, err)
+			defer snc.Close()
+			replies, err := snc.SubscribeSync("rep.*")
+			require_NoError(t, err)
+			require_NoError(t, snc.Flush())
+
+			ci := &ClientInfo{Account: globalAccountName}
+			del := func(n int, seq uint64, noErase bool) *Entry {
+				md := streamMsgDelete{Client: ci, Stream: "TEST", Seq: seq, NoErase: noErase, Subject: "$JS.API.STREAM.MSG.DELETE.TEST", Reply: fmt.Sprintf("rep.%d", n)}
+				return newEntry(EntryNormal, encodeMsgDelete(&md))
+			}
+			entries := []*Entry{
+				del(1, 2, true),  // the gap: no such message
+				del(2, 1, true),  // the first message, so the first sequence moves past the gap
+				del(3, 1, true),  // a duplicate: now below the first sequence
+				del(4, 0, true),  // sequence 0
+				del(5, 99, true), // past the last sequence
+				newEntry(EntryNormal, encodeStreamMsg("foo.c", _EMPTY_, nil, nil, 10, time.Now().UnixNano(), false)),
+				del(6, 11, true), // the message just stored
+				del(7, 4, false), // an erase
+				del(8, 4, true),  // the erased message again
+				del(9, 6, true),
+			}
+			// The answers when each entry is applied alone, in order. A memory store reports a
+			// sequence it does not hold as not removed, with no error.
+			type answer struct {
+				Success     bool
+				Code        uint16
+				Description string
+			}
+			fail := func(e *ApiError) answer { return answer{false, e.ErrCode, e.Description} }
+			ok := answer{Success: true}
+			want := []answer{
+				fail(NewJSSequenceNotFoundError(2)),
+				ok,
+				fail(NewJSStreamMsgDeleteFailedError(ErrStoreMsgNotFound)),
+				fail(NewJSStreamMsgDeleteFailedError(ErrStoreMsgNotFound)),
+				fail(NewJSStreamMsgDeleteFailedError(ErrStoreEOF)),
+				ok,
+				ok,
+				fail(NewJSSequenceNotFoundError(4)),
+				ok,
+			}
+			if storage == nats.MemoryStorage {
+				want[2] = fail(NewJSSequenceNotFoundError(1))
+				want[3] = fail(NewJSSequenceNotFoundError(0))
+				want[4] = fail(NewJSSequenceNotFoundError(99))
+			}
+			_, err = sl.getJetStream().applyStreamEntries(mset, mset.raftNode(), newCommittedEntry(2, entries), false, &batchApply{})
+			require_NoError(t, err)
+
+			for i, w := range want {
+				m, err := replies.NextMsg(2 * time.Second)
+				require_NoError(t, err)
+				require_Equal(t, m.Subject, fmt.Sprintf("rep.%d", i+1))
+				var resp JSApiMsgDeleteResponse
+				require_NoError(t, json.Unmarshal(m.Data, &resp))
+				got := answer{Success: resp.Success}
+				if resp.Error != nil {
+					got.Code, got.Description = resp.Error.ErrCode, resp.Error.Description
+				}
+				if got != w {
+					t.Fatalf("delete %d answered %+v, want %+v: %s", i+1, got, w, m.Data)
+				}
+			}
+
+			var state StreamState
+			mset.store.FastState(&state)
+			require_Equal(t, state.FirstSeq, 3)
+			require_Equal(t, state.LastSeq, 11)
+			require_Equal(t, state.Msgs, 6) // 3, 5, 7, 8, 9, 10
+			subjects := mset.store.SubjectsTotals("foo.*")
+			require_Equal(t, subjects["foo.a"], 4) // 3, 5, 7, 9
+			require_Equal(t, subjects["foo.b"], 2) // 8, 10
+			require_Equal(t, subjects["foo.c"], 0)
+			require_Equal(t, mset.lastSeq(), 11)
+		})
+	}
+}
+
+// A consumer that acknowledges a backlog of an interest stream at once makes the leader propose a
+// delete for every message, and the replicas apply them in runs. A follower restarted while they
+// apply must end with the same messages as the others.
+func TestJetStreamClusterDeleteRunsConvergeAcrossAFollowerRestart(t *testing.T) {
+	const numMsgs = 20_000
+	c := createJetStreamClusterExplicit(t, "R3S", 3)
+	defer c.shutdown()
+	nc, js := jsClientConnect(t, c.randomServer())
+	defer nc.Close()
+
+	_, err := js.AddStream(&nats.StreamConfig{Name: "TEST", Subjects: []string{"foo.*"}, Replicas: 3, Retention: nats.InterestPolicy})
+	require_NoError(t, err)
+	_, err = js.AddConsumer("TEST", &nats.ConsumerConfig{Durable: "C", AckPolicy: nats.AckAllPolicy, MaxAckPending: -1})
+	require_NoError(t, err)
+	for i := range numMsgs {
+		_, err = js.PublishAsync(fmt.Sprintf("foo.%d", i%7), nil)
+		require_NoError(t, err)
+		if (i+1)%1000 == 0 {
+			select {
+			case <-js.PublishAsyncComplete():
+			case <-time.After(30 * time.Second):
+				t.Fatalf("Did not receive completion signal")
+			}
+		}
+	}
+
+	sub, err := js.PullSubscribe("foo.*", "C", nats.Bind("TEST", "C"))
+	require_NoError(t, err)
+	var last *nats.Msg
+	for fetched := 0; fetched < numMsgs-1; {
+		msgs, err := sub.Fetch(min(1000, numMsgs-1-fetched), nats.MaxWait(5*time.Second))
+		require_NoError(t, err)
+		fetched += len(msgs)
+		last = msgs[len(msgs)-1]
+	}
+	// All but the last message go at once, and a follower restarts while the replicas remove them.
+	require_NoError(t, last.AckSync())
+	rs := c.randomNonStreamLeader(globalAccountName, "TEST")
+	rs.Shutdown()
+	rs.WaitForShutdown()
+	c.waitOnStreamCurrent(c.restartServer(rs), globalAccountName, "TEST")
+
+	checkFor(t, 30*time.Second, 250*time.Millisecond, func() error {
+		for _, s := range c.servers {
+			mset, err := s.globalAccount().lookupStream("TEST")
+			if err != nil {
+				return err
+			}
+			var state StreamState
+			mset.store.FastState(&state)
+			if state.Msgs != 1 {
+				return fmt.Errorf("%s holds %d messages, want 1", s.Name(), state.Msgs)
+			}
+		}
+		return checkState(t, c, globalAccountName, "TEST")
+	})
+}
+
 func TestJetStreamClusterMirrorSkipMsgsPropagatesProposeFailure(t *testing.T) {
 	c := createJetStreamClusterExplicit(t, "R3S", 3)
 	defer c.shutdown()

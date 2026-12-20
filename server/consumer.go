@@ -459,8 +459,6 @@ type consumer struct {
 	asflr             uint64             // ack store floor
 	chkflr            uint64             // our check floor, interest streams only.
 	chkgen            uint64             // Counts resets: a check of an older count is discarded.
-	cisrun            atomic.Bool        // Indicates one background interest check is running.
-	cisreq            atomic.Bool        // Indicates another background interest check has been requested.
 	npc               int64              // Num Pending Count
 	npf               uint64             // Num Pending Floor Sequence
 	dsubj             string
@@ -7582,30 +7580,14 @@ func (f *interestFloor) finish(next uint64) {
 	o.mu.Unlock()
 }
 
-// If we are a consumer of an interest or workqueue policy stream, process that state and make sure consistent.
-// It runs checkStateForInterestStream in its own go routine, so a leader change, a reset or an
-// apply does not wait for a walk of the stream. A request that arrives while a walk runs is
-// queued, so the state it was made for is always checked: at most one more pass runs, and none is
-// lost.
+// checkStateForInterestStreamInBackground asks for a check of the interest in the stream's
+// messages after this consumer's leader change, reset or snapshot apply. The stream's queued walk
+// makes it, in its own go routine, so the caller does not wait for a walk of the stream. One pass
+// of that walk covers every consumer (checkInterestFloors), so a request from each of a stream's
+// consumers at once, as a restarted server makes, reads the stream once between them, and a
+// request that arrives while a pass runs gets one more pass, so none is lost.
 func (o *consumer) checkStateForInterestStreamInBackground(mset *stream) {
-	o.cisreq.Store(true)
-	if !o.cisrun.CompareAndSwap(false, true) {
-		return
-	}
-	go func() {
-		for {
-			// Clear before reading the state, so a request made during this pass queues another.
-			o.cisreq.Store(false)
-			var ss StreamState
-			mset.Store().FastState(&ss)
-			o.checkStateForInterestStream(&ss)
-			o.cisrun.Store(false)
-			// Take it again for a queued request, unless another go routine already has.
-			if !o.cisreq.Load() || !o.cisrun.CompareAndSwap(false, true) {
-				return
-			}
-		}
-	}()
+	mset.requestInterestWalkInBackground(interestWalkState)
 }
 
 // If we are a consumer of an interest or workqueue policy stream, process that state and make sure consistent.

@@ -4953,6 +4953,15 @@ func (js *jetStream) monitorStream(mset *stream, sa *streamAssignment, sendSnaps
 			} else {
 				stopMigrationMonitoring()
 			}
+			// An update can change the retention in place. The assignment holds the new config
+			// before the stream applies it, so it decides whether the periodic check runs.
+			if interest := sa != nil && sa.Config != nil && sa.Config.Retention != LimitsPolicy; interest && cist == nil {
+				cist = time.NewTicker(checkInterestInterval)
+				cistc = cist.C
+			} else if !interest && cist != nil {
+				cist.Stop()
+				cist, cistc = nil, nil
+			}
 		case <-posCh:
 			var update bool
 			resps := posQ.pop()
@@ -5757,7 +5766,12 @@ func isControlHdr(hdr []byte) bool {
 // Apply our stream entries.
 // Return maximum allowed applied value, if currently inside a batch, zero otherwise.
 func (js *jetStream) applyStreamEntries(mset *stream, n RaftNode, ce *CommittedEntry, isRecovering bool, batch *batchApply) (uint64, error) {
+	// next is the index of the first entry not yet applied, past a run of deletes applied together.
+	var next int
 	for i, e := range ce.Entries {
+		if i < next {
+			continue
+		}
 		// Ignore if lower-level catchup is started.
 		// We don't need to optimize during this, all entries are handled as normal.
 		if e.Type == EntryCatchup {
@@ -6000,49 +6014,32 @@ func (js *jetStream) applyStreamEntries(mset *stream, n RaftNode, ce *CommittedE
 					}
 					return 0, err
 				}
-				s := js.server()
-
-				var removed bool
-				if md.NoErase {
-					removed, err = mset.removeMsg(md.Seq)
-				} else {
-					removed, err = mset.eraseMsg(md.Seq)
-				}
-				// Only respond for deletes that originated from a client request.
-				isClientReq := md.Client != nil
-
-				var isLeader bool
-				if node := mset.raftNode(); node != nil && node.Leader() {
-					isLeader = true
-				}
-
-				if err == ErrStoreEOF {
-					if isClientReq && isLeader && !isRecovering {
-						var resp = JSApiMsgDeleteResponse{ApiResponse: ApiResponse{Type: JSApiMsgDeleteResponseType}}
-						resp.Error = NewJSStreamMsgDeleteFailedError(err, Unless(err))
-						s.sendAPIErrResponse(md.Client, mset.account(), md.Subject, md.Reply, _EMPTY_, s.jsonResponse(resp))
-					}
+				if !md.NoErase {
+					removed, err := mset.eraseMsg(md.Seq)
+					js.applyMsgDeleteResult(mset, md, removed, err, isRecovering)
 					continue
 				}
-
-				if err != nil && !isRecovering {
-					s.Debugf("JetStream cluster failed to delete stream msg %d from '%s > %s': %v",
-						md.Seq, md.Client.serviceAccount(), md.Stream, err)
-				}
-
-				if isClientReq && isLeader && !isRecovering {
-					var resp = JSApiMsgDeleteResponse{ApiResponse: ApiResponse{Type: JSApiMsgDeleteResponseType}}
-					if err != nil {
-						resp.Error = NewJSStreamMsgDeleteFailedError(err, Unless(err))
-						s.sendAPIErrResponse(md.Client, mset.account(), md.Subject, md.Reply, _EMPTY_, s.jsonResponse(resp))
-					} else if !removed {
-						resp.Error = NewJSSequenceNotFoundError(md.Seq)
-						s.sendAPIErrResponse(md.Client, mset.account(), md.Subject, md.Reply, _EMPTY_, s.jsonResponse(resp))
-					} else {
-						resp.Success = true
-						s.sendAPIResponse(md.Client, mset.account(), md.Subject, md.Reply, _EMPTY_, s.jsonResponse(resp))
+				// The delete entries that follow this one in the batch, up to the next entry of any
+				// other kind, an erase or one that does not decode, are removed with it, in log order.
+				mds := []*streamMsgDelete{md}
+				for _, ne := range ce.Entries[i+1:] {
+					if ne.Type != EntryNormal || len(ne.Data) == 0 || entryOp(ne.Data[0]) != deleteMsgOp {
+						break
 					}
+					nmd, err := decodeMsgDelete(ne.Data[1:])
+					if err != nil || !nmd.NoErase {
+						break
+					}
+					mds = append(mds, nmd)
 				}
+				seqs := make([]uint64, len(mds))
+				for k, md := range mds {
+					seqs[k] = md.Seq
+				}
+				for k, r := range mset.removeMsgs(seqs) {
+					js.applyMsgDeleteResult(mset, mds[k], r.removed, r.err, isRecovering)
+				}
+				next = i + len(mds)
 			case purgeStreamOp:
 				sp, err := decodeStreamPurge(buf[1:])
 				if err != nil {
@@ -6152,6 +6149,47 @@ func (js *jetStream) applyStreamEntries(mset *stream, n RaftNode, ce *CommittedE
 		return maxApplied, nil
 	}
 	return 0, nil
+}
+
+// applyMsgDeleteResult logs the result of one applied delete entry and, on the stream leader,
+// answers the client that asked for it.
+func (js *jetStream) applyMsgDeleteResult(mset *stream, md *streamMsgDelete, removed bool, err error, isRecovering bool) {
+	s := js.server()
+	// Only respond for deletes that originated from a client request.
+	isClientReq := md.Client != nil
+
+	var isLeader bool
+	if node := mset.raftNode(); node != nil && node.Leader() {
+		isLeader = true
+	}
+
+	if err == ErrStoreEOF {
+		if isClientReq && isLeader && !isRecovering {
+			var resp = JSApiMsgDeleteResponse{ApiResponse: ApiResponse{Type: JSApiMsgDeleteResponseType}}
+			resp.Error = NewJSStreamMsgDeleteFailedError(err, Unless(err))
+			s.sendAPIErrResponse(md.Client, mset.account(), md.Subject, md.Reply, _EMPTY_, s.jsonResponse(resp))
+		}
+		return
+	}
+
+	if err != nil && !isRecovering {
+		s.Debugf("JetStream cluster failed to delete stream msg %d from '%s > %s': %v",
+			md.Seq, md.Client.serviceAccount(), md.Stream, err)
+	}
+
+	if isClientReq && isLeader && !isRecovering {
+		var resp = JSApiMsgDeleteResponse{ApiResponse: ApiResponse{Type: JSApiMsgDeleteResponseType}}
+		if err != nil {
+			resp.Error = NewJSStreamMsgDeleteFailedError(err, Unless(err))
+			s.sendAPIErrResponse(md.Client, mset.account(), md.Subject, md.Reply, _EMPTY_, s.jsonResponse(resp))
+		} else if !removed {
+			resp.Error = NewJSSequenceNotFoundError(md.Seq)
+			s.sendAPIErrResponse(md.Client, mset.account(), md.Subject, md.Reply, _EMPTY_, s.jsonResponse(resp))
+		} else {
+			resp.Success = true
+			s.sendAPIResponse(md.Client, mset.account(), md.Subject, md.Reply, _EMPTY_, s.jsonResponse(resp))
+		}
+	}
 }
 
 // skipBatchIfRecovering returns whether the batched message can be skipped because the batch was already fully applied.
@@ -14125,6 +14163,13 @@ var (
 
 // Process a stream snapshot.
 func (mset *stream) processSnapshot(snap *StreamReplicatedState, index uint64) (e error) {
+	mqch := mset.monitorQuitC()
+	select {
+	case <-mqch:
+		return errCatchupStreamStopped
+	default:
+	}
+
 	// Adopt the leader's sourcing state, we can't always derive it locally.
 	mset.store.ApplySourcesState(snap.Sources)
 
@@ -14146,6 +14191,7 @@ func (mset *stream) processSnapshot(snap *StreamReplicatedState, index uint64) (
 	s, js, subject, n, st := mset.srv, mset.js, mset.sa.Sync, mset.node, mset.cfg.Storage
 	qname := fmt.Sprintf("[ACC:%s] stream '%s' snapshot", mset.acc.Name, mset.cfg.Name)
 	mset.mu.Unlock()
+	qch := n.QuitC()
 
 	// Always try to resume applies, we might be paused already if we timed out of processing the snapshot previously.
 	defer func() {
@@ -14255,7 +14301,17 @@ RETRY:
 		// We wait a bit to check if a leader has come online in the meantime, if so we can continue.
 		var canContinue bool
 		if numRetries == 0 {
-			time.Sleep(startInterval)
+			timer := time.NewTimer(startInterval)
+			defer timer.Stop()
+			select {
+			case <-mqch:
+				return errCatchupStreamStopped
+			case <-s.quitCh:
+				return ErrServerNotRunning
+			case <-qch:
+				return errCatchupStreamStopped
+			case <-timer.C:
+			}
 			canContinue = !n.Leaderless()
 		}
 		if !canContinue {
@@ -14280,7 +14336,15 @@ RETRY:
 	}
 
 	// Block here if we have too many requests in flight.
-	<-s.syncOutSem
+	select {
+	case <-mqch:
+		return errCatchupStreamStopped
+	case <-s.quitCh:
+		return ErrServerNotRunning
+	case <-qch:
+		return errCatchupStreamStopped
+	case <-s.syncOutSem:
+	}
 	releaseSem = true
 
 	// We may have been blocked for a bit, so the reset needs to ensure that we
@@ -14346,13 +14410,19 @@ RETRY:
 	sreq = nil
 
 	// Run our own select loop here.
-	for qch := n.QuitC(); ; {
+	for {
 		select {
 		case <-msgsQ.ch:
 			notActive.Reset(activityInterval)
 
 			mrecs := msgsQ.pop()
 			for _, mrec := range mrecs {
+				select {
+				case <-mqch:
+					msgsQ.recycle(&mrecs)
+					return notifyLeaderStopCatchup(lastReply, errCatchupStreamStopped)
+				default:
+				}
 				msg := mrec.msg
 				if mrec.reply != _EMPTY_ {
 					lastReply = mrec.reply
@@ -14384,6 +14454,8 @@ RETRY:
 						select {
 						case <-s.quitCh:
 							return notifyLeaderStopCatchup(lastReply, ErrServerNotRunning)
+						case <-mqch:
+							return notifyLeaderStopCatchup(lastReply, errCatchupStreamStopped)
 						case <-qch:
 							return notifyLeaderStopCatchup(lastReply, errCatchupStreamStopped)
 						case <-time.After(minRetryWait - elapsed):
@@ -14428,6 +14500,8 @@ RETRY:
 						select {
 						case <-s.quitCh:
 							return ErrServerNotRunning
+						case <-mqch:
+							return notifyLeaderStopCatchup(lastReply, errCatchupStreamStopped)
 						case <-qch:
 							return errCatchupStreamStopped
 						case <-time.After(minRetryWait - elapsed):
@@ -14453,6 +14527,8 @@ RETRY:
 			goto RETRY
 		case <-s.quitCh:
 			return notifyLeaderStopCatchup(lastReply, ErrServerNotRunning)
+		case <-mqch:
+			return notifyLeaderStopCatchup(lastReply, errCatchupStreamStopped)
 		case <-qch:
 			return notifyLeaderStopCatchup(lastReply, errCatchupStreamStopped)
 		}
