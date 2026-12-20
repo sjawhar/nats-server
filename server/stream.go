@@ -9108,9 +9108,23 @@ const (
 // routine when no other walk is running, so a caller that waits for its pass still gets one.
 func (mset *stream) requestInterestWalk(kind int) {
 	mset.cisreq[kind].Store(true)
-	if !mset.cisrun.CompareAndSwap(false, true) {
-		return
+	if mset.cisrun.CompareAndSwap(false, true) {
+		mset.runInterestWalks()
 	}
+}
+
+// requestInterestWalkInBackground is requestInterestWalk for a caller that must not wait for a
+// walk: it starts the walk in its own go routine, and only when no walk runs to take the request.
+func (mset *stream) requestInterestWalkInBackground(kind int) {
+	mset.cisreq[kind].Store(true)
+	if mset.cisrun.CompareAndSwap(false, true) {
+		go mset.runInterestWalks()
+	}
+}
+
+// runInterestWalks makes a pass for each queued request until none is left. The caller holds
+// the walk's guard, cisrun.
+func (mset *stream) runInterestWalks() {
 	for {
 		var ran bool
 		for k := range mset.cisreq {
@@ -9166,8 +9180,12 @@ func (mset *stream) checkInterestState() {
 // between its read of the consumers' check floors and its Compact.
 var testInterestWalkBeforeCompact atomic.Pointer[func(mset *stream)]
 
-// walkInterestState is one pass of checkInterestState, made by requestInterestWalk.
+// walkInterestState is one pass of checkInterestState, made by requestInterestWalk. A consumer's
+// request can arrive for a stream of limits retention, which has nothing to check.
 func (mset *stream) walkInterestState() {
+	if !mset.isInterestRetention() {
+		return
+	}
 	store := mset.Store()
 	var ss StreamState
 	store.FastState(&ss)

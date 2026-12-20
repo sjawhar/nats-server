@@ -15767,7 +15767,7 @@ func TestJetStreamInterestCheckRequestsDuringWalk(t *testing.T) {
 			_, _, err = o.resetStartingSeq(2, _EMPTY_, false, false)
 			require_NoError(t, err)
 			checkFor(t, 5*time.Second, 10*time.Millisecond, func() error {
-				if o.cisrun.Load() {
+				if mset.cisrun.Load() || mset.interestWalkRequested() {
 					return errors.New("initial check still running")
 				}
 				return nil
@@ -15819,7 +15819,7 @@ func TestJetStreamInterestCheckRequestsDuringWalk(t *testing.T) {
 
 			checkFor(t, 5*time.Second, 10*time.Millisecond, func() error {
 				if scenario == "Burst" {
-					if o.cisrun.Load() || counter.calls.Load() < 2 {
+					if mset.cisrun.Load() || mset.interestWalkRequested() || counter.calls.Load() < 2 {
 						return fmt.Errorf("check still running or %d state reads", counter.calls.Load())
 					}
 					return nil
