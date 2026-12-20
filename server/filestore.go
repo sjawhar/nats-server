@@ -6419,6 +6419,21 @@ func (fs *fileStore) removeMsg(seq uint64, secure, viaLimits, needFSLock bool) (
 		}
 	}
 
+	// A block not in memory is read from disk to remove a message from it. Read it before taking
+	// the store's write lock, which every store and load waits on: an interest stream removes
+	// acknowledged messages from all over the stream, and each such read stopped its publishes.
+	var loaded *msgBlock
+	if needFSLock {
+		if loaded = fs.loadBlockForRemove(seq); loaded != nil {
+			// Drop the cache once done with it, as a removal that reads the block itself does.
+			defer func() {
+				loaded.mu.Lock()
+				loaded.finishedWithCache()
+				loaded.mu.Unlock()
+			}()
+		}
+	}
+
 	fsLock()
 	defer fsUnlock()
 
@@ -6444,6 +6459,38 @@ func (fs *fileStore) removeMsg(seq uint64, secure, viaLimits, needFSLock bool) (
 	}
 
 	return fs.removeMsgFromBlock(mb, seq, secure, viaLimits)
+}
+
+// loadBlockForRemove brings into memory the cache of the block holding seq, when it holds that
+// message, without the store's write lock: it reads the block from disk, or revives a weakly held
+// cache. It returns the block when the block had no cache before, so the caller drops the cache
+// once done with it, as removeMsgFromBlock does when it loads the cache itself.
+func (fs *fileStore) loadBlockForRemove(seq uint64) *msgBlock {
+	fs.mu.RLock()
+	mb := fs.selectMsgBlock(seq)
+	fs.mu.RUnlock()
+	if mb == nil {
+		return nil
+	}
+	mb.mu.Lock()
+	defer mb.mu.Unlock()
+	if mb.closed || seq < atomic.LoadUint64(&mb.first.seq) || mb.dmap.Exists(seq) {
+		return nil
+	}
+	needsCleanup := mb.cache == nil
+	if mb.cacheNotLoaded() {
+		// On an error the removal loads the cache again under the store's lock and returns that error.
+		if err := mb.loadMsgsWithLock(); err != nil {
+			if needsCleanup {
+				mb.finishedWithCache()
+			}
+			return nil
+		}
+	}
+	if needsCleanup {
+		return mb
+	}
+	return nil
 }
 
 // Remove a message from the given block, optionally rewriting the mb file.
