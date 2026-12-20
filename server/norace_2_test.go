@@ -3826,6 +3826,117 @@ func TestNoRaceJetStreamInterestSwitchReadsTheStreamOnce(t *testing.T) {
 	require_LessThan(t, loads, 3*numBlocks)
 }
 
+// A stream leader change and a switch to interest retention check the interest in every stored
+// message, which can mean reading the whole stream from disk. Publishes must not wait for that.
+func TestNoRaceJetStreamClusterInterestCheckDoesNotStallPublishes(t *testing.T) {
+	const numMsgs = 30
+	test := func(t *testing.T, retention nats.RetentionPolicy, change func(t *testing.T, c *cluster, js nats.JetStreamContext)) {
+		c := createJetStreamClusterExplicit(t, "R3S", 3)
+		defer c.shutdown()
+
+		nc, js := jsClientConnect(t, c.randomServer())
+		defer nc.Close()
+
+		_, err := js.AddStream(&nats.StreamConfig{Name: "TEST", Subjects: []string{"foo.*"}, Retention: retention, Replicas: 3})
+		require_NoError(t, err)
+		// KEEP keeps every message, so the check acknowledges them without removing them.
+		_, err = js.AddConsumer("TEST", &nats.ConsumerConfig{Durable: "KEEP", FilterSubject: "foo.*", AckPolicy: nats.AckExplicitPolicy})
+		require_NoError(t, err)
+		// A acknowledges every message, so on every replica the check walks all of them for it.
+		_, err = js.AddConsumer("TEST", &nats.ConsumerConfig{Durable: "A", FilterSubject: "foo.a", AckPolicy: nats.AckExplicitPolicy})
+		require_NoError(t, err)
+		for range numMsgs {
+			_, err = js.Publish("foo.a", nil)
+			require_NoError(t, err)
+		}
+		sub, err := js.PullSubscribe("foo.a", "A", nats.BindStream("TEST"))
+		require_NoError(t, err)
+		msgs, err := sub.Fetch(numMsgs)
+		require_NoError(t, err)
+		require_Len(t, len(msgs), numMsgs)
+		for _, m := range msgs {
+			require_NoError(t, m.AckSync())
+		}
+		require_NoError(t, sub.Unsubscribe())
+		var as []*consumer
+		checkFor(t, 5*time.Second, 50*time.Millisecond, func() error {
+			as = as[:0]
+			for _, s := range c.servers {
+				mset, err := s.globalAccount().lookupStream("TEST")
+				if err != nil {
+					return err
+				}
+				o := mset.lookupConsumer("A")
+				if o == nil {
+					return errors.New("no consumer A yet")
+				}
+				state, err := o.store.State()
+				if err != nil {
+					return err
+				}
+				if state.AckFloor.Stream != numMsgs {
+					return fmt.Errorf("replica's ack floor at %d", state.AckFloor.Stream)
+				}
+				as = append(as, o)
+			}
+			return nil
+		})
+
+		// Each replica's check starts from the first message, as after a restart, and stops at
+		// A's state, held as if the check were reading the stream slowly. Publishing on foo.b
+		// needs nothing of A.
+		for _, o := range as {
+			o.mu.Lock()
+			o.chkflr = 0
+			o.mu.Unlock()
+			o.store.(*consumerFileStore).mu.Lock()
+		}
+		release := sync.OnceFunc(func() {
+			for _, o := range as {
+				o.store.(*consumerFileStore).mu.Unlock()
+			}
+		})
+		defer release()
+
+		change(t, c, js)
+
+		start := time.Now()
+		pa, err := js.Publish("foo.b", nil, nats.AckWait(2*time.Second))
+		elapsed := time.Since(start)
+		release()
+		if err != nil {
+			t.Fatalf("Publish waited for the interest check: %v", err)
+		}
+		require_Equal(t, pa.Sequence, numMsgs+1)
+		t.Logf("Publish acknowledged in %v while the check was held", elapsed)
+	}
+
+	t.Run("StreamLeaderChange", func(t *testing.T) {
+		test(t, nats.InterestPolicy, func(t *testing.T, c *cluster, js nats.JetStreamContext) {
+			sl := c.streamLeader(globalAccountName, "TEST")
+			nc, _ := jsClientConnect(t, sl)
+			defer nc.Close()
+			_, err := nc.Request(fmt.Sprintf(JSApiStreamLeaderStepDownT, "TEST"), nil, 2*time.Second)
+			require_NoError(t, err)
+			checkFor(t, 5*time.Second, 50*time.Millisecond, func() error {
+				if nl := c.streamLeader(globalAccountName, "TEST"); nl == nil || nl == sl {
+					return errors.New("no new stream leader yet")
+				}
+				return nil
+			})
+		})
+	})
+
+	t.Run("RetentionSwitch", func(t *testing.T) {
+		test(t, nats.LimitsPolicy, func(t *testing.T, c *cluster, js nats.JetStreamContext) {
+			_, err := js.UpdateStream(&nats.StreamConfig{Name: "TEST", Subjects: []string{"foo.*"}, Retention: nats.InterestPolicy, Replicas: 3}, nats.MaxWait(2*time.Second))
+			if err != nil {
+				t.Fatalf("The stream update waited for the interest check: %v", err)
+			}
+		})
+	})
+}
+
 func TestNoRaceFileStorePurgeExAsyncTombstones(t *testing.T) {
 	fs, err := newFileStore(
 		FileStoreConfig{StoreDir: t.TempDir()},
