@@ -16,6 +16,7 @@ package server
 import (
 	"archive/tar"
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -3050,11 +3051,11 @@ func (mset *stream) updateWithAdvisory(config *StreamConfig, sendAdvisory bool, 
 			c.mu.Lock()
 			c.retention = cfg.Retention
 			c.mu.Unlock()
-			if c.retention == InterestPolicy {
-				// If we're switching to interest, force a check of the
-				// interest of existing stream messages.
-				c.checkStateForInterestStream(&ss)
-			}
+		}
+		// If we're switching to interest, force a check of the interest of existing stream
+		// messages, in one pass for all consumers.
+		if cfg.Retention == InterestPolicy {
+			mset.checkInterestFloors(&ss)
 		}
 		mset.mu.Lock()
 	}
@@ -9108,8 +9109,8 @@ func (mset *stream) checkInterestState() {
 	mset.store.FastState(&ss)
 
 	asflr := uint64(math.MaxUint64)
+	mset.checkInterestFloors(&ss)
 	for _, o := range mset.getConsumers() {
-		o.checkStateForInterestStream(&ss)
 		o.mu.RLock()
 		chkflr := o.chkflr
 		o.mu.RUnlock()
@@ -9125,6 +9126,140 @@ func (mset *stream) checkInterestState() {
 	if rp == InterestPolicy && asflr != math.MaxUint64 && asflr > 0 {
 		mset.store.Compact(min(asflr, ss.LastSeq+1))
 	}
+}
+
+// checkInterestFloors does what checkStateForInterestStream does for each consumer, in one pass over
+// the stored messages for all of them. Each consumer's own walk reads the blocks that hold its
+// messages, and with many consumers a block has left the cache before the next walk reaches it, so
+// the walks read the stream once for each consumer. It returns the consumers whose ack floor is
+// past the stream's last sequence. It stops early when the stream stops.
+func (mset *stream) checkInterestFloors(ss *StreamState) (ahead []*consumer) {
+	var floors []*interestFloor
+	byConsumer := make(map[*consumer]*interestFloor)
+	// The pass covers each consumer's walk: from the lowest first sequence to the highest
+	// delivered floor, over the messages any of those walks would load.
+	lo, hi := uint64(math.MaxUint64), uint64(0)
+	union, all := gsl.NewSublist[struct{}](), false
+	for _, o := range mset.getConsumers() {
+		f, err := o.interestFloor(ss)
+		if err == errAckFloorHigherThanLastSeq {
+			ahead = append(ahead, o)
+		}
+		if f == nil {
+			continue
+		}
+		f.idx = len(floors)
+		floors = append(floors, f)
+		byConsumer[o] = f
+		if !f.walks() {
+			continue
+		}
+		lo, hi = min(lo, f.fseq), max(hi, f.dflr)
+		if len(f.subjects) == 0 {
+			all = true
+		}
+		for _, subj := range f.subjects {
+			union.Insert(subj, struct{}{})
+		}
+	}
+
+	var smv StoreMsg
+	var matched []*interestFloor
+	reachedEnd := false
+	for seq := lo; seq <= hi; seq++ {
+		if mset.closed.Load() {
+			return ahead
+		}
+		var sm *StoreMsg
+		var nseq uint64
+		var err error
+		if all {
+			sm, nseq, err = mset.store.LoadNextMsg(fwcs, true, seq, &smv)
+		} else {
+			sm, nseq, err = mset.store.LoadNextMsgMulti(union, seq, &smv)
+		}
+		if nseq > seq {
+			seq = nseq
+		}
+		if err == ErrStoreEOF {
+			reachedEnd = true
+			break
+		} else if err != nil || seq > hi {
+			continue
+		}
+		// The consumers whose filters match, from the consumer sublist that also decides whether
+		// a published message is stored. A consumer with several filters can match more than once.
+		matched = matched[:0]
+		mset.clsMu.RLock()
+		if mset.csl != nil {
+			mset.csl.Match(sm.subj, func(o *consumer) {
+				if f := byConsumer[o]; f != nil && f.seen != seq {
+					f.seen = seq
+					matched = append(matched, f)
+				}
+			})
+		}
+		mset.clsMu.RUnlock()
+		// In the consumers' order, as their walks one after another would reach the message.
+		slices.SortFunc(matched, func(a, b *interestFloor) int { return cmp.Compare(a.idx, b.idx) })
+		var acked, didRemove bool
+		for _, f := range matched {
+			if seq < f.fseq || !f.matches(sm.subj) || !f.wants(seq) {
+				continue
+			}
+			if acked {
+				// Acking it again decides it the same way: whether it can go depends on every
+				// consumer's interest, not on which one acks it.
+				mset.mu.Lock()
+				mset.clearPreAck(f.o, seq)
+				mset.mu.Unlock()
+				f.acked(seq, didRemove)
+				continue
+			}
+			acked, didRemove = true, mset.ackMsg(f.o, seq)
+			f.acked(seq, didRemove)
+			// The walks of the consumers after this one would not find a message it removed. A
+			// replicated stream proposes the removal instead, so the message stays, unless a
+			// follower moved its first sequence past it.
+			if didRemove {
+				var st StreamState
+				mset.store.FastState(&st)
+				if !mset.isClustered() || st.FirstSeq > seq {
+					break
+				}
+			}
+		}
+	}
+	if hi >= ss.LastSeq {
+		reachedEnd = true
+	}
+
+	for _, f := range floors {
+		if mset.closed.Load() {
+			return ahead
+		}
+		switch {
+		case f.retry != 0:
+			f.finish(0)
+		case f.walks() && f.next != 0:
+			f.finish(f.next)
+		case f.walks() && reachedEnd:
+			f.finish(ss.LastSeq + 1)
+		default:
+			// The pass saw no message above this consumer's ack floor that its filters match up to
+			// hi, or did not cover its messages: look for the first one as its own check would.
+			start := f.asflr + 1
+			if f.walks() {
+				start = max(start, hi+1)
+			}
+			if _, nseq, err := f.loadNext(start, &smv); err == nil {
+				f.finish(nseq)
+			} else if err == ErrStoreEOF {
+				f.finish(ss.LastSeq + 1)
+			}
+		}
+	}
+	return ahead
 }
 
 func (mset *stream) isInterestRetention() bool {
@@ -9785,27 +9920,21 @@ func (a *Account) RestoreStream(ncfg *StreamConfig, r io.Reader) (*stream, error
 // Issue https://github.com/nats-io/nats-server/issues/3612
 func (mset *stream) checkForOrphanMsgs() {
 	mset.mu.RLock()
-	consumers := make([]*consumer, 0, len(mset.consumers))
-	for _, o := range mset.consumers {
-		consumers = append(consumers, o)
-	}
 	accName, stream := mset.acc.Name, mset.cfg.Name
 
 	var ss StreamState
 	mset.store.FastState(&ss)
 	mset.mu.RUnlock()
 
-	for _, o := range consumers {
-		if err := o.checkStateForInterestStream(&ss); err == errAckFloorHigherThanLastSeq {
-			o.mu.RLock()
-			s, consumer := o.srv, o.name
-			state, _ := o.store.State()
-			asflr := state.AckFloor.Stream
-			o.mu.RUnlock()
-			// Warn about stream state vs our ack floor.
-			s.RateLimitWarnf("Detected consumer '%s > %s > %s' ack floor %d is ahead of stream's last sequence %d",
-				accName, stream, consumer, asflr, ss.LastSeq)
-		}
+	for _, o := range mset.checkInterestFloors(&ss) {
+		o.mu.RLock()
+		s, consumer := o.srv, o.name
+		state, _ := o.store.State()
+		asflr := state.AckFloor.Stream
+		o.mu.RUnlock()
+		// Warn about stream state vs our ack floor.
+		s.RateLimitWarnf("Detected consumer '%s > %s > %s' ack floor %d is ahead of stream's last sequence %d",
+			accName, stream, consumer, asflr, ss.LastSeq)
 	}
 }
 

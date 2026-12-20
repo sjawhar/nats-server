@@ -7412,120 +7412,194 @@ func (o *consumer) isMonitorRunning() bool {
 var errAckFloorHigherThanLastSeq = errors.New("consumer ack floor is higher than streams last sequence")
 var errAckFloorInvalid = errors.New("consumer ack floor is invalid")
 
-// If we are a consumer of an interest or workqueue policy stream, process that state and make sure consistent.
-func (o *consumer) checkStateForInterestStream(ss *StreamState) error {
+// interestFloor is one consumer's part of an interest check of an interest or workqueue policy
+// stream: the messages its state says it no longer needs, which the check acks again in case an ack
+// was lost, and the check floor the check finds for it.
+type interestFloor struct {
+	o        *consumer
+	mset     *stream
+	idx      int      // The consumer's place in a pass over the stream for all consumers.
+	subjects []string // The filter subjects, none for all.
+	filters  *gsl.SimpleSublist
+	filter   string
+	wc       bool
+	asflr    uint64
+	dflr     uint64
+	fseq     uint64 // The first sequence the check covers for this consumer.
+	pending  map[uint64]*Pending
+	retry    uint64 // The check floor found so far, 0 if none yet.
+	next     uint64 // The first sequence above the ack floor that the filters match, 0 if none seen.
+	seen     uint64 // The last sequence a pass over the stream visited for this consumer.
+}
+
+// interestFloor reads what an interest check needs of the consumer's state. It returns nil when
+// the consumer takes no part, with errAckFloorHigherThanLastSeq when its ack floor is past the
+// stream's last sequence, in which case its check floor is moved past that ack floor.
+func (o *consumer) interestFloor(ss *StreamState) (*interestFloor, error) {
 	o.mu.RLock()
 	// See if we need to process this update if our parent stream is not a limits policy stream.
 	mset := o.mset
 	shouldProcessState := mset != nil && o.retention != LimitsPolicy
 	if o.closed || !shouldProcessState || o.store == nil || ss == nil {
 		o.mu.RUnlock()
-		return nil
+		return nil, nil
 	}
-	store := mset.store
 	state, err := o.store.State()
 
-	filters, subjf, filter := o.filters, o.subjf, _EMPTY_
-	var wc bool
-	if filters == nil && subjf != nil {
-		filter, wc = subjf[0].subject, subjf[0].hasWildcard
+	f := &interestFloor{o: o, mset: mset, filters: o.filters}
+	for _, sf := range o.subjf {
+		f.subjects = append(f.subjects, sf.subject)
+	}
+	if f.filters == nil && o.subjf != nil {
+		f.filter, f.wc = o.subjf[0].subject, o.subjf[0].hasWildcard
 	}
 	chkfloor := o.chkflr
 	o.mu.RUnlock()
 
 	if err != nil {
-		return err
+		return nil, err
 	}
 
-	asflr := state.AckFloor.Stream
+	f.asflr = state.AckFloor.Stream
 	// Protect ourselves against rolling backwards.
-	if asflr&(1<<63) != 0 {
-		return errAckFloorInvalid
+	if f.asflr&(1<<63) != 0 {
+		return nil, errAckFloorInvalid
 	}
-	dflr := asflr
-	if len(state.Pending) > 0 && state.Delivered.Stream > dflr {
-		dflr = state.Delivered.Stream
+	f.dflr = f.asflr
+	if len(state.Pending) > 0 && state.Delivered.Stream > f.dflr {
+		f.dflr = state.Delivered.Stream
 	}
+	f.pending = state.Pending
 
 	// Check if the underlying stream's last sequence is less than our floor.
 	// This can happen if the stream has been reset and has not caught up yet.
 	// We have no interest in any of the stream's messages, so our check floor is our ack floor+1.
-	if asflr > ss.LastSeq {
+	if f.asflr > ss.LastSeq {
 		o.mu.Lock()
-		if asflr+1 > o.chkflr {
-			o.chkflr = asflr + 1
+		if f.asflr+1 > o.chkflr {
+			o.chkflr = f.asflr + 1
 		}
 		o.mu.Unlock()
-		return errAckFloorHigherThanLastSeq
+		return nil, errAckFloorHigherThanLastSeq
 	}
 
-	var smv StoreMsg
-	var seq, nseq uint64
 	// Start at first stream seq or a previous check floor, whichever is higher.
 	// Note this will really help for interest retention, with WQ the loadNextMsg
 	// gets us a long way already since it will skip deleted msgs not for our filter.
-	fseq := ss.FirstSeq
-	if chkfloor > fseq {
-		fseq = chkfloor
-	}
+	f.fseq = max(ss.FirstSeq, chkfloor)
+	return f, nil
+}
 
-	var retryAsflr uint64
-	for seq = fseq; dflr > 0 && seq <= dflr; seq++ {
-		if filters != nil {
-			_, nseq, err = store.LoadNextMsgMulti(filters, seq, &smv)
-		} else {
-			_, nseq, err = store.LoadNextMsg(filter, wc, seq, &smv)
+// walks reports whether the check covers any message for this consumer.
+func (f *interestFloor) walks() bool {
+	return f.dflr > 0 && f.fseq <= f.dflr
+}
+
+// loadNext loads the first stored message at or after start that the filters match.
+func (f *interestFloor) loadNext(start uint64, smv *StoreMsg) (*StoreMsg, uint64, error) {
+	if f.filters != nil {
+		return f.mset.store.LoadNextMsgMulti(f.filters, start, smv)
+	}
+	return f.mset.store.LoadNextMsg(f.filter, f.wc, start, smv)
+}
+
+// matches reports whether the filters match subj.
+func (f *interestFloor) matches(subj string) bool {
+	switch {
+	case f.filters != nil:
+		return f.filters.HasInterest(subj)
+	case f.filter == _EMPTY_:
+		return true
+	case f.wc:
+		return subjectIsSubsetMatch(subj, f.filter)
+	default:
+		return subj == f.filter
+	}
+}
+
+// wants reports whether the check acks seq for this consumer, a stored message at or after fseq
+// that its filters match: one at or below its ack floor, or a delivered one that is not pending.
+func (f *interestFloor) wants(seq uint64) bool {
+	if f.next == 0 && seq > f.asflr {
+		f.next = seq
+	}
+	if f.dflr == 0 || seq > f.dflr {
+		return false
+	}
+	if seq <= f.asflr {
+		return true
+	}
+	// Store the first entry above our ack floor, so we don't need to look it up again on retry.
+	if f.retry == 0 {
+		f.retry = seq
+	}
+	// If we have pending, we will need to walk through to delivered in case we missed any of those acks as well.
+	_, ok := f.pending[seq]
+	return !ok
+}
+
+// acked records what acking seq, which wants reported, did.
+func (f *interestFloor) acked(seq uint64, didRemove bool) {
+	// Removing the message could fail. For example if clustered since we need to propose it.
+	// Set the retry floor (only the first time) to allow us to check next time if the removal was successful.
+	if didRemove && seq <= f.asflr && f.retry == 0 {
+		f.retry = seq
+	}
+}
+
+// finish sets the consumer's check floor. When the check found none, next must be the first
+// sequence above the ack floor that the filters match, or a sequence below it.
+func (f *interestFloor) finish(next uint64) {
+	retry := f.retry
+	// If retry floor was not set, set to ack floor+1, we don't need to account for any retries below it.
+	// However, our ack floor may be lower than the next message we can receive, so we correct it upward if needed.
+	if retry == 0 {
+		retry = max(f.asflr+1, next)
+	}
+	o := f.o
+	o.mu.Lock()
+	// Update our check floor.
+	// Check floor must never be greater than the next message we may still need to check,
+	// otherwise subsequent calls to this function would skip work.
+	if retry > o.chkflr {
+		o.chkflr = retry
+	}
+	o.mu.Unlock()
+}
+
+// If we are a consumer of an interest or workqueue policy stream, process that state and make sure consistent.
+func (o *consumer) checkStateForInterestStream(ss *StreamState) error {
+	f, err := o.interestFloor(ss)
+	if f == nil {
+		return err
+	}
+	var smv StoreMsg
+	for seq := f.fseq; f.walks() && seq <= f.dflr; seq++ {
+		if f.mset.closed.Load() {
+			return nil
 		}
+		_, nseq, err := f.loadNext(seq, &smv)
 		// if we advanced sequence update our seq. This can be on no error and EOF.
 		if nseq > seq {
 			seq = nseq
 		}
 		if err == nil {
-			// Only ack though if no error and seq <= ack floor.
-			if seq <= asflr {
-				didRemove := mset.ackMsg(o, seq)
-				// Removing the message could fail. For example if clustered since we need to propose it.
-				// Overwrite retry floor (only the first time) to allow us to check next time if the removal was successful.
-				if didRemove && retryAsflr == 0 {
-					retryAsflr = seq
-				}
-			} else if seq <= dflr {
-				// Store the first entry above our ack floor, so we don't need to look it up again on retryAsflr=0.
-				if retryAsflr == 0 {
-					retryAsflr = seq
-				}
-				// If we have pending, we will need to walk through to delivered in case we missed any of those acks as well.
-				if _, ok := state.Pending[seq]; !ok {
-					// The filters are already taken into account,
-					mset.ackMsg(o, seq)
-				}
+			if f.wants(seq) {
+				f.acked(seq, f.mset.ackMsg(o, seq))
 			}
 		} else if err == ErrStoreEOF {
 			break
 		}
 	}
-	// If retry floor was not overwritten, set to ack floor+1, we don't need to account for any retries below it.
-	// However, our ack floor may be lower than the next message we can receive, so we correct it upward if needed.
-	if retryAsflr == 0 {
-		if filters != nil {
-			_, nseq, err = store.LoadNextMsgMulti(filters, asflr+1, &smv)
-		} else {
-			_, nseq, err = store.LoadNextMsg(filter, wc, asflr+1, &smv)
-		}
-		if err == nil {
-			retryAsflr = max(asflr+1, nseq)
-		} else if err == ErrStoreEOF {
-			retryAsflr = ss.LastSeq + 1
-		}
+	if f.retry != 0 {
+		f.finish(0)
+		return nil
 	}
-
-	o.mu.Lock()
-	// Update our check floor.
-	// Check floor must never be greater than ack floor+1, otherwise subsequent calls to this function would skip work.
-	if retryAsflr > o.chkflr {
-		o.chkflr = retryAsflr
+	if _, nseq, err := f.loadNext(f.asflr+1, &smv); err == nil {
+		f.finish(nseq)
+	} else if err == ErrStoreEOF {
+		f.finish(ss.LastSeq + 1)
 	}
-	o.mu.Unlock()
 	return nil
 }
 
