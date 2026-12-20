@@ -11621,6 +11621,64 @@ func TestJetStreamClusterApplyDeleteEntriesKeepEachResultInLogOrder(t *testing.T
 	}
 }
 
+// A consumer that acknowledges a backlog of an interest stream at once makes the leader propose a
+// delete for every message, and the replicas apply them in runs. A follower restarted while they
+// apply must end with the same messages as the others.
+func TestJetStreamClusterDeleteRunsConvergeAcrossAFollowerRestart(t *testing.T) {
+	const numMsgs = 20_000
+	c := createJetStreamClusterExplicit(t, "R3S", 3)
+	defer c.shutdown()
+	nc, js := jsClientConnect(t, c.randomServer())
+	defer nc.Close()
+
+	_, err := js.AddStream(&nats.StreamConfig{Name: "TEST", Subjects: []string{"foo.*"}, Replicas: 3, Retention: nats.InterestPolicy})
+	require_NoError(t, err)
+	_, err = js.AddConsumer("TEST", &nats.ConsumerConfig{Durable: "C", AckPolicy: nats.AckAllPolicy, MaxAckPending: -1})
+	require_NoError(t, err)
+	for i := range numMsgs {
+		_, err = js.PublishAsync(fmt.Sprintf("foo.%d", i%7), nil)
+		require_NoError(t, err)
+		if (i+1)%1000 == 0 {
+			select {
+			case <-js.PublishAsyncComplete():
+			case <-time.After(30 * time.Second):
+				t.Fatalf("Did not receive completion signal")
+			}
+		}
+	}
+
+	sub, err := js.PullSubscribe("foo.*", "C", nats.Bind("TEST", "C"))
+	require_NoError(t, err)
+	var last *nats.Msg
+	for fetched := 0; fetched < numMsgs-1; {
+		msgs, err := sub.Fetch(min(1000, numMsgs-1-fetched), nats.MaxWait(5*time.Second))
+		require_NoError(t, err)
+		fetched += len(msgs)
+		last = msgs[len(msgs)-1]
+	}
+	// All but the last message go at once, and a follower restarts while the replicas remove them.
+	require_NoError(t, last.AckSync())
+	rs := c.randomNonStreamLeader(globalAccountName, "TEST")
+	rs.Shutdown()
+	rs.WaitForShutdown()
+	c.waitOnStreamCurrent(c.restartServer(rs), globalAccountName, "TEST")
+
+	checkFor(t, 30*time.Second, 250*time.Millisecond, func() error {
+		for _, s := range c.servers {
+			mset, err := s.globalAccount().lookupStream("TEST")
+			if err != nil {
+				return err
+			}
+			var state StreamState
+			mset.store.FastState(&state)
+			if state.Msgs != 1 {
+				return fmt.Errorf("%s holds %d messages, want 1", s.Name(), state.Msgs)
+			}
+		}
+		return checkState(t, c, globalAccountName, "TEST")
+	})
+}
+
 func TestJetStreamClusterMirrorSkipMsgsPropagatesProposeFailure(t *testing.T) {
 	c := createJetStreamClusterExplicit(t, "R3S", 3)
 	defer c.shutdown()

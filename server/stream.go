@@ -3308,6 +3308,45 @@ func (mset *stream) deleteMsg(seq uint64) (bool, error) {
 	return removed, err
 }
 
+// removeMsgs removes each of seqs, in order, as removeMsg would one at a time, and returns each
+// result in the same order. A file store takes its lock once for a run of them (RemoveMsgs), and
+// the isolation lock is held for each run of at most removeMsgsMaxRun; any other store removes them
+// one at a time.
+func (mset *stream) removeMsgs(seqs []uint64) []removeResult {
+	results := make([]removeResult, 0, len(seqs))
+	fs, ok := mset.store.(*fileStore)
+	if !ok {
+		for _, seq := range seqs {
+			removed, err := mset.removeMsg(seq)
+			results = append(results, removeResult{removed, err})
+		}
+		return results
+	}
+	for len(seqs) > 0 {
+		run := seqs[:min(len(seqs), removeMsgsMaxRun)]
+		seqs = seqs[len(run):]
+		if mset.closed.Load() {
+			for range run {
+				results = append(results, removeResult{err: errStreamClosed})
+			}
+			continue
+		}
+		// Deletes mutate message state, so hold the isolation lock like any other write.
+		mset.isolateMu.Lock()
+		runResults := fs.RemoveMsgs(run)
+		mset.mu.Lock()
+		for i, r := range runResults {
+			if r.err == nil {
+				mset.clearAllPreAcks(run[i])
+			}
+		}
+		mset.mu.Unlock()
+		mset.isolateMu.Unlock()
+		results = append(results, runResults...)
+	}
+	return results
+}
+
 // EraseMsg will securely remove a message and rewrite the data with random data.
 func (mset *stream) eraseMsg(seq uint64) (bool, error) {
 	if mset.closed.Load() {

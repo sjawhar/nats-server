@@ -28,6 +28,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"math"
 	"math/bits"
 	"math/rand/v2"
@@ -19936,4 +19937,164 @@ func TestFileStoreRemoveMsgReadsBlockWithoutBlockingStores(t *testing.T) {
 	fs.mu.RUnlock()
 	_, err = fs.LoadMsg(2, nil)
 	require_Error(t, err)
+}
+
+// RemoveMsgs removes a run of messages as RemoveMsg does one at a time, in order: the same result
+// for each, among them messages already gone, duplicates, sequence 0 and one past the last, the
+// same storage callbacks in the same order, and the same state, before and after a restart, with
+// blocks emptied, the last one among them.
+func TestFileStoreRemoveMsgsMatchesRemoveMsgInOrder(t *testing.T) {
+	testFileStoreAllPermutations(t, func(t *testing.T, fcfg FileStoreConfig) {
+		fcfg.BlockSize = 1024
+		cfg := StreamConfig{Name: "zzz", Subjects: []string{"foo.*"}, Storage: FileStorage}
+		type update struct {
+			msgs, bytes int64
+			seq         uint64
+			subj        string
+		}
+		open := func(dir string, updates *[]update) *fileStore {
+			t.Helper()
+			fcfg.StoreDir = dir
+			fs, err := newFileStoreWithCreated(fcfg, cfg, time.Now(), prf(&fcfg), nil)
+			require_NoError(t, err)
+			fs.RegisterStorageUpdates(func(msgs, bytes int64, seq uint64, subj string) {
+				*updates = append(*updates, update{msgs, bytes, seq, subj})
+			})
+			return fs
+		}
+		var serialUpdates, runUpdates []update
+		serialDir, runDir := t.TempDir(), t.TempDir()
+		serial, run := open(serialDir, &serialUpdates), open(runDir, &runUpdates)
+		for _, fs := range []*fileStore{serial, run} {
+			for i := range 200 {
+				_, _, err := fs.StoreMsg(fmt.Sprintf("foo.%d", i%5), nil, bytes.Repeat([]byte("Z"), 64), 0)
+				require_NoError(t, err)
+			}
+			for _, seq := range []uint64{5, 50} {
+				_, err := fs.RemoveMsg(seq)
+				require_NoError(t, err)
+			}
+			fs.mu.RLock()
+			for _, mb := range fs.blks {
+				mb.tryForceExpireCache()
+			}
+			fs.mu.RUnlock()
+		}
+		serialUpdates, runUpdates = nil, nil
+
+		seqs := []uint64{5, 1, 1, 0, 999, 2, 3, 4}
+		for seq := uint64(6); seq <= 40; seq++ {
+			seqs = append(seqs, seq)
+		}
+		seqs = append(seqs, 50, 7, 60)
+		for seq := uint64(120); seq <= 200; seq++ {
+			seqs = append(seqs, seq)
+		}
+		var want []removeResult
+		for _, seq := range seqs {
+			removed, err := serial.RemoveMsg(seq)
+			want = append(want, removeResult{removed, err})
+		}
+		got := run.RemoveMsgs(seqs)
+		require_Equal(t, len(got), len(want))
+		for i := range want {
+			if got[i] != want[i] {
+				t.Fatalf("removal %d of seq %d gave %+v, want %+v", i, seqs[i], got[i], want[i])
+			}
+		}
+		require_True(t, slices.Equal(runUpdates, serialUpdates))
+
+		requireSameState := func() {
+			t.Helper()
+			var ss, rs StreamState
+			serial.FastState(&ss)
+			run.FastState(&rs)
+			require_Equal(t, rs.Msgs, ss.Msgs)
+			require_Equal(t, rs.Bytes, ss.Bytes)
+			require_Equal(t, rs.FirstSeq, ss.FirstSeq)
+			require_Equal(t, rs.LastSeq, ss.LastSeq)
+			require_Equal(t, rs.NumDeleted, ss.NumDeleted)
+			require_True(t, maps.Equal(run.SubjectsTotals("foo.*"), serial.SubjectsTotals("foo.*")))
+			for seq := ss.FirstSeq; seq <= ss.LastSeq; seq++ {
+				sm, serr := serial.LoadMsg(seq, nil)
+				rm, rerr := run.LoadMsg(seq, nil)
+				require_Equal(t, rerr == nil, serr == nil)
+				if serr == nil {
+					require_Equal(t, rm.subj, sm.subj)
+				}
+			}
+		}
+		requireSameState()
+		require_NoError(t, serial.Stop())
+		require_NoError(t, run.Stop())
+		serial, run = open(serialDir, &serialUpdates), open(runDir, &runUpdates)
+		defer serial.Stop()
+		defer run.Stop()
+		requireSameState()
+
+		// A write error answers every later removal of the run, as it does one at a time.
+		werr := errors.New("disk full")
+		serial.setWriteErr(werr)
+		run.setWriteErr(werr)
+		seqs = []uint64{41, 42, 43}
+		want = want[:0]
+		for _, seq := range seqs {
+			removed, err := serial.RemoveMsg(seq)
+			want = append(want, removeResult{removed, err})
+		}
+		require_True(t, slices.Equal(run.RemoveMsgs(seqs), want))
+		require_Equal(t, want[2], removeResult{false, werr})
+	})
+}
+
+// A purge that runs while RemoveMsgs removes a run leaves each removal either made, with its
+// storage callback, or answered as a message that is gone, and the store empty.
+func TestFileStoreRemoveMsgsBesideAPurge(t *testing.T) {
+	fs, err := newFileStore(
+		FileStoreConfig{StoreDir: t.TempDir(), BlockSize: 1024},
+		StreamConfig{Name: "zzz", Subjects: []string{"foo.*"}, Storage: FileStorage})
+	require_NoError(t, err)
+	defer fs.Stop()
+	const numMsgs = 5000
+	for i := range numMsgs {
+		_, _, err = fs.StoreMsg(fmt.Sprintf("foo.%d", i%5), nil, bytes.Repeat([]byte("Z"), 64), 0)
+		require_NoError(t, err)
+	}
+	var callbacks atomic.Int64
+	fs.RegisterStorageUpdates(func(msgs, bytes int64, seq uint64, subj string) {
+		if msgs == -1 && seq != 0 {
+			callbacks.Add(1)
+		}
+	})
+	seqs := make([]uint64, 0, numMsgs)
+	for seq := uint64(1); seq <= numMsgs; seq++ {
+		seqs = append(seqs, seq)
+	}
+	// The purge runs once the first run of removals has made its callbacks.
+	purged := make(chan error, 1)
+	go func() {
+		for callbacks.Load() == 0 {
+			time.Sleep(10 * time.Microsecond)
+		}
+		_, err := fs.Purge()
+		purged <- err
+	}()
+	results := fs.RemoveMsgs(seqs)
+	require_NoError(t, <-purged)
+
+	var removed int64
+	for i, r := range results {
+		switch {
+		case r.removed:
+			require_NoError(t, r.err)
+			removed++
+		case r.err == nil, r.err == ErrStoreMsgNotFound:
+		default:
+			t.Fatalf("removal of seq %d failed: %v", seqs[i], r.err)
+		}
+	}
+	require_Equal(t, callbacks.Load(), removed)
+	var state StreamState
+	fs.FastState(&state)
+	require_Equal(t, state.Msgs, 0)
 }

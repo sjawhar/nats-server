@@ -6436,7 +6436,24 @@ func (fs *fileStore) removeMsg(seq uint64, secure, viaLimits, needFSLock bool) (
 
 	fsLock()
 	defer fsUnlock()
+	return fs.removeMsgLocked(seq, secure, viaLimits, nil)
+}
 
+// removedMsg is what a removal's storage callback is given, for a caller that runs the callback
+// once it has released the store's lock.
+type removedMsg struct {
+	seq  uint64
+	msz  uint64
+	subj string
+}
+
+// removeMsgLocked is removeMsg's work under the store's lock, which the caller holds. With rm set,
+// a removal fills it and leaves the storage callback to the caller, which runs it once it has
+// released the lock; otherwise the removal runs the callback itself, as removeMsgFromBlock does.
+func (fs *fileStore) removeMsgLocked(seq uint64, secure, viaLimits bool, rm *removedMsg) (bool, error) {
+	if seq == 0 {
+		return false, ErrStoreMsgNotFound
+	}
 	if fs.isClosed() {
 		return false, ErrStoreClosed
 	}
@@ -6458,7 +6475,86 @@ func (fs *fileStore) removeMsg(seq uint64, secure, viaLimits, needFSLock bool) (
 		return false, err
 	}
 
-	return fs.removeMsgFromBlock(mb, seq, secure, viaLimits)
+	return fs.removeMsgFromBlock(mb, seq, secure, viaLimits, rm)
+}
+
+// Bounds of a run of RemoveMsgs: the removals it makes under one hold of the store's lock, the
+// time it holds the lock, and the blocks it brings into memory before it takes the lock.
+const (
+	removeMsgsMaxRun    = 256
+	removeMsgsMaxHold   = 2 * time.Millisecond
+	removeMsgsMaxBlocks = 4
+)
+
+// RemoveMsgs removes each of seqs, in order, as RemoveMsg would one at a time, and returns each
+// result in the same order. It takes the store's write lock once for a run of removals, bounded by
+// removeMsgsMaxRun, removeMsgsMaxHold and removeMsgsMaxBlocks, rather than once for each. The blocks
+// a run removes from are brought into memory before it takes the lock, and the storage callbacks of
+// its removals run, in order, once it has released the lock.
+func (fs *fileStore) RemoveMsgs(seqs []uint64) []removeResult {
+	results := make([]removeResult, len(seqs))
+	var done []removedMsg
+	for i := 0; i < len(seqs); {
+		n, warmed := fs.loadBlocksForRemove(seqs[i:min(len(seqs), i+removeMsgsMaxRun)])
+		end := i + n
+		fs.mu.Lock()
+		start := time.Now()
+		for i < end {
+			var rm removedMsg
+			removed, err := fs.removeMsgLocked(seqs[i], false, false, &rm)
+			results[i] = removeResult{removed, err}
+			if removed {
+				done = append(done, rm)
+			}
+			i++
+			if time.Since(start) >= removeMsgsMaxHold {
+				break
+			}
+		}
+		cb := fs.scb
+		fs.mu.Unlock()
+		if cb != nil {
+			for _, rm := range done {
+				cb(-1, -int64(rm.msz), rm.seq, rm.subj)
+			}
+		}
+		done = done[:0]
+		for _, mb := range warmed {
+			mb.mu.Lock()
+			mb.finishedWithCache()
+			mb.mu.Unlock()
+		}
+	}
+	return results
+}
+
+// removeResult is the result of one removal of RemoveMsgs.
+type removeResult struct {
+	removed bool
+	err     error
+}
+
+// loadBlocksForRemove brings into memory, as loadBlockForRemove does, the blocks that hold the
+// first of seqs, up to removeMsgsMaxBlocks of them. It returns how many of seqs, at least one, lie
+// in those blocks or in none, and the blocks whose caches the caller drops once done with them.
+func (fs *fileStore) loadBlocksForRemove(seqs []uint64) (n int, warmed []*msgBlock) {
+	var blocks []*msgBlock
+	for n < len(seqs) {
+		fs.mu.RLock()
+		mb := fs.selectMsgBlock(seqs[n])
+		fs.mu.RUnlock()
+		if mb != nil && !slices.Contains(blocks, mb) {
+			if len(blocks) == removeMsgsMaxBlocks {
+				break
+			}
+			blocks = append(blocks, mb)
+			if loaded := fs.loadBlockForRemove(seqs[n]); loaded != nil {
+				warmed = append(warmed, loaded)
+			}
+		}
+		n++
+	}
+	return n, warmed
 }
 
 // loadBlockForRemove brings into memory the cache of the block holding seq, when it holds that
@@ -6493,9 +6589,10 @@ func (fs *fileStore) loadBlockForRemove(seq uint64) *msgBlock {
 	return nil
 }
 
-// Remove a message from the given block, optionally rewriting the mb file.
+// Remove a message from the given block, optionally rewriting the mb file. With rm set, the removal
+// fills it and leaves the storage callback to the caller.
 // fs lock should be held.
-func (fs *fileStore) removeMsgFromBlock(mb *msgBlock, seq uint64, secure, viaLimits bool) (removed bool, rerr error) {
+func (fs *fileStore) removeMsgFromBlock(mb *msgBlock, seq uint64, secure, viaLimits bool, rm *removedMsg) (removed bool, rerr error) {
 	mb.mu.Lock()
 
 	// See if we are closed or the sequence number is still relevant or if we know its deleted.
@@ -6716,7 +6813,9 @@ func (fs *fileStore) removeMsgFromBlock(mb *msgBlock, seq uint64, secure, viaLim
 		}
 	}
 
-	if cb := fs.scb; cb != nil {
+	if rm != nil {
+		*rm = removedMsg{seq: seq, msz: msz, subj: subj}
+	} else if cb := fs.scb; cb != nil {
 		// If we have a callback registered we need to release lock regardless since cb might need it to lookup msg, etc.
 		fs.mu.Unlock()
 		// Storage updates.
@@ -6766,7 +6865,7 @@ func (fs *fileStore) removeMsgsInRange(first, last uint64, viaLimits bool, agg *
 			from := max(first, mbFirstSeq)
 			to := min(last, mbLastSeq)
 			for seq := from; seq <= to; seq++ {
-				if _, err := fs.removeMsgFromBlock(mb, seq, false, viaLimits); err != nil {
+				if _, err := fs.removeMsgFromBlock(mb, seq, false, viaLimits, nil); err != nil {
 					return err
 				}
 			}

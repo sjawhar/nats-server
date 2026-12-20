@@ -5766,7 +5766,12 @@ func isControlHdr(hdr []byte) bool {
 // Apply our stream entries.
 // Return maximum allowed applied value, if currently inside a batch, zero otherwise.
 func (js *jetStream) applyStreamEntries(mset *stream, n RaftNode, ce *CommittedEntry, isRecovering bool, batch *batchApply) (uint64, error) {
+	// next is the index of the first entry not yet applied, past a run of deletes applied together.
+	var next int
 	for i, e := range ce.Entries {
+		if i < next {
+			continue
+		}
 		// Ignore if lower-level catchup is started.
 		// We don't need to optimize during this, all entries are handled as normal.
 		if e.Type == EntryCatchup {
@@ -6009,49 +6014,32 @@ func (js *jetStream) applyStreamEntries(mset *stream, n RaftNode, ce *CommittedE
 					}
 					return 0, err
 				}
-				s := js.server()
-
-				var removed bool
-				if md.NoErase {
-					removed, err = mset.removeMsg(md.Seq)
-				} else {
-					removed, err = mset.eraseMsg(md.Seq)
-				}
-				// Only respond for deletes that originated from a client request.
-				isClientReq := md.Client != nil
-
-				var isLeader bool
-				if node := mset.raftNode(); node != nil && node.Leader() {
-					isLeader = true
-				}
-
-				if err == ErrStoreEOF {
-					if isClientReq && isLeader && !isRecovering {
-						var resp = JSApiMsgDeleteResponse{ApiResponse: ApiResponse{Type: JSApiMsgDeleteResponseType}}
-						resp.Error = NewJSStreamMsgDeleteFailedError(err, Unless(err))
-						s.sendAPIErrResponse(md.Client, mset.account(), md.Subject, md.Reply, _EMPTY_, s.jsonResponse(resp))
-					}
+				if !md.NoErase {
+					removed, err := mset.eraseMsg(md.Seq)
+					js.applyMsgDeleteResult(mset, md, removed, err, isRecovering)
 					continue
 				}
-
-				if err != nil && !isRecovering {
-					s.Debugf("JetStream cluster failed to delete stream msg %d from '%s > %s': %v",
-						md.Seq, md.Client.serviceAccount(), md.Stream, err)
-				}
-
-				if isClientReq && isLeader && !isRecovering {
-					var resp = JSApiMsgDeleteResponse{ApiResponse: ApiResponse{Type: JSApiMsgDeleteResponseType}}
-					if err != nil {
-						resp.Error = NewJSStreamMsgDeleteFailedError(err, Unless(err))
-						s.sendAPIErrResponse(md.Client, mset.account(), md.Subject, md.Reply, _EMPTY_, s.jsonResponse(resp))
-					} else if !removed {
-						resp.Error = NewJSSequenceNotFoundError(md.Seq)
-						s.sendAPIErrResponse(md.Client, mset.account(), md.Subject, md.Reply, _EMPTY_, s.jsonResponse(resp))
-					} else {
-						resp.Success = true
-						s.sendAPIResponse(md.Client, mset.account(), md.Subject, md.Reply, _EMPTY_, s.jsonResponse(resp))
+				// The delete entries that follow this one in the batch, up to the next entry of any
+				// other kind, an erase or one that does not decode, are removed with it, in log order.
+				mds := []*streamMsgDelete{md}
+				for _, ne := range ce.Entries[i+1:] {
+					if ne.Type != EntryNormal || len(ne.Data) == 0 || entryOp(ne.Data[0]) != deleteMsgOp {
+						break
 					}
+					nmd, err := decodeMsgDelete(ne.Data[1:])
+					if err != nil || !nmd.NoErase {
+						break
+					}
+					mds = append(mds, nmd)
 				}
+				seqs := make([]uint64, len(mds))
+				for k, md := range mds {
+					seqs[k] = md.Seq
+				}
+				for k, r := range mset.removeMsgs(seqs) {
+					js.applyMsgDeleteResult(mset, mds[k], r.removed, r.err, isRecovering)
+				}
+				next = i + len(mds)
 			case purgeStreamOp:
 				sp, err := decodeStreamPurge(buf[1:])
 				if err != nil {
@@ -6161,6 +6149,47 @@ func (js *jetStream) applyStreamEntries(mset *stream, n RaftNode, ce *CommittedE
 		return maxApplied, nil
 	}
 	return 0, nil
+}
+
+// applyMsgDeleteResult logs the result of one applied delete entry and, on the stream leader,
+// answers the client that asked for it.
+func (js *jetStream) applyMsgDeleteResult(mset *stream, md *streamMsgDelete, removed bool, err error, isRecovering bool) {
+	s := js.server()
+	// Only respond for deletes that originated from a client request.
+	isClientReq := md.Client != nil
+
+	var isLeader bool
+	if node := mset.raftNode(); node != nil && node.Leader() {
+		isLeader = true
+	}
+
+	if err == ErrStoreEOF {
+		if isClientReq && isLeader && !isRecovering {
+			var resp = JSApiMsgDeleteResponse{ApiResponse: ApiResponse{Type: JSApiMsgDeleteResponseType}}
+			resp.Error = NewJSStreamMsgDeleteFailedError(err, Unless(err))
+			s.sendAPIErrResponse(md.Client, mset.account(), md.Subject, md.Reply, _EMPTY_, s.jsonResponse(resp))
+		}
+		return
+	}
+
+	if err != nil && !isRecovering {
+		s.Debugf("JetStream cluster failed to delete stream msg %d from '%s > %s': %v",
+			md.Seq, md.Client.serviceAccount(), md.Stream, err)
+	}
+
+	if isClientReq && isLeader && !isRecovering {
+		var resp = JSApiMsgDeleteResponse{ApiResponse: ApiResponse{Type: JSApiMsgDeleteResponseType}}
+		if err != nil {
+			resp.Error = NewJSStreamMsgDeleteFailedError(err, Unless(err))
+			s.sendAPIErrResponse(md.Client, mset.account(), md.Subject, md.Reply, _EMPTY_, s.jsonResponse(resp))
+		} else if !removed {
+			resp.Error = NewJSSequenceNotFoundError(md.Seq)
+			s.sendAPIErrResponse(md.Client, mset.account(), md.Subject, md.Reply, _EMPTY_, s.jsonResponse(resp))
+		} else {
+			resp.Success = true
+			s.sendAPIResponse(md.Client, mset.account(), md.Subject, md.Reply, _EMPTY_, s.jsonResponse(resp))
+		}
+	}
 }
 
 // skipBatchIfRecovering returns whether the batched message can be skipped because the batch was already fully applied.
