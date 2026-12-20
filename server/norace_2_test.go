@@ -3502,6 +3502,183 @@ func TestNoRaceJetStreamClusterConsumerDeleteInterestPolicyUniqueFiltersPerf(t *
 	expectedStreamMsgs(0)
 }
 
+// Deleting a consumer of an interest stream with many consumers must not hold the stream lock
+// while it looks for messages that lost their last interest.
+func TestNoRaceJetStreamConsumerDeleteInterestPolicyManyConsumers(t *testing.T) {
+	const (
+		numConsumers = 1000
+		numKeep      = 90_000
+		numDel       = 10
+		numShared    = 10
+	)
+
+	test := func(t *testing.T, delCfg *ConsumerConfig, wantQuickDelete bool) {
+		s := RunBasicJetStreamServer(t)
+		defer s.Shutdown()
+
+		nc, js := jsClientConnect(t, s)
+		defer nc.Close()
+
+		mset, err := s.globalAccount().addStream(&StreamConfig{
+			Name:         "TEST",
+			Subjects:     []string{"foo.>"},
+			Retention:    InterestPolicy,
+			Storage:      FileStorage,
+			MaxConsumers: numConsumers + 3,
+		})
+		require_NoError(t, err)
+
+		// KEEP keeps the bulk of the messages, SHARED shares a subject with DEL, and many others
+		// each filter on a subject of their own that no message uses.
+		_, err = mset.addConsumer(&ConsumerConfig{Durable: "KEEP", FilterSubject: "foo.keep", AckPolicy: AckExplicit})
+		require_NoError(t, err)
+		_, err = mset.addConsumer(&ConsumerConfig{Durable: "SHARED", FilterSubject: "foo.shared", AckPolicy: AckExplicit})
+		require_NoError(t, err)
+		for i := range numConsumers {
+			_, err = mset.addConsumer(&ConsumerConfig{
+				Durable:       fmt.Sprintf("C%d", i),
+				FilterSubject: fmt.Sprintf("foo.c.%d", i),
+				AckPolicy:     AckExplicit,
+			})
+			require_NoError(t, err)
+		}
+		_, err = mset.addConsumer(delCfg)
+		require_NoError(t, err)
+
+		store := func(subj string, n int) {
+			t.Helper()
+			for range n {
+				_, _, err := mset.store.StoreMsg(subj, nil, nil, 0)
+				require_NoError(t, err)
+			}
+		}
+		store("foo.keep", numKeep/2)
+		store("foo.del", numDel)
+		store("foo.shared", numShared)
+		store("foo.keep", numKeep/2)
+
+		// DEL takes three messages and acknowledges the second, so its ack floor stays at zero and
+		// the other two stay pending.
+		sub, err := js.PullSubscribe(delCfg.FilterSubject, "DEL", nats.BindStream("TEST"))
+		require_NoError(t, err)
+		msgs, err := sub.Fetch(3)
+		require_NoError(t, err)
+		require_Len(t, len(msgs), 3)
+		require_NoError(t, msgs[1].AckSync())
+		require_NoError(t, sub.Unsubscribe())
+
+		// Record the longest wait for the stream's lock while DEL is deleted.
+		var maxWait time.Duration
+		done := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-done:
+					return
+				default:
+				}
+				start := time.Now()
+				mset.mu.Lock()
+				wait := time.Since(start)
+				mset.mu.Unlock()
+				maxWait = max(maxWait, wait)
+				time.Sleep(time.Millisecond)
+			}
+		}()
+		start := time.Now()
+		require_NoError(t, js.DeleteConsumer("TEST", "DEL"))
+		elapsed := time.Since(start)
+		close(done)
+		wg.Wait()
+		t.Logf("Delete took %v, longest wait for the stream lock %v", elapsed, maxWait)
+
+		// Only the messages nothing but DEL wanted are gone.
+		var ss StreamState
+		mset.store.FastState(&ss)
+		require_Equal(t, ss.Msgs, numKeep+numShared)
+		fss, err := mset.store.FilteredState(1, "foo.del")
+		require_NoError(t, err)
+		require_Equal(t, fss.Msgs, 0)
+
+		require_LessThan(t, maxWait, 100*time.Millisecond)
+		if wantQuickDelete {
+			require_LessThan(t, elapsed, 100*time.Millisecond)
+		}
+	}
+
+	// The filters match only a few messages: the delete looks at those alone.
+	t.Run("NarrowFilter", func(t *testing.T) {
+		test(t, &ConsumerConfig{Durable: "DEL", FilterSubjects: []string{"foo.del", "foo.shared"}, AckPolicy: AckExplicit}, true)
+	})
+	// The filter matches every stored message: the delete checks each one, but not under one lock.
+	t.Run("BroadFilter", func(t *testing.T) {
+		test(t, &ConsumerConfig{Durable: "DEL", FilterSubject: "foo.*", AckPolicy: AckExplicit}, false)
+	})
+}
+
+// The interest check of an ack must only ask the consumers whose filters match the message, so a
+// walk over a consumer's acknowledged messages costs the same with many unrelated consumers.
+func TestNoRaceJetStreamInterestStateCheckSkipsNonMatchingConsumers(t *testing.T) {
+	const numMsgs = 20_000
+
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+
+	walk := func(stream string, numOther int) time.Duration {
+		t.Helper()
+		mset, err := s.globalAccount().addStream(&StreamConfig{
+			Name:         stream,
+			Subjects:     []string{stream + ".>"},
+			Retention:    InterestPolicy,
+			Storage:      FileStorage,
+			MaxConsumers: numOther + 2,
+		})
+		require_NoError(t, err)
+
+		// KEEP keeps every message, so the ones A acknowledged stay stored.
+		_, err = mset.addConsumer(&ConsumerConfig{Durable: "KEEP", FilterSubject: stream + ".*", AckPolicy: AckExplicit})
+		require_NoError(t, err)
+		for i := range numOther {
+			_, err = mset.addConsumer(&ConsumerConfig{
+				Durable:       fmt.Sprintf("C%d", i),
+				FilterSubject: fmt.Sprintf("%s.c.%d", stream, i),
+				AckPolicy:     AckExplicit,
+			})
+			require_NoError(t, err)
+		}
+		for range numMsgs {
+			_, _, err = mset.store.StoreMsg(stream+".a", nil, nil, 0)
+			require_NoError(t, err)
+		}
+		// A starts after the stored messages, so its ack floor is above all of them.
+		o, err := mset.addConsumer(&ConsumerConfig{
+			Durable:       "A",
+			FilterSubject: stream + ".a",
+			AckPolicy:     AckExplicit,
+			DeliverPolicy: DeliverByStartSequence,
+			OptStartSeq:   numMsgs + 1,
+		})
+		require_NoError(t, err)
+
+		var ss StreamState
+		mset.store.FastState(&ss)
+		start := time.Now()
+		require_NoError(t, o.checkStateForInterestStream(&ss))
+		elapsed := time.Since(start)
+		mset.store.FastState(&ss)
+		require_Equal(t, ss.Msgs, numMsgs)
+		return elapsed
+	}
+
+	few := walk("FEW", 0)
+	many := walk("MANY", 1000)
+	t.Logf("Interest state check of %d messages took %v with 2 consumers, %v with 1002", numMsgs, few, many)
+	require_LessThan(t, many, 3*max(few, 10*time.Millisecond))
+}
+
 func TestNoRaceFileStorePurgeExAsyncTombstones(t *testing.T) {
 	fs, err := newFileStore(
 		FileStoreConfig{StoreDir: t.TempDir()},

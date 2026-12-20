@@ -636,6 +636,7 @@ type stream struct {
 	sch   chan struct{}                  // Channel to signal consumers.
 	sigq  *ipQueue[*cMsg]                // Intra-process queue for the messages to signal to the consumers.
 	csl   *gsl.GenericSublist[*consumer] // Consumer subscription list.
+	icm   []*consumer                    // Consumers matched by an interest check, reused. Write lock held.
 
 	// Leader will store seq/msgTrace in clustering mode. Used in applyStreamEntries
 	// to know if trace event should be sent after processing.
@@ -9335,14 +9336,44 @@ func (mset *stream) checkForInterest(seq uint64, obs *consumer) bool {
 }
 
 // Checks for interest given a sequence and subject.
+// Write lock should be held.
 func (mset *stream) checkForInterestWithSubject(seq uint64, subj string, obs *consumer) bool {
-	for _, o := range mset.consumers {
+	needs := func(o *consumer) bool {
 		// If this is us or we have a registered preAck for this consumer continue inspecting.
-		if o == obs || mset.hasPreAck(o, seq) {
-			continue
+		return o != obs && !mset.hasPreAck(o, seq) && o.needAck(seq, &subj)
+	}
+	if subj == _EMPTY_ {
+		subj, _ = mset.store.SubjectForSeq(seq)
+	}
+	if subj == _EMPTY_ {
+		// We can't read the subject, so let every consumer decide as needAck does.
+		for _, o := range mset.consumers {
+			if needs(o) {
+				return true
+			}
 		}
-		// Check if we need an ack.
-		if o.needAck(seq, &subj) {
+	} else {
+		// Only consumers whose filters match the subject can need the message. Find them in the
+		// consumer sublist, which also decides whether a published message is stored, rather
+		// than asking every consumer. Their locks are taken after the sublist's is released.
+		matched := mset.icm[:0]
+		mset.clsMu.RLock()
+		if mset.csl != nil {
+			mset.csl.Match(subj, func(o *consumer) {
+				matched = append(matched, o)
+			})
+		}
+		mset.clsMu.RUnlock()
+		interest := false
+		for _, o := range matched {
+			if needs(o) {
+				interest = true
+				break
+			}
+		}
+		clear(matched)
+		mset.icm = matched[:0]
+		if interest {
 			return true
 		}
 	}

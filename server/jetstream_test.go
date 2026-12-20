@@ -20021,6 +20021,102 @@ func TestJetStreamInterestStreamWithFilterSubjectsConsumer(t *testing.T) {
 	}
 }
 
+// A message is kept while any consumer whose filters match it still needs it, and removed once
+// none does, for overlapping and wildcard filters, after a filter update and on a work queue.
+func TestJetStreamInterestOnlyFromMatchingConsumers(t *testing.T) {
+	setup := func(t *testing.T, retention nats.RetentionPolicy, consumers map[string]string) (*Server, *nats.Conn, nats.JetStreamContext) {
+		t.Helper()
+		s := RunBasicJetStreamServer(t)
+		nc, js := jsClientConnect(t, s)
+		_, err := js.AddStream(&nats.StreamConfig{Name: "TEST", Subjects: []string{"foo.>"}, Retention: retention})
+		require_NoError(t, err)
+		for name, filter := range consumers {
+			_, err = js.AddConsumer("TEST", &nats.ConsumerConfig{Durable: name, FilterSubject: filter, AckPolicy: nats.AckExplicitPolicy})
+			require_NoError(t, err)
+		}
+		return s, nc, js
+	}
+	publish := func(t *testing.T, js nats.JetStreamContext, subjects ...string) {
+		t.Helper()
+		for _, subj := range subjects {
+			_, err := js.Publish(subj, nil)
+			require_NoError(t, err)
+		}
+	}
+	ack := func(t *testing.T, js nats.JetStreamContext, durable, filter string, n int) {
+		t.Helper()
+		sub, err := js.PullSubscribe(filter, durable, nats.BindStream("TEST"))
+		require_NoError(t, err)
+		defer sub.Unsubscribe()
+		msgs, err := sub.Fetch(n)
+		require_NoError(t, err)
+		require_Len(t, len(msgs), n)
+		for _, m := range msgs {
+			require_NoError(t, m.AckSync())
+		}
+	}
+	expect := func(t *testing.T, js nats.JetStreamContext, want uint64) {
+		t.Helper()
+		checkFor(t, 2*time.Second, 50*time.Millisecond, func() error {
+			si, err := js.StreamInfo("TEST")
+			if err != nil {
+				return err
+			}
+			if si.State.Msgs != want {
+				return fmt.Errorf("expected %d messages, got %d", want, si.State.Msgs)
+			}
+			return nil
+		})
+	}
+
+	t.Run("OverlappingFilters", func(t *testing.T) {
+		s, nc, js := setup(t, nats.InterestPolicy, map[string]string{"WIDE": "foo.*", "NARROW": "foo.bar"})
+		defer s.Shutdown()
+		defer nc.Close()
+		publish(t, js, "foo.bar", "foo.baz")
+		ack(t, js, "WIDE", "foo.*", 2)
+		expect(t, js, 1)
+		ack(t, js, "NARROW", "foo.bar", 1)
+		expect(t, js, 0)
+	})
+
+	t.Run("WildcardFilter", func(t *testing.T) {
+		s, nc, js := setup(t, nats.InterestPolicy, map[string]string{"W": "foo.*.x", "K": "foo.b.>"})
+		defer s.Shutdown()
+		defer nc.Close()
+		publish(t, js, "foo.a.x", "foo.b.x", "foo.b.y")
+		ack(t, js, "W", "foo.*.x", 2)
+		expect(t, js, 2)
+		ack(t, js, "K", "foo.b.>", 2)
+		expect(t, js, 0)
+	})
+
+	t.Run("FilterUpdate", func(t *testing.T) {
+		s, nc, js := setup(t, nats.InterestPolicy, map[string]string{"U": "foo.a", "V": "foo.b"})
+		defer s.Shutdown()
+		defer nc.Close()
+		publish(t, js, "foo.a", "foo.a", "foo.b", "foo.b")
+		_, err := js.UpdateConsumer("TEST", &nats.ConsumerConfig{Durable: "U", FilterSubject: "foo.b", AckPolicy: nats.AckExplicitPolicy})
+		require_NoError(t, err)
+		expect(t, js, 2)
+		ack(t, js, "U", "foo.b", 2)
+		expect(t, js, 2)
+		ack(t, js, "V", "foo.b", 2)
+		expect(t, js, 0)
+	})
+
+	t.Run("WorkQueue", func(t *testing.T) {
+		s, nc, js := setup(t, nats.WorkQueuePolicy, map[string]string{"A": "foo.a", "B": "foo.b"})
+		defer s.Shutdown()
+		defer nc.Close()
+		publish(t, js, "foo.a", "foo.b")
+		ack(t, js, "A", "foo.a", 1)
+		expect(t, js, 1)
+		ack(t, js, "B", "foo.b", 1)
+		expect(t, js, 0)
+	})
+}
+
 func TestJetStreamAckAllWithLargeFirstSequenceAndNoAckFloor(t *testing.T) {
 	s := RunBasicJetStreamServer(t)
 	defer s.Shutdown()
