@@ -7101,6 +7101,19 @@ func (o *consumer) cleanupNoInterestMessages(mset *stream, ignoreInterest bool) 
 		o.readStoredState()
 	}
 	start := o.asflr
+	// A deleted consumer only had interest in the messages its filters match, so only those can
+	// have lost their last interest. After a filter update the filters are already the new ones,
+	// and a message only the old ones matched may have lost interest, so then check them all.
+	var filters *gsl.SimpleSublist
+	var filter string
+	var wc bool
+	if ignoreInterest && o.subjf != nil {
+		if o.filters != nil {
+			filters = o.filters
+		} else {
+			filter, wc = o.subjf[0].subject, o.subjf[0].hasWildcard
+		}
+	}
 	o.mu.Unlock()
 
 	// Make sure we start at worst with first sequence in the stream.
@@ -7116,7 +7129,6 @@ func (o *consumer) cleanupNoInterestMessages(mset *stream, ignoreInterest bool) 
 		co = nil
 	}
 
-	var rmseqs []uint64
 	mset.mu.RLock()
 
 	// If over this amount of messages to check, optimistically call to checkInterestState().
@@ -7145,17 +7157,34 @@ func (o *consumer) cleanupNoInterestMessages(mset *stream, ignoreInterest bool) 
 	}
 
 	mset.mu.RUnlock()
-	mset.mu.Lock()
-	for seq := start; seq <= stop; seq++ {
-		if mset.noInterest(seq, co) {
-			rmseqs = append(rmseqs, seq)
-		}
-	}
-	mset.mu.Unlock()
 
-	// These can be removed.
-	for _, seq := range rmseqs {
-		mset.store.RemoveMsg(seq)
+	// Take the write lock for each message on its own: every check visits all consumers, and
+	// publishes and acks wait on this lock, so holding it for the whole walk stalls the stream.
+	var smv StoreMsg
+	for seq := start; seq <= stop; seq++ {
+		var sm *StoreMsg
+		var nseq uint64
+		var err error
+		if filters != nil {
+			sm, nseq, err = mset.store.LoadNextMsgMulti(filters, seq, &smv)
+		} else {
+			sm, nseq, err = mset.store.LoadNextMsg(filter, wc, seq, &smv)
+		}
+		if err == ErrStoreEOF || err == ErrStoreClosed {
+			break
+		} else if err != nil {
+			// We can't tell if this message matches, so keep it.
+			continue
+		}
+		if seq = nseq; seq > stop {
+			break
+		}
+		mset.mu.Lock()
+		noInterest := mset.noInterestWithSubject(seq, sm.subj, co)
+		mset.mu.Unlock()
+		if noInterest {
+			mset.store.RemoveMsg(seq)
+		}
 	}
 }
 
