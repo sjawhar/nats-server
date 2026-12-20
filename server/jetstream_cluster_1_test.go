@@ -13190,6 +13190,67 @@ func TestJetStreamClusterInterestCheckDoesNotCompactPastReplay(t *testing.T) {
 	require_Equal(t, mset.state().LastSeq, numMsgs)
 }
 
+// The periodic interest check of a replicated stream (the monitor's ticker) catches the interest
+// that leader changes and acknowledgements left unchecked. A stream updated in place from limits to
+// interest retention needs it as much as one created with interest retention, on every replica.
+func TestJetStreamClusterPeriodicInterestCheckAfterSwitchToInterest(t *testing.T) {
+	checkInterestStateT = 500 * time.Millisecond
+	checkInterestStateJ = 1
+	defer func() {
+		checkInterestStateT = defaultCheckInterestStateT
+		checkInterestStateJ = defaultCheckInterestStateJ
+	}()
+
+	c := createJetStreamClusterExplicit(t, "R3S", 3)
+	defer c.shutdown()
+	nc, js := jsClientConnect(t, c.randomServer())
+	defer nc.Close()
+
+	cfg := &nats.StreamConfig{Name: "TEST", Subjects: []string{"foo"}, Replicas: 3}
+	_, err := js.AddStream(cfg)
+	require_NoError(t, err)
+	cfg.Retention = nats.InterestPolicy
+	_, err = js.UpdateStream(cfg)
+	require_NoError(t, err)
+
+	var msets []*stream
+	for _, s := range c.servers {
+		mset, err := s.globalAccount().lookupStream("TEST")
+		require_NoError(t, err)
+		msets = append(msets, mset)
+	}
+	// Every replica applies the switch, and its one walk ends.
+	checkFor(t, 5*time.Second, 10*time.Millisecond, func() error {
+		for _, mset := range msets {
+			if !mset.isInterestRetention() || mset.cisrun.Load() || mset.interestWalkRequested() {
+				return errors.New("a replica has not finished the switch")
+			}
+		}
+		return nil
+	})
+
+	// From now on, only the periodic check walks the stream.
+	var mu sync.Mutex
+	passes := make(map[*stream]int)
+	hook := func(walked *stream) {
+		mu.Lock()
+		passes[walked]++
+		mu.Unlock()
+	}
+	testInterestWalkBeforeCompact.Store(&hook)
+	defer testInterestWalkBeforeCompact.Store(nil)
+	checkFor(t, 5*time.Second, 50*time.Millisecond, func() error {
+		mu.Lock()
+		defer mu.Unlock()
+		for _, mset := range msets {
+			if passes[mset] < 2 {
+				return fmt.Errorf("replica on %s walked %d times since the switch", mset.srv.Name(), passes[mset])
+			}
+		}
+		return nil
+	})
+}
+
 // An interest check that removes messages, or proposes their removal on a replicated stream, leaves
 // each consumer's check floor at the first message it removed, so the next check looks again, and
 // moves it past them once they are gone.
