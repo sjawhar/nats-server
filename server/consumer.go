@@ -7418,8 +7418,9 @@ var errAckFloorInvalid = errors.New("consumer ack floor is invalid")
 type interestFloor struct {
 	o        *consumer
 	mset     *stream
-	idx      int      // The consumer's place in a pass over the stream for all consumers.
-	subjects []string // The filter subjects, none for all.
+	store    StreamStore // The stream's store, read under the stream's lock.
+	idx      int         // The consumer's place in a pass over the stream for all consumers.
+	subjects []string    // The filter subjects, none for all.
 	filters  *gsl.SimpleSublist
 	filter   string
 	wc       bool
@@ -7455,6 +7456,7 @@ func (o *consumer) interestFloor(ss *StreamState) (*interestFloor, error) {
 	}
 	chkfloor := o.chkflr
 	o.mu.RUnlock()
+	f.store = mset.Store()
 
 	if err != nil {
 		return nil, err
@@ -7498,9 +7500,9 @@ func (f *interestFloor) walks() bool {
 // loadNext loads the first stored message at or after start that the filters match.
 func (f *interestFloor) loadNext(start uint64, smv *StoreMsg) (*StoreMsg, uint64, error) {
 	if f.filters != nil {
-		return f.mset.store.LoadNextMsgMulti(f.filters, start, smv)
+		return f.store.LoadNextMsgMulti(f.filters, start, smv)
 	}
-	return f.mset.store.LoadNextMsg(f.filter, f.wc, start, smv)
+	return f.store.LoadNextMsg(f.filter, f.wc, start, smv)
 }
 
 // matches reports whether the filters match subj.
@@ -7582,7 +7584,7 @@ func (o *consumer) checkStateForInterestStreamInBackground(mset *stream) {
 			// Clear before reading the state, so a request made during this pass queues another.
 			o.cisreq.Store(false)
 			var ss StreamState
-			mset.store.FastState(&ss)
+			mset.Store().FastState(&ss)
 			o.checkStateForInterestStream(&ss)
 			o.cisrun.Store(false)
 			// Take it again for a queued request, unless another go routine already has.

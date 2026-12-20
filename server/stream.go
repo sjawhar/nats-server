@@ -9164,8 +9164,9 @@ func (mset *stream) checkInterestState() {
 
 // walkInterestState is one pass of checkInterestState, made by requestInterestWalk.
 func (mset *stream) walkInterestState() {
+	store := mset.Store()
 	var ss StreamState
-	mset.store.FastState(&ss)
+	store.FastState(&ss)
 
 	asflr := uint64(math.MaxUint64)
 	mset.checkInterestFloors(&ss)
@@ -9183,7 +9184,7 @@ func (mset *stream) walkInterestState() {
 	// Only compact up to the current stream state, consumers may be ahead while replaying.
 	// A check floor of 0 means a consumer has not completed a check yet, and Compact(0) purges.
 	if rp == InterestPolicy && asflr != math.MaxUint64 && asflr > 0 {
-		mset.store.Compact(min(asflr, ss.LastSeq+1))
+		store.Compact(min(asflr, ss.LastSeq+1))
 	}
 }
 
@@ -9193,6 +9194,7 @@ func (mset *stream) walkInterestState() {
 // the walks read the stream once for each consumer. It returns the consumers whose ack floor is
 // past the stream's last sequence. It stops early when the stream stops.
 func (mset *stream) checkInterestFloors(ss *StreamState) (ahead []*consumer) {
+	store := mset.Store()
 	var floors []*interestFloor
 	byConsumer := make(map[*consumer]*interestFloor)
 	// The pass covers each consumer's walk: from the lowest first sequence to the highest
@@ -9233,9 +9235,9 @@ func (mset *stream) checkInterestFloors(ss *StreamState) (ahead []*consumer) {
 		var nseq uint64
 		var err error
 		if all {
-			sm, nseq, err = mset.store.LoadNextMsg(fwcs, true, seq, &smv)
+			sm, nseq, err = store.LoadNextMsg(fwcs, true, seq, &smv)
 		} else {
-			sm, nseq, err = mset.store.LoadNextMsgMulti(union, seq, &smv)
+			sm, nseq, err = store.LoadNextMsgMulti(union, seq, &smv)
 		}
 		if nseq > seq {
 			seq = nseq
@@ -9282,7 +9284,7 @@ func (mset *stream) checkInterestFloors(ss *StreamState) (ahead []*consumer) {
 			// follower moved its first sequence past it.
 			if didRemove {
 				var st StreamState
-				mset.store.FastState(&st)
+				store.FastState(&st)
 				if !mset.isClustered() || st.FirstSeq > seq {
 					break
 				}
