@@ -3679,6 +3679,153 @@ func TestNoRaceJetStreamInterestStateCheckSkipsNonMatchingConsumers(t *testing.T
 	require_LessThan(t, many, 3*max(few, 10*time.Millisecond))
 }
 
+// The interest checks that run at start and on a stream leader change must read the stored messages
+// once for all consumers, not once for each: with each consumer's messages spread over the blocks, a
+// block one consumer's walk loaded has left the cache by the time the next consumer's walk reaches it.
+func TestNoRaceJetStreamInterestStateCheckReadsTheStreamOnce(t *testing.T) {
+	const (
+		numConsumers = 100
+		numMsgs      = 60_000
+	)
+
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+
+	mset, err := s.globalAccount().addStreamWithStore(&StreamConfig{
+		Name:         "TEST",
+		Subjects:     []string{"foo.>"},
+		Retention:    InterestPolicy,
+		Storage:      FileStorage,
+		MaxConsumers: numConsumers + 1,
+	}, &FileStoreConfig{BlockSize: 4096, CacheExpire: time.Millisecond, SubjectStateExpire: time.Millisecond})
+	require_NoError(t, err)
+
+	// KEEP keeps every message. Each other consumer's subject is in most blocks.
+	_, err = mset.addConsumer(&ConsumerConfig{Durable: "KEEP", FilterSubject: "foo.>", AckPolicy: AckExplicit})
+	require_NoError(t, err)
+	msg := bytes.Repeat([]byte("Z"), 100)
+	for i := range numMsgs {
+		_, _, err = mset.store.StoreMsg(fmt.Sprintf("foo.c.%d", i%numConsumers), nil, msg, 0)
+		require_NoError(t, err)
+	}
+	// Each consumer starts after the stored messages, so all of its messages are below its ack floor.
+	var consumers []*consumer
+	for i := range numConsumers {
+		o, err := mset.addConsumer(&ConsumerConfig{
+			Durable:       fmt.Sprintf("C%d", i),
+			FilterSubject: fmt.Sprintf("foo.c.%d", i),
+			AckPolicy:     AckExplicit,
+			DeliverPolicy: DeliverByStartSequence,
+			OptStartSeq:   numMsgs + 1,
+		})
+		require_NoError(t, err)
+		consumers = append(consumers, o)
+	}
+
+	fs := mset.store.(*fileStore)
+	fs.mu.RLock()
+	numBlocks := uint64(len(fs.blks))
+	fs.mu.RUnlock()
+
+	check := func(name string, run func()) {
+		t.Helper()
+		// The check floors live in memory only, so a restart starts them over.
+		for _, o := range consumers {
+			o.mu.Lock()
+			o.chkflr = 0
+			o.mu.Unlock()
+		}
+		time.Sleep(50 * time.Millisecond)
+		before := fs.cacheLoads()
+		run()
+		loads := fs.cacheLoads() - before
+		t.Logf("%s: %d block loads for %d blocks", name, loads, numBlocks)
+		var ss StreamState
+		mset.store.FastState(&ss)
+		require_Equal(t, ss.Msgs, numMsgs)
+		for _, o := range consumers {
+			o.mu.RLock()
+			chkflr := o.chkflr
+			o.mu.RUnlock()
+			require_Equal(t, chkflr, numMsgs+1)
+		}
+		require_LessThan(t, loads, 3*numBlocks)
+	}
+	check("checkForOrphanMsgs", mset.checkForOrphanMsgs)
+	check("checkInterestState", mset.checkInterestState)
+}
+
+// Switching a stream from limits to interest retention checks the interest in its stored messages,
+// and must read them once for all consumers, as the checks at start and on a leader change do.
+func TestNoRaceJetStreamInterestSwitchReadsTheStreamOnce(t *testing.T) {
+	const (
+		numConsumers = 100
+		numMsgs      = 60_000
+	)
+
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+
+	cfg := &StreamConfig{
+		Name:         "TEST",
+		Subjects:     []string{"foo.>"},
+		Retention:    LimitsPolicy,
+		Storage:      FileStorage,
+		MaxConsumers: numConsumers + 1,
+	}
+	mset, err := s.globalAccount().addStreamWithStore(cfg,
+		&FileStoreConfig{BlockSize: 4096, CacheExpire: time.Millisecond, SubjectStateExpire: time.Millisecond})
+	require_NoError(t, err)
+
+	msg := bytes.Repeat([]byte("Z"), 100)
+	for i := range numMsgs {
+		_, _, err = mset.store.StoreMsg(fmt.Sprintf("foo.c.%d", i%numConsumers), nil, msg, 0)
+		require_NoError(t, err)
+	}
+	// KEEP keeps every message: a block whose messages all go is removed, and its loads with it
+	// from the count. Each other consumer starts after the stored messages, so after the switch it
+	// has acked every one of its own.
+	_, err = mset.addConsumer(&ConsumerConfig{Durable: "KEEP", FilterSubject: "foo.>", AckPolicy: AckExplicit})
+	require_NoError(t, err)
+	var consumers []*consumer
+	for i := range numConsumers {
+		o, err := mset.addConsumer(&ConsumerConfig{
+			Durable:       fmt.Sprintf("C%d", i),
+			FilterSubject: fmt.Sprintf("foo.c.%d", i),
+			AckPolicy:     AckExplicit,
+			DeliverPolicy: DeliverByStartSequence,
+			OptStartSeq:   numMsgs + 1,
+		})
+		require_NoError(t, err)
+		consumers = append(consumers, o)
+	}
+
+	fs := mset.store.(*fileStore)
+	fs.mu.RLock()
+	numBlocks := uint64(len(fs.blks))
+	fs.mu.RUnlock()
+	time.Sleep(50 * time.Millisecond)
+
+	before := fs.cacheLoads()
+	ncfg := *cfg
+	ncfg.Retention = InterestPolicy
+	require_NoError(t, mset.update(&ncfg))
+	loads := fs.cacheLoads() - before
+	t.Logf("Switch to interest retention: %d block loads for %d blocks", loads, numBlocks)
+
+	var ss StreamState
+	mset.store.FastState(&ss)
+	require_Equal(t, ss.Msgs, numMsgs)
+	// Every consumer's check ran: its check floor is past the messages it acked.
+	for _, o := range consumers {
+		o.mu.RLock()
+		chkflr := o.chkflr
+		o.mu.RUnlock()
+		require_Equal(t, chkflr, numMsgs+1)
+	}
+	require_LessThan(t, loads, 3*numBlocks)
+}
+
 func TestNoRaceFileStorePurgeExAsyncTombstones(t *testing.T) {
 	fs, err := newFileStore(
 		FileStoreConfig{StoreDir: t.TempDir()},

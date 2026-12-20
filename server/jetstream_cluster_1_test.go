@@ -13190,6 +13190,93 @@ func TestJetStreamClusterInterestCheckDoesNotCompactPastReplay(t *testing.T) {
 	require_Equal(t, mset.state().LastSeq, numMsgs)
 }
 
+// An interest check that removes messages, or proposes their removal on a replicated stream, leaves
+// each consumer's check floor at the first message it removed, so the next check looks again, and
+// moves it past them once they are gone.
+func TestJetStreamClusterInterestStateCheckRetryFloor(t *testing.T) {
+	const numMsgs = 10
+	for _, replicas := range []int{1, 3} {
+		t.Run(fmt.Sprintf("R%d", replicas), func(t *testing.T) {
+			c := createJetStreamClusterExplicit(t, "R3S", 3)
+			defer c.shutdown()
+
+			nc, js := jsClientConnect(t, c.randomServer())
+			defer nc.Close()
+
+			_, err := js.AddStream(&nats.StreamConfig{
+				Name:      "TEST",
+				Subjects:  []string{"foo.*"},
+				Retention: nats.InterestPolicy,
+				Replicas:  replicas,
+			})
+			require_NoError(t, err)
+			_, err = js.AddConsumer("TEST", &nats.ConsumerConfig{Durable: "KEEP", FilterSubject: "foo.*", AckPolicy: nats.AckExplicitPolicy})
+			require_NoError(t, err)
+			for i := range numMsgs {
+				_, err = js.Publish([]string{"foo.a", "foo.b"}[i%2], nil)
+				require_NoError(t, err)
+			}
+			for _, name := range []string{"a", "b"} {
+				_, err = js.AddConsumer("TEST", &nats.ConsumerConfig{
+					Durable:       strings.ToUpper(name),
+					FilterSubject: "foo." + name,
+					AckPolicy:     nats.AckExplicitPolicy,
+				})
+				require_NoError(t, err)
+			}
+			c.waitOnAllCurrent()
+
+			// Every replica loses KEEP without its cleanup, so no consumer needs the messages.
+			for _, s := range c.servers {
+				if m, err := s.globalAccount().lookupStream("TEST"); err == nil {
+					if keep := m.lookupConsumer("KEEP"); keep != nil {
+						m.mu.Lock()
+						m.removeConsumer(keep)
+						m.mu.Unlock()
+					}
+				}
+			}
+			sl := c.streamLeader(globalAccountName, "TEST")
+			mset, err := sl.globalAccount().lookupStream("TEST")
+			require_NoError(t, err)
+			require_True(t, mset.lookupConsumer("KEEP") == nil)
+
+			// A and B have acknowledged every message, as their acks to the leader would leave them.
+			for _, name := range []string{"A", "B"} {
+				o := mset.lookupConsumer(name)
+				o.mu.Lock()
+				o.setStoreState(&ConsumerState{
+					Delivered: SequencePair{numMsgs / 2, numMsgs},
+					AckFloor:  SequencePair{numMsgs / 2, numMsgs},
+				})
+				o.chkflr = 0
+				o.mu.Unlock()
+			}
+			chkflr := func(name string) uint64 {
+				o := mset.lookupConsumer(name)
+				o.mu.RLock()
+				defer o.mu.RUnlock()
+				return o.chkflr
+			}
+			require_Equal(t, mset.state().Msgs, numMsgs)
+			mset.checkInterestState()
+			// The first message each asked to remove: foo.a at 1, foo.b at 2.
+			require_Equal(t, chkflr("A"), 1)
+			require_Equal(t, chkflr("B"), 2)
+
+			checkFor(t, 5*time.Second, 100*time.Millisecond, func() error {
+				if state := mset.state(); state.Msgs != 0 {
+					return fmt.Errorf("expected the messages to be removed, %d left", state.Msgs)
+				}
+				return nil
+			})
+			mset.checkInterestState()
+			require_Equal(t, chkflr("A"), numMsgs+1)
+			require_Equal(t, chkflr("B"), numMsgs+1)
+		})
+	}
+}
+
 func TestJetStreamClusterPrepareForWALReplayTruncatesStore(t *testing.T) {
 	s := RunBasicJetStreamServer(t)
 	defer s.Shutdown()
