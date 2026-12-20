@@ -4953,6 +4953,15 @@ func (js *jetStream) monitorStream(mset *stream, sa *streamAssignment, sendSnaps
 			} else {
 				stopMigrationMonitoring()
 			}
+			// An update can change the retention in place. The assignment holds the new config
+			// before the stream applies it, so it decides whether the periodic check runs.
+			if interest := sa != nil && sa.Config != nil && sa.Config.Retention != LimitsPolicy; interest && cist == nil {
+				cist = time.NewTicker(checkInterestInterval)
+				cistc = cist.C
+			} else if !interest && cist != nil {
+				cist.Stop()
+				cist, cistc = nil, nil
+			}
 		case <-posCh:
 			var update bool
 			resps := posQ.pop()
