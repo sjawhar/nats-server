@@ -1527,7 +1527,9 @@ func (mset *stream) setLeader(isLeader bool, term uint64) error {
 
 	// If we are interest based make sure to check consumers.
 	// This is to make sure we process any outstanding acks.
-	mset.checkInterestState()
+	// The check can read the whole stream, and a leader change must not wait for it, so it runs
+	// in its own go routine. It only removes messages no consumer needs.
+	go mset.checkInterestState()
 
 	return nil
 }
@@ -3053,9 +3055,9 @@ func (mset *stream) updateWithAdvisory(config *StreamConfig, sendAdvisory bool, 
 			c.mu.Unlock()
 		}
 		// If we're switching to interest, force a check of the interest of existing stream
-		// messages, in one pass for all consumers.
+		// messages, in its own go routine, as on a leader change.
 		if cfg.Retention == InterestPolicy {
-			mset.checkInterestFloors(&ss)
+			go mset.checkInterestState()
 		}
 		mset.mu.Lock()
 	}
@@ -9919,6 +9921,15 @@ func (a *Account) RestoreStream(ncfg *StreamConfig, r io.Reader) (*stream, error
 // This is to check for dangling messages on interest and workqueue retention streams. Only called on account enable.
 // Issue https://github.com/nats-io/nats-server/issues/3612
 func (mset *stream) checkForOrphanMsgs() {
+	if mset == nil || !mset.isInterestRetention() {
+		return
+	}
+	// One stream-wide interest walk at a time, shared with checkInterestState.
+	if !mset.cisrun.CompareAndSwap(false, true) {
+		return
+	}
+	defer mset.cisrun.Store(false)
+
 	mset.mu.RLock()
 	accName, stream := mset.acc.Name, mset.cfg.Name
 

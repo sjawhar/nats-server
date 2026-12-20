@@ -8721,11 +8721,10 @@ func (js *jetStream) monitorConsumer(o *consumer, ca *consumerAssignment) {
 
 			// Process the change.
 			if err := js.processConsumerLeaderChange(o, isLeader, lc.term); err == nil {
-				// Check our state if we are under an interest based stream.
+				// Check our state if we are under an interest based stream. The check can read
+				// the whole stream, and a leader change must not wait for it.
 				if mset := o.getStream(); mset != nil {
-					var ss StreamState
-					mset.store.FastState(&ss)
-					o.checkStateForInterestStream(&ss)
+					o.checkStateForInterestStreamInBackground(mset)
 				}
 			}
 
@@ -9248,12 +9247,12 @@ func (js *jetStream) applyConsumerEntries(o *consumer, ce *CommittedEntry) error
 			}
 			// Check our interest state if applicable.
 			if mset := o.getStream(); mset != nil {
-				var ss StreamState
-				mset.store.FastState(&ss)
-				// We used to register preacks here if our ack floor was higher than the last sequence.
-				// Now when streams catch up they properly call checkInterestState() and periodically run this as well.
-				// If our states drift this could have allocated lots of pre-acks.
-				o.checkStateForInterestStream(&ss)
+				// This runs on the apply path, so start the check in its own go routine. We used
+				// to register preacks here if our ack floor was higher than the last sequence.
+				// Now when streams catch up they properly call checkInterestState() and
+				// periodically run this as well. If our states drift this could have allocated
+				// lots of pre-acks.
+				o.checkStateForInterestStreamInBackground(mset)
 			}
 
 		} else if e.Type == EntryRemovePeer {
@@ -9381,14 +9380,11 @@ func (js *jetStream) applyConsumerMsgOpLocked(o *consumer, buf []byte) (afterUnl
 		if resetErr == nil && o.store != nil {
 			o.store.Reset(sseq - 1)
 		}
-		// Cleanup messages that lost interest, once our lock is released.
+		// Cleanup messages that lost interest, once our lock is released, in its own go routine.
 		var checkInterest func()
 		if resetErr == nil && o.retention == InterestPolicy {
 			if mset := o.mset; mset != nil {
-				checkInterest = func() {
-					ss := mset.state()
-					o.checkStateForInterestStream(&ss)
-				}
+				checkInterest = func() { o.checkStateForInterestStreamInBackground(mset) }
 			}
 		}
 		// Recalculate pending, and re-trigger message delivery.

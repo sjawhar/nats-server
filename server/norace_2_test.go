@@ -3810,19 +3810,25 @@ func TestNoRaceJetStreamInterestSwitchReadsTheStreamOnce(t *testing.T) {
 	ncfg := *cfg
 	ncfg.Retention = InterestPolicy
 	require_NoError(t, mset.update(&ncfg))
+	// The switch's check runs in its own go routine: wait for every consumer's check floor to
+	// pass the messages it acked.
+	checkFor(t, 30*time.Second, 50*time.Millisecond, func() error {
+		for _, o := range consumers {
+			o.mu.RLock()
+			chkflr := o.chkflr
+			o.mu.RUnlock()
+			if chkflr != numMsgs+1 {
+				return fmt.Errorf("a consumer's check floor is %d", chkflr)
+			}
+		}
+		return nil
+	})
 	loads := fs.cacheLoads() - before
 	t.Logf("Switch to interest retention: %d block loads for %d blocks", loads, numBlocks)
 
 	var ss StreamState
 	mset.store.FastState(&ss)
 	require_Equal(t, ss.Msgs, numMsgs)
-	// Every consumer's check ran: its check floor is past the messages it acked.
-	for _, o := range consumers {
-		o.mu.RLock()
-		chkflr := o.chkflr
-		o.mu.RUnlock()
-		require_Equal(t, chkflr, numMsgs+1)
-	}
 	require_LessThan(t, loads, 3*numBlocks)
 }
 

@@ -458,6 +458,7 @@ type consumer struct {
 	adflr             uint64             // ack delivery floor
 	asflr             uint64             // ack store floor
 	chkflr            uint64             // our check floor, interest streams only.
+	cisrun            atomic.Bool        // Indicates one checkStateForInterestStreamInBackground is already running.
 	npc               int64              // Num Pending Count
 	npf               uint64             // Num Pending Floor Sequence
 	dsubj             string
@@ -3034,13 +3035,11 @@ VALID:
 	}
 	if o.store != nil {
 		o.store.Reset(seq - 1)
-		// Cleanup messages that lost interest.
+		// Cleanup messages that lost interest, in its own go routine so a reset does not wait for
+		// a walk of the stream.
 		if o.retention == InterestPolicy {
 			if mset := o.mset; mset != nil {
-				o.mu.Unlock()
-				ss := mset.state()
-				o.checkStateForInterestStream(&ss)
-				o.mu.Lock()
+				o.checkStateForInterestStreamInBackground(mset)
 			}
 		}
 	}
@@ -7565,6 +7564,21 @@ func (f *interestFloor) finish(next uint64) {
 		o.chkflr = retry
 	}
 	o.mu.Unlock()
+}
+
+// If we are a consumer of an interest or workqueue policy stream, process that state and make sure consistent.
+// It runs checkStateForInterestStream in its own go routine, unless one started here is already
+// running, so a leader change does not wait for a walk of the stream.
+func (o *consumer) checkStateForInterestStreamInBackground(mset *stream) {
+	if !o.cisrun.CompareAndSwap(false, true) {
+		return
+	}
+	go func() {
+		defer o.cisrun.Store(false)
+		var ss StreamState
+		mset.store.FastState(&ss)
+		o.checkStateForInterestStream(&ss)
+	}()
 }
 
 // If we are a consumer of an interest or workqueue policy stream, process that state and make sure consistent.
