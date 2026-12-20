@@ -9162,6 +9162,10 @@ func (mset *stream) checkInterestState() {
 	mset.requestInterestWalk(interestWalkState)
 }
 
+// testInterestWalkBeforeCompact, when a test stores a function in it, runs in walkInterestState
+// between its read of the consumers' check floors and its Compact.
+var testInterestWalkBeforeCompact atomic.Pointer[func(mset *stream)]
+
 // walkInterestState is one pass of checkInterestState, made by requestInterestWalk.
 func (mset *stream) walkInterestState() {
 	store := mset.Store()
@@ -9170,11 +9174,19 @@ func (mset *stream) walkInterestState() {
 
 	asflr := uint64(math.MaxUint64)
 	mset.checkInterestFloors(&ss)
+	// Each consumer's reset count when its floor was read: a reset since then lowers the floor
+	// (resetLocalStartingSeq), so a Compact to the floor read here would remove messages the reset
+	// consumer needs again.
+	gens := make(map[*consumer]uint64)
 	for _, o := range mset.getConsumers() {
 		o.mu.RLock()
-		chkflr := o.chkflr
+		chkflr, chkgen := o.chkflr, o.chkgen
 		o.mu.RUnlock()
 		asflr = min(asflr, chkflr)
+		gens[o] = chkgen
+	}
+	if hook := testInterestWalkBeforeCompact.Load(); hook != nil {
+		(*hook)(mset)
 	}
 
 	mset.cfgMu.RLock()
@@ -9184,8 +9196,29 @@ func (mset *stream) walkInterestState() {
 	// Only compact up to the current stream state, consumers may be ahead while replaying.
 	// A check floor of 0 means a consumer has not completed a check yet, and Compact(0) purges.
 	if rp == InterestPolicy && asflr != math.MaxUint64 && asflr > 0 {
+		// A consumer reset since its floor was read: compact in a queued pass, on the floors as
+		// they are then, instead of on these.
+		if interestFloorsReset(gens) {
+			mset.cisreq[interestWalkState].Store(true)
+			return
+		}
 		store.Compact(min(asflr, ss.LastSeq+1))
 	}
+}
+
+// interestFloorsReset reports whether any consumer in gens has been reset since its reset count
+// was read into gens. A consumer created since then is not: interest retention keeps a message
+// only for the interest that exists while it is stored, so the walk owes a new consumer nothing.
+func interestFloorsReset(gens map[*consumer]uint64) bool {
+	for o, gen := range gens {
+		o.mu.RLock()
+		reset := o.chkgen != gen
+		o.mu.RUnlock()
+		if reset {
+			return true
+		}
+	}
+	return false
 }
 
 // checkInterestFloors does what checkStateForInterestStream does for each consumer, in one pass over

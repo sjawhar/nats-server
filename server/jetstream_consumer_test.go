@@ -15660,6 +15660,91 @@ func TestJetStreamInterestCheckAfterBackwardResetKeepsMessages(t *testing.T) {
 	}
 }
 
+// The stream's interest walk reads every consumer's check floor and then compacts the stream to
+// the lowest. A consumer reset between the two needs messages below the floors again, so the walk
+// must not compact on the floors it read before the reset. The messages here have no interest left
+// when the floors are read, as on a replica, whose acknowledgements propose a removal rather than
+// make it, so only the walk's Compact removes them.
+func TestJetStreamInterestWalkKeepsMessagesForAResetBeforeItsCompact(t *testing.T) {
+	const numMsgs = 100
+	for _, storage := range []StorageType{FileStorage, MemoryStorage} {
+		t.Run(storage.String(), func(t *testing.T) {
+			s := RunBasicJetStreamServer(t)
+			defer s.Shutdown()
+			nc, js := jsClientConnect(t, s)
+			defer nc.Close()
+
+			mset, err := s.globalAccount().addStream(&StreamConfig{
+				Name:      "TEST",
+				Subjects:  []string{"foo"},
+				Retention: InterestPolicy,
+				Storage:   storage,
+			})
+			require_NoError(t, err)
+			a, err := mset.addConsumer(&ConsumerConfig{Durable: "A", AckPolicy: AckExplicit})
+			require_NoError(t, err)
+			b, err := mset.addConsumer(&ConsumerConfig{Durable: "B", AckPolicy: AckExplicit})
+			require_NoError(t, err)
+			for range numMsgs {
+				_, err = js.Publish("foo", nil)
+				require_NoError(t, err)
+			}
+			// No walk may read the state below before the hook is in place: a walk the stream's
+			// creation started late would compact the stored messages away. Holding the walk guard
+			// queues any such request, and the walk this test starts takes it.
+			checkFor(t, 5*time.Second, 10*time.Millisecond, func() error {
+				if !mset.cisrun.CompareAndSwap(false, true) {
+					return errors.New("an interest walk is running")
+				}
+				return nil
+			})
+			// Both consumers have acknowledged every message and an earlier check has moved their
+			// floors past them, while the messages are still stored.
+			for _, o := range []*consumer{a, b} {
+				o.mu.Lock()
+				err = o.store.Update(&ConsumerState{
+					Delivered: SequencePair{Consumer: numMsgs, Stream: numMsgs},
+					AckFloor:  SequencePair{Consumer: numMsgs, Stream: numMsgs},
+				})
+				o.chkflr = numMsgs + 1
+				o.mu.Unlock()
+				require_NoError(t, err)
+			}
+
+			// B goes back to the start after the walk has read the floors and before it compacts.
+			var passes atomic.Int32
+			hook := func(walked *stream) {
+				if walked == mset && passes.Add(1) == 1 {
+					_, _, err := b.resetStartingSeq(1, _EMPTY_, false, false)
+					require_NoError(t, err)
+				}
+			}
+			testInterestWalkBeforeCompact.Store(&hook)
+			defer testInterestWalkBeforeCompact.Store(nil)
+			mset.cisrun.Store(false)
+			mset.checkInterestState()
+			checkFor(t, 5*time.Second, 10*time.Millisecond, func() error {
+				if mset.cisrun.Load() {
+					return errors.New("the interest walk is running")
+				}
+				return nil
+			})
+
+			var ss StreamState
+			mset.store.FastState(&ss)
+			require_Equal(t, ss.Msgs, numMsgs)
+			require_True(t, passes.Load() >= 2)
+			sub, err := js.PullSubscribe("foo", "B", nats.Bind("TEST", "B"))
+			require_NoError(t, err)
+			msgs, err := sub.Fetch(1, nats.MaxWait(5*time.Second))
+			require_NoError(t, err)
+			meta, err := msgs[0].Metadata()
+			require_NoError(t, err)
+			require_Equal(t, meta.Sequence.Stream, 1)
+		})
+	}
+}
+
 func TestJetStreamInterestCheckRequestsDuringWalk(t *testing.T) {
 	for _, scenario := range []string{"ConsumerReset", "RetentionSwitch", "Burst"} {
 		t.Run(scenario, func(t *testing.T) {
