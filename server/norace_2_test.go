@@ -3832,6 +3832,128 @@ func TestNoRaceJetStreamInterestSwitchReadsTheStreamOnce(t *testing.T) {
 	require_LessThan(t, loads, 3*numBlocks)
 }
 
+// A restarted server applies a snapshot of each of its consumers, and each asks for an interest
+// check. On a slow disk those checks must read the stream one at a time: each holds the store's
+// read lock while it reads a block from disk, the stream's catchup writes wait for the store, and
+// with every consumer's check reading at once the writes wait behind all of them, and the meta
+// layer's creation of each recovered consumer waits behind the writes.
+func TestNoRaceJetStreamInterestChecksOnASlowDisk(t *testing.T) {
+	const (
+		numConsumers = 50
+		numMsgs      = 20_000
+		blockSize    = 4096
+	)
+
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+
+	mset, err := s.globalAccount().addStreamWithStore(&StreamConfig{
+		Name:         "TEST",
+		Subjects:     []string{"foo.>"},
+		Retention:    InterestPolicy,
+		Storage:      FileStorage,
+		MaxConsumers: numConsumers + 1,
+	}, &FileStoreConfig{BlockSize: blockSize, CacheExpire: time.Millisecond, SubjectStateExpire: time.Millisecond, AsyncFlush: true})
+	require_NoError(t, err)
+
+	// KEEP keeps every message, so the checks remove none. Each other consumer's subject is in
+	// most blocks, and each consumer starts after the stored messages.
+	_, err = mset.addConsumer(&ConsumerConfig{Durable: "KEEP", FilterSubject: "foo.>", AckPolicy: AckExplicit})
+	require_NoError(t, err)
+	msg := bytes.Repeat([]byte("Z"), 100)
+	for i := range numMsgs {
+		_, _, err = mset.store.StoreMsg(fmt.Sprintf("foo.c.%d", i%numConsumers), nil, msg, 0)
+		require_NoError(t, err)
+	}
+	var consumers []*consumer
+	for i := range numConsumers {
+		o, err := mset.addConsumer(&ConsumerConfig{
+			Durable:       fmt.Sprintf("C%d", i),
+			FilterSubject: fmt.Sprintf("foo.c.%d", i),
+			AckPolicy:     AckExplicit,
+			DeliverPolicy: DeliverByStartSequence,
+			OptStartSeq:   numMsgs + 1,
+		})
+		require_NoError(t, err)
+		consumers = append(consumers, o)
+	}
+	floorsAt := func(want uint64) error {
+		for _, o := range consumers {
+			o.mu.RLock()
+			chkflr := o.chkflr
+			o.mu.RUnlock()
+			if chkflr != want {
+				return fmt.Errorf("consumer %s's check floor is %d, not %d", o.name, chkflr, want)
+			}
+		}
+		return nil
+	}
+	mset.checkInterestState()
+	require_NoError(t, floorsAt(numMsgs+1))
+
+	// The last block keeps room for the store below, so it needs no new block from the disk.
+	fs := mset.store.(*fileStore)
+	for {
+		fs.mu.RLock()
+		lmb := fs.lmb
+		fs.mu.RUnlock()
+		if lmb.blkSize()+3*fileStoreMsgSize("foo.x", nil, msg) <= blockSize {
+			break
+		}
+		_, _, err = fs.StoreMsg("foo.x", nil, msg, 0)
+		require_NoError(t, err)
+	}
+	fs.mu.RLock()
+	blks := append([]*msgBlock(nil), fs.blks...)
+	lmb := fs.lmb
+	fs.mu.RUnlock()
+	for _, mb := range blks {
+		require_NoError(t, mb.flushPendingMsgs())
+		if mb != lmb {
+			mb.tryForceExpireCache()
+		}
+	}
+	// The check floors live in memory only, so a restart starts them over.
+	for _, o := range consumers {
+		o.mu.Lock()
+		o.chkflr = 0
+		o.mu.Unlock()
+	}
+
+	// A disk that does not answer until the test lets it.
+	dios := newDiskIOSemaphore(minConcurrentIOs)
+	for range dios.cap() {
+		dios.acquire()
+	}
+	release := sync.OnceFunc(func() {
+		for range dios.cap() {
+			dios.release()
+		}
+	})
+	defer release()
+	fs.mu.Lock()
+	fs.dios = dios
+	fs.mu.Unlock()
+
+	for _, o := range consumers {
+		o.checkStateForInterestStreamInBackground(mset)
+	}
+	checkFor(t, 2*time.Second, time.Millisecond, func() error {
+		if dios.waiters.Load() == 0 {
+			return errors.New("no check is reading yet")
+		}
+		return nil
+	})
+	// Let every check that would read at the same time reach the disk.
+	time.Sleep(200 * time.Millisecond)
+	readers := dios.waiters.Load()
+	release()
+	checkFor(t, time.Minute, 10*time.Millisecond, func() error { return floorsAt(numMsgs + 1) })
+	if readers != 1 {
+		t.Fatalf("%d interest checks waited on the disk at once, want 1", readers)
+	}
+}
+
 // A stream leader change and a switch to interest retention check the interest in every stored
 // message, which can mean reading the whole stream from disk. Publishes must not wait for that.
 func TestNoRaceJetStreamClusterInterestCheckDoesNotStallPublishes(t *testing.T) {
