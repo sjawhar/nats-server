@@ -606,8 +606,11 @@ type stream struct {
 	mqch      chan struct{}           // The monitor's quit channel.
 	active    bool                    // Indicates that there are active internal subscriptions (for the subject filters)
 	// and/or mirror/sources consumers are scheduled to be established or already started.
-	closed        atomic.Bool // Set to true when stop() is called on the stream.
-	cisrun        atomic.Bool // Indicates one checkInterestState is already running.
+	closed atomic.Bool // Set to true when stop() is called on the stream.
+	cisrun atomic.Bool // Indicates one stream-wide interest walk is running.
+	// cisreq[interestWalkState] and cisreq[interestWalkOrphan] indicate that a walk of that kind
+	// has been requested while one runs, so it gets its own pass once that one ends.
+	cisreq        [numInterestWalks]atomic.Bool
 	restoring     bool
 	restoreLeader bool
 	restoreTerm   uint64
@@ -9092,6 +9095,62 @@ var (
 	checkInterestStateJ = defaultCheckInterestStateJ // Jitter (secs)
 )
 
+// The stream-wide interest walks, each of which reads the whole stream, so only one runs at a time.
+const (
+	interestWalkState  = iota // checkInterestState
+	interestWalkOrphan        // checkForOrphanMsgs
+	numInterestWalks
+)
+
+// requestInterestWalk runs the stream-wide interest walk of kind, one walk at a time. A request
+// that arrives while a walk runs is queued, so the state it was made for is always checked: at
+// most one more pass of each kind runs, and none is lost. It runs the walk in the calling go
+// routine when no other walk is running, so a caller that waits for its pass still gets one.
+func (mset *stream) requestInterestWalk(kind int) {
+	mset.cisreq[kind].Store(true)
+	if !mset.cisrun.CompareAndSwap(false, true) {
+		return
+	}
+	for {
+		var ran bool
+		for k := range mset.cisreq {
+			// Clear before reading the state, so a request made during this pass queues another.
+			if mset.cisreq[k].CompareAndSwap(true, false) {
+				mset.runInterestWalk(k)
+				ran = true
+			}
+		}
+		if ran {
+			continue
+		}
+		mset.cisrun.Store(false)
+		// Take it again for a queued request, unless another go routine already has.
+		if !mset.interestWalkRequested() || !mset.cisrun.CompareAndSwap(false, true) {
+			return
+		}
+	}
+}
+
+// interestWalkRequested reports whether a walk of any kind is queued.
+func (mset *stream) interestWalkRequested() bool {
+	for k := range mset.cisreq {
+		if mset.cisreq[k].Load() {
+			return true
+		}
+	}
+	return false
+}
+
+// runInterestWalk makes one pass of the walk of kind, reading the state as it is now.
+func (mset *stream) runInterestWalk(kind int) {
+	switch kind {
+	case interestWalkState:
+		mset.walkInterestState()
+	case interestWalkOrphan:
+		mset.walkForOrphanMsgs()
+	}
+}
+
 // Will check for interest retention and make sure messages
 // that have been acked are processed and removed.
 // This will check the ack floors of all consumers, and adjust our first sequence accordingly.
@@ -9100,13 +9159,11 @@ func (mset *stream) checkInterestState() {
 		// If we are limits based nothing to do.
 		return
 	}
+	mset.requestInterestWalk(interestWalkState)
+}
 
-	// Ensure only one of these runs at the same time.
-	if !mset.cisrun.CompareAndSwap(false, true) {
-		return
-	}
-	defer mset.cisrun.Store(false)
-
+// walkInterestState is one pass of checkInterestState, made by requestInterestWalk.
+func (mset *stream) walkInterestState() {
 	var ss StreamState
 	mset.store.FastState(&ss)
 
@@ -9925,18 +9982,17 @@ func (mset *stream) checkForOrphanMsgs() {
 		return
 	}
 	// One stream-wide interest walk at a time, shared with checkInterestState.
-	if !mset.cisrun.CompareAndSwap(false, true) {
-		return
-	}
-	defer mset.cisrun.Store(false)
+	mset.requestInterestWalk(interestWalkOrphan)
+}
 
+// walkForOrphanMsgs is one pass of checkForOrphanMsgs, made by requestInterestWalk.
+func (mset *stream) walkForOrphanMsgs() {
 	mset.mu.RLock()
 	accName, stream := mset.acc.Name, mset.cfg.Name
 
 	var ss StreamState
 	mset.store.FastState(&ss)
 	mset.mu.RUnlock()
-
 	for _, o := range mset.checkInterestFloors(&ss) {
 		o.mu.RLock()
 		s, consumer := o.srv, o.name

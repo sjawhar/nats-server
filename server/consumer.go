@@ -458,7 +458,8 @@ type consumer struct {
 	adflr             uint64             // ack delivery floor
 	asflr             uint64             // ack store floor
 	chkflr            uint64             // our check floor, interest streams only.
-	cisrun            atomic.Bool        // Indicates one checkStateForInterestStreamInBackground is already running.
+	cisrun            atomic.Bool        // Indicates one background interest check is running.
+	cisreq            atomic.Bool        // Indicates another background interest check has been requested.
 	npc               int64              // Num Pending Count
 	npf               uint64             // Num Pending Floor Sequence
 	dsubj             string
@@ -7567,17 +7568,28 @@ func (f *interestFloor) finish(next uint64) {
 }
 
 // If we are a consumer of an interest or workqueue policy stream, process that state and make sure consistent.
-// It runs checkStateForInterestStream in its own go routine, unless one started here is already
-// running, so a leader change does not wait for a walk of the stream.
+// It runs checkStateForInterestStream in its own go routine, so a leader change, a reset or an
+// apply does not wait for a walk of the stream. A request that arrives while a walk runs is
+// queued, so the state it was made for is always checked: at most one more pass runs, and none is
+// lost.
 func (o *consumer) checkStateForInterestStreamInBackground(mset *stream) {
+	o.cisreq.Store(true)
 	if !o.cisrun.CompareAndSwap(false, true) {
 		return
 	}
 	go func() {
-		defer o.cisrun.Store(false)
-		var ss StreamState
-		mset.store.FastState(&ss)
-		o.checkStateForInterestStream(&ss)
+		for {
+			// Clear before reading the state, so a request made during this pass queues another.
+			o.cisreq.Store(false)
+			var ss StreamState
+			mset.store.FastState(&ss)
+			o.checkStateForInterestStream(&ss)
+			o.cisrun.Store(false)
+			// Take it again for a queued request, unless another go routine already has.
+			if !o.cisreq.Load() || !o.cisrun.CompareAndSwap(false, true) {
+				return
+			}
+		}
 	}()
 }
 
