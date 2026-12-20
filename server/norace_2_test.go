@@ -4629,3 +4629,162 @@ func TestNoRaceNoDroppedMsgOnSubCloseForRouteOrLeafDelivery(t *testing.T) {
 	check(&qs2Count)
 	check(&qs3Count)
 }
+
+// A consumer that catches up through a backlog of an interest stream acknowledges every message,
+// and in a replicated stream each acknowledgement that removes a message's last interest is
+// replicated too. Publishes must still be acknowledged while it drains, as with limits retention.
+func TestNoRaceJetStreamClusterInterestDrainDoesNotStallPublishes(t *testing.T) {
+	const (
+		numBacklog = 300_000
+		batch      = 1000
+	)
+	test := func(t *testing.T, retention nats.RetentionPolicy, ackPolicy nats.AckPolicy, pace time.Duration, cold bool) {
+		c := createJetStreamClusterExplicit(t, "R3S", 3)
+		defer c.shutdown()
+
+		nc, js := jsClientConnect(t, c.randomServer())
+		defer nc.Close()
+
+		_, err := js.AddStream(&nats.StreamConfig{
+			Name:      "TEST",
+			Subjects:  []string{"foo.*"},
+			Retention: retention,
+			Replicas:  3,
+		})
+		require_NoError(t, err)
+		_, err = js.AddConsumer("TEST", &nats.ConsumerConfig{
+			Durable:       "DRAIN",
+			FilterSubject: "foo.backlog",
+			AckPolicy:     ackPolicy,
+			MaxAckPending: -1,
+		})
+		require_NoError(t, err)
+
+		msg := bytes.Repeat([]byte("Z"), 512)
+		for i := range numBacklog {
+			_, err = js.PublishAsync("foo.backlog", msg)
+			require_NoError(t, err)
+			if (i+1)%batch == 0 {
+				select {
+				case <-js.PublishAsyncComplete():
+				case <-time.After(time.Minute):
+					t.Fatalf("Did not receive completion signal")
+				}
+			}
+		}
+
+		sl := c.streamLeader(globalAccountName, "TEST")
+		mset, err := sl.GlobalAccount().lookupStream("TEST")
+		require_NoError(t, err)
+		before, _, _ := mset.raftNode().Progress()
+
+		// Publish steadily while DRAIN reads and acknowledges its backlog.
+		pnc, pjs := jsClientConnect(t, c.randomServer())
+		defer pnc.Close()
+		var sent, failed int
+		var longest time.Duration
+		done := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-done:
+					return
+				default:
+				}
+				start := time.Now()
+				_, err := pjs.Publish("foo.live", msg, nats.AckWait(2*time.Second))
+				longest = max(longest, time.Since(start))
+				sent++
+				if err != nil {
+					failed++
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+		}()
+		// With a stream far larger than memory, the drain's removals find their blocks on disk.
+		// Expire every block's cache on every server while it drains, as such a stream would.
+		if cold {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for {
+					select {
+					case <-done:
+						return
+					case <-time.After(50 * time.Millisecond):
+					}
+					for _, s := range c.servers {
+						acc, err := s.lookupAccount(globalAccountName)
+						if err != nil {
+							continue
+						}
+						ms, err := acc.lookupStream("TEST")
+						if err != nil {
+							continue
+						}
+						fs, ok := ms.Store().(*fileStore)
+						if !ok {
+							continue
+						}
+						fs.mu.RLock()
+						for _, mb := range fs.blks {
+							mb.tryForceExpireCache()
+						}
+						fs.mu.RUnlock()
+					}
+				}
+			}()
+		}
+
+		sub, err := js.PullSubscribe("foo.backlog", "DRAIN", nats.Bind("TEST", "DRAIN"))
+		require_NoError(t, err)
+		start := time.Now()
+		for drained := 0; drained < numBacklog; {
+			msgs, err := sub.Fetch(batch, nats.MaxWait(10*time.Second))
+			require_NoError(t, err)
+			if ackPolicy == nats.AckAllPolicy {
+				require_NoError(t, msgs[len(msgs)-1].Ack())
+			} else {
+				for _, m := range msgs {
+					require_NoError(t, m.Ack())
+				}
+			}
+			drained += len(msgs)
+			time.Sleep(pace)
+		}
+		require_NoError(t, nc.Flush())
+		elapsed := time.Since(start)
+		// Keep publishing until the acknowledged messages are gone from the stream.
+		if retention == nats.InterestPolicy {
+			checkFor(t, 3*time.Minute, 100*time.Millisecond, func() error {
+				fss, err := mset.Store().FilteredState(1, "foo.backlog")
+				if err != nil {
+					return err
+				}
+				if fss.Msgs > 0 {
+					return fmt.Errorf("%d acknowledged messages left", fss.Msgs)
+				}
+				return nil
+			})
+		}
+		removed := time.Since(start)
+		time.Sleep(2 * time.Second)
+		close(done)
+		wg.Wait()
+		after, _, _ := mset.raftNode().Progress()
+		t.Logf("Acknowledged %d in %v, gone after %v: %d publishes, %d failed, longest %v; the stream's log grew by %d entries",
+			numBacklog, elapsed.Round(time.Millisecond), removed.Round(time.Millisecond), sent, failed, longest.Round(time.Millisecond), after-before)
+		require_Equal(t, failed, 0)
+		require_LessThan(t, longest, time.Second)
+	}
+
+	t.Run("Limits", func(t *testing.T) { test(t, nats.LimitsPolicy, nats.AckExplicitPolicy, 0, false) })
+	t.Run("Interest", func(t *testing.T) { test(t, nats.InterestPolicy, nats.AckExplicitPolicy, 0, false) })
+	t.Run("InterestAckAll", func(t *testing.T) { test(t, nats.InterestPolicy, nats.AckAllPolicy, 0, false) })
+	t.Run("InterestPaced", func(t *testing.T) { test(t, nats.InterestPolicy, nats.AckExplicitPolicy, 100*time.Millisecond, false) })
+	t.Run("LimitsCold", func(t *testing.T) { test(t, nats.LimitsPolicy, nats.AckExplicitPolicy, 0, true) })
+	t.Run("InterestCold", func(t *testing.T) { test(t, nats.InterestPolicy, nats.AckExplicitPolicy, 0, true) })
+}
