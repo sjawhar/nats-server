@@ -9318,7 +9318,7 @@ func (mset *stream) checkInterestFloors(ss *StreamState) (ahead []*consumer) {
 			if didRemove {
 				var st StreamState
 				store.FastState(&st)
-				if !mset.isClustered() || st.FirstSeq > seq {
+				if !mset.IsClustered() || st.FirstSeq > seq {
 					break
 				}
 			}
