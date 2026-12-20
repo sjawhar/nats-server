@@ -13190,6 +13190,137 @@ func TestJetStreamClusterInterestCheckDoesNotCompactPastReplay(t *testing.T) {
 	require_Equal(t, mset.state().LastSeq, numMsgs)
 }
 
+// The periodic interest check of a replicated stream (the monitor's ticker) catches the interest
+// that leader changes and acknowledgements left unchecked. A stream updated in place from limits to
+// interest retention needs it as much as one created with interest retention, on every replica.
+func TestJetStreamClusterPeriodicInterestCheckAfterSwitchToInterest(t *testing.T) {
+	checkInterestStateT = 500 * time.Millisecond
+	checkInterestStateJ = 1
+	defer func() {
+		checkInterestStateT = defaultCheckInterestStateT
+		checkInterestStateJ = defaultCheckInterestStateJ
+	}()
+
+	c := createJetStreamClusterExplicit(t, "R3S", 3)
+	defer c.shutdown()
+	nc, js := jsClientConnect(t, c.randomServer())
+	defer nc.Close()
+
+	cfg := &nats.StreamConfig{Name: "TEST", Subjects: []string{"foo"}, Replicas: 3}
+	_, err := js.AddStream(cfg)
+	require_NoError(t, err)
+	cfg.Retention = nats.InterestPolicy
+	_, err = js.UpdateStream(cfg)
+	require_NoError(t, err)
+
+	var msets []*stream
+	for _, s := range c.servers {
+		mset, err := s.globalAccount().lookupStream("TEST")
+		require_NoError(t, err)
+		msets = append(msets, mset)
+	}
+	// Every replica applies the switch, and its one walk ends.
+	checkFor(t, 5*time.Second, 10*time.Millisecond, func() error {
+		for _, mset := range msets {
+			if !mset.isInterestRetention() || mset.cisrun.Load() || mset.interestWalkRequested() {
+				return errors.New("a replica has not finished the switch")
+			}
+		}
+		return nil
+	})
+
+	// From now on, only the periodic check walks the stream.
+	var mu sync.Mutex
+	passes := make(map[*stream]int)
+	hook := func(walked *stream) {
+		mu.Lock()
+		passes[walked]++
+		mu.Unlock()
+	}
+	testInterestWalkBeforeCompact.Store(&hook)
+	defer testInterestWalkBeforeCompact.Store(nil)
+	checkFor(t, 5*time.Second, 50*time.Millisecond, func() error {
+		mu.Lock()
+		defer mu.Unlock()
+		for _, mset := range msets {
+			if passes[mset] < 2 {
+				return fmt.Errorf("replica on %s walked %d times since the switch", mset.srv.Name(), passes[mset])
+			}
+		}
+		return nil
+	})
+}
+
+// An interest walk reads the whole stream under the store's read lock, which holds off the apply
+// loop's removals. A replica whose apply loop trails the stream's log by more than
+// interestWalkMaxApplyLag entries walks no stream while it does, and the periodic check walks it
+// once the log is applied.
+func TestJetStreamClusterInterestWalkWaitsForTheApplyLoop(t *testing.T) {
+	const maxApplyLag = 10
+	checkInterestStateT = 250 * time.Millisecond
+	checkInterestStateJ = 1
+	testInterestWalkMaxApplyLag.Store(maxApplyLag)
+	defer func() {
+		checkInterestStateT = defaultCheckInterestStateT
+		checkInterestStateJ = defaultCheckInterestStateJ
+		testInterestWalkMaxApplyLag.Store(0)
+	}()
+
+	c := createJetStreamClusterExplicit(t, "R3S", 3)
+	defer c.shutdown()
+	nc, js := jsClientConnect(t, c.randomServer())
+	defer nc.Close()
+
+	_, err := js.AddStream(&nats.StreamConfig{Name: "TEST", Subjects: []string{"foo"}, Retention: nats.InterestPolicy, Replicas: 3})
+	require_NoError(t, err)
+	_, err = js.AddConsumer("TEST", &nats.ConsumerConfig{Durable: "A", AckPolicy: nats.AckExplicitPolicy})
+	require_NoError(t, err)
+	c.waitOnAllCurrent()
+
+	mset, err := c.randomNonStreamLeader(globalAccountName, "TEST").globalAccount().lookupStream("TEST")
+	require_NoError(t, err)
+	n := mset.raftNode()
+	var passes atomic.Int32
+	hook := func(walked *stream) {
+		if walked == mset {
+			passes.Add(1)
+		}
+	}
+	testInterestWalkBeforeCompact.Store(&hook)
+	defer testInterestWalkBeforeCompact.Store(nil)
+
+	require_NoError(t, n.PauseApply())
+	for range 100 {
+		_, err = js.Publish("foo", nil)
+		require_NoError(t, err)
+	}
+	checkFor(t, 5*time.Second, 10*time.Millisecond, func() error {
+		if index, _, applied := n.Progress(); index-applied <= maxApplyLag {
+			return fmt.Errorf("the replica's log holds %d entries it has not applied", index-applied)
+		}
+		return nil
+	})
+	// A pass that read the state before the backlog grew may still be running.
+	checkFor(t, 5*time.Second, 10*time.Millisecond, func() error {
+		if mset.cisrun.Load() {
+			return errors.New("an interest walk is running")
+		}
+		return nil
+	})
+	passes.Store(0)
+	time.Sleep(4 * checkInterestStateT)
+	require_Equal(t, passes.Load(), 0)
+	require_True(t, mset.cisreq[interestWalkState].Load())
+
+	n.ResumeApply()
+	checkFor(t, 5*time.Second, 50*time.Millisecond, func() error {
+		if passes.Load() == 0 {
+			return errors.New("no interest walk since the log was applied")
+		}
+		return nil
+	})
+}
+
 // An interest check that removes messages, or proposes their removal on a replicated stream, leaves
 // each consumer's check floor at the first message it removed, so the next check looks again, and
 // moves it past them once they are gone.

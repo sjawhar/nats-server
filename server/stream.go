@@ -3308,6 +3308,45 @@ func (mset *stream) deleteMsg(seq uint64) (bool, error) {
 	return removed, err
 }
 
+// removeMsgs removes each of seqs, in order, as removeMsg would one at a time, and returns each
+// result in the same order. A file store takes its lock once for a run of them (RemoveMsgs), and
+// the isolation lock is held for each run of at most removeMsgsMaxRun; any other store removes them
+// one at a time.
+func (mset *stream) removeMsgs(seqs []uint64) []removeResult {
+	results := make([]removeResult, 0, len(seqs))
+	fs, ok := mset.store.(*fileStore)
+	if !ok {
+		for _, seq := range seqs {
+			removed, err := mset.removeMsg(seq)
+			results = append(results, removeResult{removed, err})
+		}
+		return results
+	}
+	for len(seqs) > 0 {
+		run := seqs[:min(len(seqs), removeMsgsMaxRun)]
+		seqs = seqs[len(run):]
+		if mset.closed.Load() {
+			for range run {
+				results = append(results, removeResult{err: errStreamClosed})
+			}
+			continue
+		}
+		// Deletes mutate message state, so hold the isolation lock like any other write.
+		mset.isolateMu.Lock()
+		runResults := fs.RemoveMsgs(run)
+		mset.mu.Lock()
+		for i, r := range runResults {
+			if r.err == nil {
+				mset.clearAllPreAcks(run[i])
+			}
+		}
+		mset.mu.Unlock()
+		mset.isolateMu.Unlock()
+		results = append(results, runResults...)
+	}
+	return results
+}
+
 // EraseMsg will securely remove a message and rewrite the data with random data.
 func (mset *stream) eraseMsg(seq uint64) (bool, error) {
 	if mset.closed.Load() {
@@ -9108,12 +9147,30 @@ const (
 // routine when no other walk is running, so a caller that waits for its pass still gets one.
 func (mset *stream) requestInterestWalk(kind int) {
 	mset.cisreq[kind].Store(true)
-	if !mset.cisrun.CompareAndSwap(false, true) {
-		return
+	if mset.cisrun.CompareAndSwap(false, true) {
+		mset.runInterestWalks()
 	}
+}
+
+// requestInterestWalkInBackground is requestInterestWalk for a caller that must not wait for a
+// walk: it starts the walk in its own go routine, and only when no walk runs to take the request.
+func (mset *stream) requestInterestWalkInBackground(kind int) {
+	mset.cisreq[kind].Store(true)
+	if mset.cisrun.CompareAndSwap(false, true) {
+		go mset.runInterestWalks()
+	}
+}
+
+// runInterestWalks makes a pass for each queued request until none is left that can run now. The
+// caller holds the walk's guard, cisrun. The state walk waits while the stream's apply loop lags
+// (interestWalkApplyLags): its request stays queued, for the next request or the periodic check.
+func (mset *stream) runInterestWalks() {
 	for {
 		var ran bool
 		for k := range mset.cisreq {
+			if !mset.interestWalkCanRun(k) {
+				continue
+			}
 			// Clear before reading the state, so a request made during this pass queues another.
 			if mset.cisreq[k].CompareAndSwap(true, false) {
 				mset.runInterestWalk(k)
@@ -9124,8 +9181,8 @@ func (mset *stream) requestInterestWalk(kind int) {
 			continue
 		}
 		mset.cisrun.Store(false)
-		// Take it again for a queued request, unless another go routine already has.
-		if !mset.interestWalkRequested() || !mset.cisrun.CompareAndSwap(false, true) {
+		// Take it again for a queued request that can run now, unless another go routine already has.
+		if !mset.interestWalkRunnable() || !mset.cisrun.CompareAndSwap(false, true) {
 			return
 		}
 	}
@@ -9139,6 +9196,59 @@ func (mset *stream) interestWalkRequested() bool {
 		}
 	}
 	return false
+}
+
+// interestWalkRunnable reports whether a walk is queued that can run now.
+func (mset *stream) interestWalkRunnable() bool {
+	for k := range mset.cisreq {
+		if mset.cisreq[k].Load() && mset.interestWalkCanRun(k) {
+			return true
+		}
+	}
+	return false
+}
+
+// interestWalkCanRun reports whether a pass of the walk of kind can start now. The state walk waits
+// while the apply loop lags. The orphan walk, requested once when the stream is recovered, does not.
+func (mset *stream) interestWalkCanRun(kind int) bool {
+	return kind != interestWalkState || !mset.interestWalkApplyLags()
+}
+
+// An interest walk reads the whole stream, from disk when its blocks are cold, under the store's
+// read lock, while the stream's apply loop takes the store's write lock for each run of deletes it
+// applies. While the apply loop trails the stream's log, the walk only delays the removals the
+// applied deletes make, so the state walk waits for it: no pass starts, and a running pass ends
+// without compacting, while more than interestWalkMaxApplyLag entries of the log are not applied.
+// 10,000 is a tenth of pauseQuorumThreshold, the apply backlog at which a raft leader steps down and
+// a follower pauses its quorum. A pass checks again every interestWalkApplyCheckEvery messages.
+const (
+	interestWalkMaxApplyLag     = 10_000
+	interestWalkApplyCheckEvery = 1024
+)
+
+// testInterestWalkMaxApplyLag, when a test stores a value in it, replaces interestWalkMaxApplyLag.
+var testInterestWalkMaxApplyLag atomic.Uint64
+
+// testInterestWalkApplyLags, when a test stores a function in it, decides interestWalkApplyLags.
+var testInterestWalkApplyLags atomic.Pointer[func(mset *stream) bool]
+
+// interestWalkApplyLags reports whether more than interestWalkMaxApplyLag entries of the stream's
+// log are not applied: its last index against its applied index, which counts a follower's entries
+// held while its applies are paused too. A stream with no raft node applies as it stores.
+func (mset *stream) interestWalkApplyLags() bool {
+	if hook := testInterestWalkApplyLags.Load(); hook != nil {
+		return (*hook)(mset)
+	}
+	n := mset.raftNode()
+	if n == nil {
+		return false
+	}
+	index, _, applied := n.Progress()
+	limit := uint64(interestWalkMaxApplyLag)
+	if v := testInterestWalkMaxApplyLag.Load(); v > 0 {
+		limit = v
+	}
+	return index > applied && index-applied > limit
 }
 
 // runInterestWalk makes one pass of the walk of kind, reading the state as it is now.
@@ -9166,14 +9276,24 @@ func (mset *stream) checkInterestState() {
 // between its read of the consumers' check floors and its Compact.
 var testInterestWalkBeforeCompact atomic.Pointer[func(mset *stream)]
 
-// walkInterestState is one pass of checkInterestState, made by requestInterestWalk.
+// walkInterestState is one pass of checkInterestState, made by requestInterestWalk. A consumer's
+// request can arrive for a stream of limits retention, which has nothing to check.
 func (mset *stream) walkInterestState() {
+	if !mset.isInterestRetention() {
+		return
+	}
 	store := mset.Store()
 	var ss StreamState
 	store.FastState(&ss)
 
 	asflr := uint64(math.MaxUint64)
-	mset.checkInterestFloors(&ss)
+	// A pass that ended early, because the apply loop fell behind, checked only part of the stream
+	// and finished no consumer's check floor: it compacts nothing and leaves its request queued, so
+	// a later pass, for the next request or the periodic check, covers the whole stream.
+	if _, ended := mset.checkInterestFloors(&ss, true); ended {
+		mset.cisreq[interestWalkState].Store(true)
+		return
+	}
 	// Each consumer's reset count when its floor was read: a reset since then lowers the floor
 	// (resetLocalStartingSeq), so a Compact to the floor read here would remove messages the reset
 	// consumer needs again.
@@ -9225,8 +9345,11 @@ func interestFloorsReset(gens map[*consumer]uint64) bool {
 // the stored messages for all of them. Each consumer's own walk reads the blocks that hold its
 // messages, and with many consumers a block has left the cache before the next walk reaches it, so
 // the walks read the stream once for each consumer. It returns the consumers whose ack floor is
-// past the stream's last sequence. It stops early when the stream stops.
-func (mset *stream) checkInterestFloors(ss *StreamState) (ahead []*consumer) {
+// past the stream's last sequence. It stops early when the stream stops. With yield set, it ends
+// early when the stream's apply loop lags (interestWalkApplyLags), checked every
+// interestWalkApplyCheckEvery messages it reads, and reports so: an ended pass finishes no check
+// floor.
+func (mset *stream) checkInterestFloors(ss *StreamState, yield bool) (ahead []*consumer, ended bool) {
 	store := mset.Store()
 	var floors []*interestFloor
 	byConsumer := make(map[*consumer]*interestFloor)
@@ -9260,9 +9383,12 @@ func (mset *stream) checkInterestFloors(ss *StreamState) (ahead []*consumer) {
 	var smv StoreMsg
 	var matched []*interestFloor
 	reachedEnd := false
-	for seq := lo; seq <= hi; seq++ {
+	for seq, read := lo, 0; seq <= hi; seq++ {
 		if mset.closed.Load() {
-			return ahead
+			return ahead, false
+		}
+		if read++; yield && read%interestWalkApplyCheckEvery == 0 && mset.interestWalkApplyLags() {
+			return ahead, true
 		}
 		var sm *StoreMsg
 		var nseq uint64
@@ -9318,7 +9444,7 @@ func (mset *stream) checkInterestFloors(ss *StreamState) (ahead []*consumer) {
 			if didRemove {
 				var st StreamState
 				store.FastState(&st)
-				if !mset.isClustered() || st.FirstSeq > seq {
+				if !mset.IsClustered() || st.FirstSeq > seq {
 					break
 				}
 			}
@@ -9330,7 +9456,7 @@ func (mset *stream) checkInterestFloors(ss *StreamState) (ahead []*consumer) {
 
 	for _, f := range floors {
 		if mset.closed.Load() {
-			return ahead
+			return ahead, false
 		}
 		switch {
 		case f.retry != 0:
@@ -9353,7 +9479,7 @@ func (mset *stream) checkInterestFloors(ss *StreamState) (ahead []*consumer) {
 			}
 		}
 	}
-	return ahead
+	return ahead, false
 }
 
 func (mset *stream) isInterestRetention() bool {
@@ -10028,7 +10154,8 @@ func (mset *stream) walkForOrphanMsgs() {
 	var ss StreamState
 	mset.store.FastState(&ss)
 	mset.mu.RUnlock()
-	for _, o := range mset.checkInterestFloors(&ss) {
+	ahead, _ := mset.checkInterestFloors(&ss, false)
+	for _, o := range ahead {
 		o.mu.RLock()
 		s, consumer := o.srv, o.name
 		state, _ := o.store.State()
