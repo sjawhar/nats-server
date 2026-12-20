@@ -15575,6 +15575,91 @@ func (s *countedInterestState) State() (*ConsumerState, error) {
 	return s.ConsumerStore.State()
 }
 
+// A consumer reset to an earlier sequence needs the messages from there again, so an interest
+// check must not remove them on the strength of the check floor the consumer had before its reset.
+func TestJetStreamInterestCheckAfterBackwardResetKeepsMessages(t *testing.T) {
+	const numMsgs = 100
+	for _, storage := range []StorageType{FileStorage, MemoryStorage} {
+		t.Run(storage.String(), func(t *testing.T) {
+			s := RunBasicJetStreamServer(t)
+			defer s.Shutdown()
+			nc, js := jsClientConnect(t, s)
+			defer nc.Close()
+
+			mset, err := s.globalAccount().addStream(&StreamConfig{
+				Name:      "TEST",
+				Subjects:  []string{"foo"},
+				Retention: InterestPolicy,
+				Storage:   storage,
+			})
+			require_NoError(t, err)
+			_, err = mset.addConsumer(&ConsumerConfig{Durable: "A", AckPolicy: AckExplicit})
+			require_NoError(t, err)
+			b, err := mset.addConsumer(&ConsumerConfig{Durable: "B", AckPolicy: AckExplicit})
+			require_NoError(t, err)
+			for range numMsgs {
+				_, err = js.Publish("foo", nil)
+				require_NoError(t, err)
+			}
+
+			ackAll := func(durable string) {
+				t.Helper()
+				sub, err := js.PullSubscribe("foo", durable, nats.Bind("TEST", durable))
+				require_NoError(t, err)
+				defer sub.Unsubscribe()
+				for acked := 0; acked < numMsgs; {
+					msgs, err := sub.Fetch(numMsgs-acked, nats.MaxWait(5*time.Second))
+					require_NoError(t, err)
+					for _, m := range msgs {
+						require_NoError(t, m.AckSync())
+					}
+					acked += len(msgs)
+				}
+			}
+			checkInterest := func() {
+				t.Helper()
+				mset.checkInterestState()
+				checkFor(t, 5*time.Second, 10*time.Millisecond, func() error {
+					if mset.cisrun.Load() {
+						return errors.New("the interest check is running")
+					}
+					return nil
+				})
+			}
+			msgsLeft := func() uint64 {
+				var ss StreamState
+				mset.store.FastState(&ss)
+				return ss.Msgs
+			}
+
+			// B acknowledges every message, and a check records B's floor past them.
+			ackAll("B")
+			checkInterest()
+			b.mu.RLock()
+			chkflr := b.chkflr
+			b.mu.RUnlock()
+			require_Equal(t, chkflr, numMsgs+1)
+
+			// B goes back to the start, so it needs every message again, and A's acknowledgements
+			// keep them for it.
+			_, _, err = b.resetStartingSeq(1, _EMPTY_, false, false)
+			require_NoError(t, err)
+			ackAll("A")
+			require_Equal(t, msgsLeft(), numMsgs)
+
+			checkInterest()
+			require_Equal(t, msgsLeft(), numMsgs)
+			sub, err := js.PullSubscribe("foo", "B", nats.Bind("TEST", "B"))
+			require_NoError(t, err)
+			msgs, err := sub.Fetch(1, nats.MaxWait(5*time.Second))
+			require_NoError(t, err)
+			meta, err := msgs[0].Metadata()
+			require_NoError(t, err)
+			require_Equal(t, meta.Sequence.Stream, 1)
+		})
+	}
+}
+
 func TestJetStreamInterestCheckRequestsDuringWalk(t *testing.T) {
 	for _, scenario := range []string{"ConsumerReset", "RetentionSwitch", "Burst"} {
 		t.Run(scenario, func(t *testing.T) {
