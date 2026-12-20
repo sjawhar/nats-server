@@ -38,9 +38,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nats-io/nats.go/jetstream"
-
+	"github.com/nats-io/nats-server/v2/server/gsl"
 	"github.com/nats-io/nats.go"
+	"github.com/nats-io/nats.go/jetstream"
 	"github.com/nats-io/nuid"
 )
 
@@ -15538,4 +15538,133 @@ func TestJetStreamConsumerNakPreservedAcrossUnrelatedSubjectPurge(t *testing.T) 
 	// The purged foo.b message must not be redelivered or remain pending.
 	_, err = sub.Fetch(1, nats.MaxWait(200*time.Millisecond))
 	require_Error(t, err, nats.ErrTimeout)
+}
+
+// blockedInterestWalk holds the first lookup after the check has read consumer state.
+type blockedInterestWalk struct {
+	StreamStore
+	once    sync.Once
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (s *blockedInterestWalk) wait() {
+	s.once.Do(func() {
+		close(s.entered)
+		<-s.release
+	})
+}
+
+func (s *blockedInterestWalk) LoadNextMsg(subject string, wildcard bool, start uint64, sm *StoreMsg) (*StoreMsg, uint64, error) {
+	s.wait()
+	return s.StreamStore.LoadNextMsg(subject, wildcard, start, sm)
+}
+
+func (s *blockedInterestWalk) LoadNextMsgMulti(filters *gsl.SimpleSublist, start uint64, sm *StoreMsg) (*StoreMsg, uint64, error) {
+	s.wait()
+	return s.StreamStore.LoadNextMsgMulti(filters, start, sm)
+}
+
+type countedInterestState struct {
+	ConsumerStore
+	calls atomic.Int32
+}
+
+func (s *countedInterestState) State() (*ConsumerState, error) {
+	s.calls.Add(1)
+	return s.ConsumerStore.State()
+}
+
+func TestJetStreamInterestCheckRequestsDuringWalk(t *testing.T) {
+	for _, scenario := range []string{"ConsumerReset", "RetentionSwitch", "Burst"} {
+		t.Run(scenario, func(t *testing.T) {
+			s := RunBasicJetStreamServer(t)
+			nc, js := jsClientConnect(t, s)
+			defer nc.Close()
+			defer s.Shutdown()
+
+			cfg := &StreamConfig{Name: "TEST", Subjects: []string{"foo"}, Retention: InterestPolicy, Storage: MemoryStorage}
+			mset, err := s.globalAccount().addStream(cfg)
+			require_NoError(t, err)
+			_, err = mset.addConsumer(&ConsumerConfig{Durable: "KEEP", FilterSubject: "foo", AckPolicy: AckExplicit})
+			require_NoError(t, err)
+			o, err := mset.addConsumer(&ConsumerConfig{Durable: "A", FilterSubject: "foo", AckPolicy: AckExplicit})
+			require_NoError(t, err)
+			for range 2 {
+				_, err = js.Publish("foo", nil)
+				require_NoError(t, err)
+			}
+			_, _, err = o.resetStartingSeq(2, _EMPTY_, false, false)
+			require_NoError(t, err)
+			checkFor(t, 5*time.Second, 10*time.Millisecond, func() error {
+				if o.cisrun.Load() {
+					return errors.New("initial check still running")
+				}
+				return nil
+			})
+
+			counter := &countedInterestState{ConsumerStore: o.store}
+			o.mu.Lock()
+			o.store = counter
+			o.chkflr = 0
+			o.mu.Unlock()
+			held := &blockedInterestWalk{StreamStore: mset.store, entered: make(chan struct{}), release: make(chan struct{})}
+			unblock := sync.OnceFunc(func() { close(held.release) })
+			defer unblock()
+			mset.mu.Lock()
+			mset.store = held
+			mset.mu.Unlock()
+
+			if scenario == "RetentionSwitch" {
+				go mset.checkInterestState()
+			} else {
+				o.checkStateForInterestStreamInBackground(mset)
+			}
+			require_ChanRead(t, held.entered, 5*time.Second)
+
+			switch scenario {
+			case "ConsumerReset":
+				_, _, err = o.resetStartingSeq(3, _EMPTY_, false, false)
+				require_NoError(t, err)
+			case "RetentionSwitch":
+				limits := *cfg
+				limits.Retention = LimitsPolicy
+				require_NoError(t, mset.update(&limits))
+				_, _, err = o.resetStartingSeq(3, _EMPTY_, false, false)
+				require_NoError(t, err)
+				interest := *cfg
+				require_NoError(t, mset.update(&interest))
+				// Also invoke the check directly while the original pass remains held.
+				mset.checkInterestState()
+			case "Burst":
+				for range 20 {
+					o.checkStateForInterestStreamInBackground(mset)
+				}
+			}
+			// Give the switch's background request time to reach the running check.
+			if scenario == "RetentionSwitch" {
+				time.Sleep(100 * time.Millisecond)
+			}
+			unblock()
+
+			checkFor(t, 5*time.Second, 10*time.Millisecond, func() error {
+				if scenario == "Burst" {
+					if o.cisrun.Load() || counter.calls.Load() < 2 {
+						return fmt.Errorf("check still running or %d state reads", counter.calls.Load())
+					}
+					return nil
+				}
+				o.mu.RLock()
+				floor := o.chkflr
+				o.mu.RUnlock()
+				if floor != 3 {
+					return fmt.Errorf("check floor is %d, want 3 after reset", floor)
+				}
+				return nil
+			})
+			if scenario == "Burst" {
+				require_Equal(t, counter.calls.Load(), 2)
+			}
+		})
+	}
 }
