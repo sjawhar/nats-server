@@ -10026,8 +10026,11 @@ func (fs *fileStore) LoadLastSeq(subject string) (uint64, error) {
 	}
 
 	fs.mu.RLock()
-	_, seq, _ := fs.lastSeqLocked(subject)
+	_, seq, err := fs.lastSeqLocked(subject)
 	fs.mu.RUnlock()
+	if err != nil {
+		return 0, err
+	}
 	if seq == 0 {
 		return 0, ErrStoreMsgNotFound
 	}

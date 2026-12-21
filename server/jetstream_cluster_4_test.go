@@ -13520,3 +13520,67 @@ func TestJetStreamClusterConsumerAssignmentNormalizedOnApply(t *testing.T) {
 		return nil
 	})
 }
+
+func TestJetStreamClusterExpectedPerSubjectBlockLoadError(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("Requires POSIX file permission checks")
+	}
+
+	c := createJetStreamClusterExplicit(t, "R3S", 3)
+	defer c.shutdown()
+
+	nc, js := jsClientConnect(t, c.randomServer())
+	defer nc.Close()
+
+	_, err := js.AddStream(&nats.StreamConfig{
+		Name:              "TEST",
+		Subjects:          []string{"foo"},
+		Replicas:          3,
+		MaxMsgsPerSubject: 1,
+	})
+	require_NoError(t, err)
+	_, err = js.Publish("foo", []byte("first"))
+	require_NoError(t, err)
+
+	// Only the stream leader can't open the block holding the last message on "foo".
+	c.waitOnStreamLeader(globalAccountName, "TEST")
+	sl := c.streamLeader(globalAccountName, "TEST")
+	mset, err := sl.globalAccount().lookupStream("TEST")
+	require_NoError(t, err)
+	fs := mset.store.(*fileStore)
+	fs.mu.Lock()
+	mb := fs.lmb
+	_, err = fs.newMsgBlockForWrite()
+	fs.mu.Unlock()
+	require_NoError(t, err)
+	require_NoError(t, os.Chmod(mb.mfn, 0o000))
+	t.Cleanup(func() { os.Chmod(mb.mfn, defaultFilePerms) })
+	mb.mu.Lock()
+	mb.fss = nil
+	mb.clearCacheAndOffset()
+	mb.mu.Unlock()
+
+	_, err = js.Publish("foo", []byte("second"), nats.ExpectLastSequencePerSubject(0))
+	require_Error(t, err, NewJSStreamWrongLastSequenceError(0))
+	var apiErr *nats.APIError
+	require_True(t, errors.As(err, &apiErr))
+	require_Equal(t, apiErr.Description, "wrong last sequence: 0")
+
+	require_NoError(t, os.Chmod(mb.mfn, defaultFilePerms))
+	checkFor(t, 2*time.Second, 100*time.Millisecond, func() error {
+		for _, s := range c.servers {
+			mset, err := s.globalAccount().lookupStream("TEST")
+			if err != nil {
+				return err
+			}
+			sm, err := mset.store.LoadLastMsg("foo", nil)
+			if err != nil {
+				return fmt.Errorf("%s: %v", s, err)
+			}
+			if sm.seq != 1 || string(sm.msg) != "first" {
+				return fmt.Errorf("%s: expected seq 1 %q, got seq %d %q", s, "first", sm.seq, sm.msg)
+			}
+		}
+		return nil
+	})
+}

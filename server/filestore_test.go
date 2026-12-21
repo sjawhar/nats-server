@@ -20116,3 +20116,34 @@ func TestFileStoreFlushStreamStateLoopPermissionErrorNoDeadlock(t *testing.T) {
 		return nil
 	})
 }
+
+func TestFileStoreLoadLastSeqBlockLoadError(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("Requires POSIX file permission checks")
+	}
+
+	fs, err := newFileStore(
+		FileStoreConfig{StoreDir: t.TempDir()},
+		StreamConfig{Name: "zzz", Subjects: []string{"foo"}, Storage: FileStorage})
+	require_NoError(t, err)
+	defer fs.Stop()
+
+	_, _, err = fs.StoreMsg("foo", nil, nil, 0)
+	require_NoError(t, err)
+	fs.mu.Lock()
+	mb := fs.lmb
+	_, err = fs.newMsgBlockForWrite()
+	fs.mu.Unlock()
+	require_NoError(t, err)
+
+	// Without its cached state, the last message on "foo" can only be found by opening the block.
+	require_NoError(t, os.Chmod(mb.mfn, 0o000))
+	t.Cleanup(func() { os.Chmod(mb.mfn, defaultFilePerms) })
+	mb.mu.Lock()
+	mb.fss = nil
+	mb.clearCacheAndOffset()
+	mb.mu.Unlock()
+
+	_, err = fs.LoadLastSeq("foo")
+	require_Error(t, err, os.ErrPermission)
+}
