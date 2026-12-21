@@ -30142,13 +30142,11 @@ func TestJetStreamRemoveMsgClearsItsPreAck(t *testing.T) {
 	require_NoError(t, err)
 	_, _, n := preAckState(mset, 4)
 	require_True(t, n > 0)
-	require_Equal(t, mset.preAckSeqs.Load(), int64(1))
 
 	_, err = mset.removeMsg(4)
 	require_NoError(t, err)
 	_, _, n = preAckState(mset, 4)
 	require_Equal(t, n, 0)
-	require_Equal(t, mset.preAckSeqs.Load(), int64(0))
 }
 
 func TestJetStreamRemoveMsgWithOtherPreAcksTakesNoStreamLock(t *testing.T) {

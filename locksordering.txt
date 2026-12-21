@@ -61,6 +61,15 @@ an inflight batch. It must be acquired before the stream lock, never while holdi
 
     isolateMu -> stream
 
+The "preAckMu" lock protects a stream's pre-acknowledgements (preAcks), so a replica that removes a
+message can clear the message's pre-acks without the stream lock. It is a leaf: no lock is acquired
+while holding it, no channel is sent on and the store is not touched. The stream lock is optional
+when taking it, except that registering or clearing one consumer's pre-ack also holds the stream
+lock, because interest checks read a sequence's consumer set under the stream lock alone.
+
+    stream -> preAckMu
+    isolateMu -> preAckMu
+
 The "writeMu" lock is held for reading while a write decides between storing locally and proposing.
 Switching between local R1 and replicated writes holds it for writing, and applies the log meanwhile.
 It must be acquired before any other JetStream lock, and never again while holding it for reading.
