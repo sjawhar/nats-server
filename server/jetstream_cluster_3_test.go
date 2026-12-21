@@ -16566,3 +16566,38 @@ func TestJetStreamClusterScaleUpPeerNodeCreation(t *testing.T) {
 		})
 	}
 }
+
+// A stream follower applies deletes while another goroutine holds its stream lock as a writer, as
+// ackMsg does for every applied acknowledgement.
+func TestJetStreamClusterDeleteApplyTakesNoStreamLock(t *testing.T) {
+	c := createJetStreamClusterExplicit(t, "R3S", 3)
+	defer c.shutdown()
+	nc, js := jsClientConnect(t, c.randomServer())
+	defer nc.Close()
+
+	_, err := js.AddStream(&nats.StreamConfig{Name: "TEST", Subjects: []string{"foo"}, Replicas: 3})
+	require_NoError(t, err)
+	for range 10 {
+		_, err = js.Publish("foo", nil)
+		require_NoError(t, err)
+	}
+	c.waitOnAllCurrent()
+
+	s := c.randomNonStreamLeader(globalAccountName, "TEST")
+	mset, err := s.globalAccount().lookupStream("TEST")
+	require_NoError(t, err)
+
+	mset.mu.Lock()
+	unlock := sync.OnceFunc(mset.mu.Unlock)
+	defer unlock()
+	require_NoError(t, js.DeleteMsg("TEST", 1))
+	require_NoError(t, js.DeleteMsg("TEST", 2))
+	checkFor(t, 2*time.Second, 10*time.Millisecond, func() error {
+		var state StreamState
+		mset.store.FastState(&state)
+		if state.Msgs != 8 {
+			return fmt.Errorf("the follower holds %d messages, want 8", state.Msgs)
+		}
+		return nil
+	})
+}

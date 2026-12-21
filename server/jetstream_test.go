@@ -30055,3 +30055,100 @@ func TestJetStreamDirectGetGenHeader(t *testing.T) {
 		require_Equal(t, string(hdr), string(orig))
 	}
 }
+
+func TestJetStreamRemoveMsgWithoutPreAcksTakesNoStreamLock(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+	nc, js := jsClientConnect(t, s)
+	defer nc.Close()
+
+	_, err := js.AddStream(&nats.StreamConfig{Name: "TEST", Subjects: []string{"foo"}})
+	require_NoError(t, err)
+	for range 3 {
+		_, err = js.Publish("foo", nil)
+		require_NoError(t, err)
+	}
+	mset, err := s.globalAccount().lookupStream("TEST")
+	require_NoError(t, err)
+
+	mset.mu.RLock()
+	defer mset.mu.RUnlock()
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := mset.removeMsg(1)
+		errCh <- err
+	}()
+	select {
+	case err := <-errCh:
+		require_NoError(t, err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("removing a message with no pre-ack waited for the stream lock")
+	}
+}
+
+func TestJetStreamRemoveMsgsWithoutPreAcksTakesNoStreamLock(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+	nc, js := jsClientConnect(t, s)
+	defer nc.Close()
+
+	_, err := js.AddStream(&nats.StreamConfig{Name: "TEST", Subjects: []string{"foo"}})
+	require_NoError(t, err)
+	for range 3 {
+		_, err = js.Publish("foo", nil)
+		require_NoError(t, err)
+	}
+	mset, err := s.globalAccount().lookupStream("TEST")
+	require_NoError(t, err)
+
+	mset.mu.RLock()
+	defer mset.mu.RUnlock()
+	resCh := make(chan []removeResult, 1)
+	go func() { resCh <- mset.removeMsgs([]uint64{1, 2}) }()
+	select {
+	case rs := <-resCh:
+		require_Len(t, len(rs), 2)
+		for _, r := range rs {
+			require_NoError(t, r.err)
+			require_True(t, r.removed)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("removing messages with no pre-ack waited for the stream lock")
+	}
+}
+
+func TestJetStreamRemoveMsgClearsItsPreAck(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+	nc, js := jsClientConnect(t, s)
+	defer nc.Close()
+
+	_, err := js.AddStream(&nats.StreamConfig{Name: "TEST", Subjects: []string{"foo"}, Retention: nats.InterestPolicy})
+	require_NoError(t, err)
+	mset, err := s.globalAccount().lookupStream("TEST")
+	require_NoError(t, err)
+	oA, err := mset.addConsumer(&ConsumerConfig{Durable: "A", AckPolicy: AckExplicit})
+	require_NoError(t, err)
+	_, err = mset.addConsumer(&ConsumerConfig{Durable: "B", AckPolicy: AckExplicit})
+	require_NoError(t, err)
+	for range 3 {
+		_, err = js.Publish("foo", nil)
+		require_NoError(t, err)
+	}
+
+	// A acknowledges message 4 before it is stored, and B still wants it once it is.
+	mset.registerPreAckLock(oA, 4)
+	_, err = js.Publish("foo", nil)
+	require_NoError(t, err)
+	mset.mu.RLock()
+	_, ok := mset.preAcks[4]
+	mset.mu.RUnlock()
+	require_True(t, ok)
+
+	_, err = mset.removeMsg(4)
+	require_NoError(t, err)
+	mset.mu.RLock()
+	_, ok = mset.preAcks[4]
+	mset.mu.RUnlock()
+	require_False(t, ok)
+}
