@@ -16328,3 +16328,52 @@ func TestJetStreamClusterScaleUpPeerNodeCreation(t *testing.T) {
 		})
 	}
 }
+
+// A replica that applies the stream's deletes calls the stream's storage callback for each removed
+// message. A consumer's pending count is only kept on the consumer's leader, so applying a delete
+// must not wait for the lock of a consumer replica that is not the leader.
+func TestJetStreamClusterDeleteDoesNotWaitForAConsumerFollower(t *testing.T) {
+	c := createJetStreamClusterExplicit(t, "R3S", 3)
+	defer c.shutdown()
+	nc, js := jsClientConnect(t, c.randomServer())
+	defer nc.Close()
+
+	_, err := js.AddStream(&nats.StreamConfig{Name: "TEST", Subjects: []string{"foo"}, Replicas: 3})
+	require_NoError(t, err)
+	_, err = js.AddConsumer("TEST", &nats.ConsumerConfig{Durable: "C", AckPolicy: nats.AckExplicitPolicy})
+	require_NoError(t, err)
+	for range 10 {
+		_, err = js.Publish("foo", nil)
+		require_NoError(t, err)
+	}
+	c.waitOnAllCurrent()
+
+	var s *Server
+	sl, cl := c.streamLeader(globalAccountName, "TEST"), c.consumerLeader(globalAccountName, "TEST", "C")
+	for _, srv := range c.servers {
+		if srv != sl && srv != cl {
+			s = srv
+			break
+		}
+	}
+	require_NotNil(t, s)
+	mset, err := s.globalAccount().lookupStream("TEST")
+	require_NoError(t, err)
+	o := mset.lookupConsumer("C")
+	require_NotNil(t, o)
+	require_False(t, o.isLeader())
+
+	o.mu.Lock()
+	unlock := sync.OnceFunc(o.mu.Unlock)
+	defer unlock()
+	require_NoError(t, js.DeleteMsg("TEST", 1))
+	require_NoError(t, js.DeleteMsg("TEST", 2))
+	checkFor(t, 2*time.Second, 10*time.Millisecond, func() error {
+		var state StreamState
+		mset.store.FastState(&state)
+		if state.Msgs != 8 {
+			return fmt.Errorf("the follower holds %d messages, want 8", state.Msgs)
+		}
+		return nil
+	})
+}
