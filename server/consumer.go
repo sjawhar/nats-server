@@ -554,6 +554,8 @@ type consumer struct {
 
 	// Ack queue
 	ackMsgs *ipQueue[*jsAckMsg]
+	// Messages the stream removed, for the leader to account for under its own lock.
+	removals *ipQueue[streamRemoval]
 
 	// for stream signaling when multiple filters are set.
 	sigSubs []string
@@ -1439,6 +1441,7 @@ func (mset *stream) addConsumerWithAssignmentAndMode(config *ConsumerConfig, ona
 
 	// Create ackMsgs queue now that we have a consumer name
 	o.ackMsgs = newIPQueue[*jsAckMsg](s, fmt.Sprintf("[ACC:%s] consumer '%s' on stream '%s' ackMsgs", accName, o.name, cfg.Name))
+	o.removals = newIPQueue[streamRemoval](s, fmt.Sprintf("[ACC:%s] consumer '%s' on stream '%s' removals", accName, o.name, cfg.Name))
 
 	// Create our request waiting queue.
 	if o.isPullMode() {
@@ -7012,6 +7015,7 @@ func (o *consumer) stopWithFlags(dflag, sdflag, doSignal, advisory bool) error {
 	n := o.node
 	qgroup := o.cfg.DeliverGroup
 	o.ackMsgs.unregister()
+	o.removals.unregister()
 	if o.nextMsgReqs != nil {
 		o.nextMsgReqs.unregister()
 	}
@@ -7206,6 +7210,13 @@ func (o *consumer) switchToEphemeral() {
 // Returns empty otherwise.
 func (o *consumer) requestNextMsgSubject() string {
 	return o.nextMsgSubj
+}
+
+// streamRemoval is a message the stream removed, for the consumer's leader to account for under
+// its own lock (decStreamPending).
+type streamRemoval struct {
+	seq  uint64
+	subj string
 }
 
 func (o *consumer) decStreamPending(sseq uint64, subj string) {

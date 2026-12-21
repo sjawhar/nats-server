@@ -15539,3 +15539,105 @@ func TestJetStreamConsumerNakPreservedAcrossUnrelatedSubjectPurge(t *testing.T) 
 	_, err = sub.Fetch(1, nats.MaxWait(200*time.Millisecond))
 	require_Error(t, err, nats.ErrTimeout)
 }
+
+func TestJetStreamConsumerCountsARemovalBeforeDeliveringPastIt(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+	nc, js := jsClientConnect(t, s)
+	defer nc.Close()
+
+	_, err := js.AddStream(&nats.StreamConfig{Name: "TEST", Subjects: []string{"foo", "bar"}})
+	require_NoError(t, err)
+	for _, subj := range []string{"foo", "foo", "foo", "bar", "bar", "foo"} { // foo at 1, 2, 3, 6
+		_, err = js.Publish(subj, nil)
+		require_NoError(t, err)
+	}
+	_, err = js.AddConsumer("TEST", &nats.ConsumerConfig{Durable: "C", FilterSubject: "foo", AckPolicy: nats.AckExplicitPolicy})
+	require_NoError(t, err)
+	mset, err := s.globalAccount().lookupStream("TEST")
+	require_NoError(t, err)
+	o := mset.lookupConsumer("C")
+	require_NotNil(t, o)
+
+	o.mu.Lock()
+	unlock := sync.OnceFunc(o.mu.Unlock)
+	defer unlock()
+	require_Equal(t, o.npc, int64(4))
+
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := mset.removeMsg(2)
+		errCh <- err
+	}()
+	select {
+	case err := <-errCh:
+		require_NoError(t, err)
+		errCh <- nil
+	case <-time.After(time.Second):
+	}
+	// Step as the delivery loop does: message 1, then past the removed 2 to message 3.
+	for _, want := range []uint64{1, 3} {
+		pmsg, dc, err := o.getNextMsg()
+		require_NoError(t, err)
+		require_Equal(t, pmsg.seq, want)
+		require_Equal(t, dc, 1)
+		pmsg.returnToPool()
+	}
+	unlock()
+	require_NoError(t, <-errCh)
+
+	o.mu.RLock()
+	npc := o.npc
+	o.mu.RUnlock()
+	// The test skips the delivery loop's own decrement, so only the removal of 2 is counted.
+	require_Equal(t, npc, int64(3))
+}
+
+// A NoWait pull request is decided after the consumer has accounted for the stream's queued
+// removals, so a request for a filter with nothing left gets 404, not 408.
+func TestJetStreamConsumerNoWaitCountsQueuedRemovals(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+	nc, js := jsClientConnect(t, s)
+	defer nc.Close()
+
+	_, err := js.AddStream(&nats.StreamConfig{Name: "TEST", Subjects: []string{"foo"}})
+	require_NoError(t, err)
+	_, err = js.Publish("foo", nil)
+	require_NoError(t, err)
+	mset, err := s.globalAccount().lookupStream("TEST")
+	require_NoError(t, err)
+	// Paused, so the delivery loop never reaches getNextMsg.
+	until := time.Now().Add(time.Hour)
+	o, err := mset.addConsumer(&ConsumerConfig{Durable: "C", FilterSubject: "foo", AckPolicy: AckExplicit, PauseUntil: &until})
+	require_NoError(t, err)
+
+	// A waiting request for 5 messages gives the NoWait check a batch total.
+	natsSubSync(t, nc, "long")
+	natsFlush(t, nc)
+	o.processNextMsgRequest("long", []byte(`{"batch":5,"expires":60000000000}`), nil)
+
+	// Message 1 is removed and its removal queued, as decStreamPending queues it. The store's
+	// callback is set aside so the removal is not queued twice, and the queue is filled without
+	// its signal so the acknowledgement loop does not account for it first.
+	fs := mset.store.(*fileStore)
+	fs.mu.Lock()
+	scb := fs.scb
+	fs.scb = nil
+	fs.mu.Unlock()
+	_, err = fs.RemoveMsg(1)
+	require_NoError(t, err)
+	fs.mu.Lock()
+	fs.scb = scb
+	fs.mu.Unlock()
+	o.removals.Lock()
+	o.removals.elts = append(o.removals.elts, streamRemoval{seq: 1, subj: "foo"})
+	o.removals.Unlock()
+
+	sub := natsSubSync(t, nc, "nowait")
+	natsFlush(t, nc)
+	o.processNextMsgRequest("nowait", []byte(`{"batch":1,"no_wait":true}`), nil)
+	msg, err := sub.NextMsg(2 * time.Second)
+	require_NoError(t, err)
+	require_Equal(t, msg.Header.Get("Status"), "404")
+}

@@ -16377,3 +16377,70 @@ func TestJetStreamClusterDeleteDoesNotWaitForAConsumerFollower(t *testing.T) {
 		return nil
 	})
 }
+
+// A stream follower that leads a consumer applies the stream's deletes without waiting for that
+// consumer's lock, and the consumer accounts for them once it has its lock again.
+func TestJetStreamClusterDeleteDoesNotWaitForAConsumerLeader(t *testing.T) {
+	c := createJetStreamClusterExplicit(t, "R3S", 3)
+	defer c.shutdown()
+	nc, js := jsClientConnect(t, c.randomServer())
+	defer nc.Close()
+
+	_, err := js.AddStream(&nats.StreamConfig{Name: "TEST", Subjects: []string{"foo"}, Replicas: 3})
+	require_NoError(t, err)
+	_, err = js.AddConsumer("TEST", &nats.ConsumerConfig{Durable: "C", AckPolicy: nats.AckExplicitPolicy})
+	require_NoError(t, err)
+	for range 10 {
+		_, err = js.Publish("foo", nil)
+		require_NoError(t, err)
+	}
+	c.waitOnAllCurrent()
+
+	cl := c.consumerLeader(globalAccountName, "TEST", "C")
+	for c.streamLeader(globalAccountName, "TEST") == cl {
+		_, err = nc.Request(fmt.Sprintf(JSApiStreamLeaderStepDownT, "TEST"), nil, time.Second)
+		require_NoError(t, err)
+		c.waitOnStreamLeader(globalAccountName, "TEST")
+	}
+	mset, err := cl.globalAccount().lookupStream("TEST")
+	require_NoError(t, err)
+	o := mset.lookupConsumer("C")
+	require_NotNil(t, o)
+	require_True(t, o.isLeader())
+
+	sub, err := js.PullSubscribe("foo", "C")
+	require_NoError(t, err)
+	msgs, err := sub.Fetch(2)
+	require_NoError(t, err)
+	require_Len(t, len(msgs), 2)
+
+	o.mu.Lock()
+	unlock := sync.OnceFunc(o.mu.Unlock)
+	defer unlock()
+	require_NoError(t, js.DeleteMsg("TEST", 1)) // pending
+	require_NoError(t, js.DeleteMsg("TEST", 5)) // not delivered yet
+	checkFor(t, 2*time.Second, 10*time.Millisecond, func() error {
+		var state StreamState
+		mset.store.FastState(&state)
+		if state.Msgs != 8 {
+			return fmt.Errorf("the consumer leader's server holds %d messages, want 8", state.Msgs)
+		}
+		return nil
+	})
+	unlock()
+
+	// Without a consumer info request, the leader's acknowledgement loop terminates delivery 1.
+	checkFor(t, 2*time.Second, 10*time.Millisecond, func() error {
+		o.mu.RLock()
+		_, pending := o.pending[1]
+		o.mu.RUnlock()
+		if pending {
+			return errors.New("message 1 is still pending")
+		}
+		return nil
+	})
+	ci, err := js.ConsumerInfo("TEST", "C")
+	require_NoError(t, err)
+	require_Equal(t, ci.NumAckPending, 1) // message 2
+	require_Equal(t, ci.NumPending, 7)    // 3, 4, 6..10
+}
