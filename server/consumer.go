@@ -1781,6 +1781,7 @@ func (o *consumer) setLeader(isLeader bool, term uint64) error {
 
 	// Make sure to drain queued up acks.
 	o.ackMsgs.drain()
+	o.removals.drain()
 	// Reset amount of acks that need to be processed.
 	atomic.StoreInt64(&o.awl, 0)
 	// Also remove any pending replies since we should not be the one to respond at this point.
@@ -3709,6 +3710,8 @@ func (o *consumer) infoWithSnapAndReply(snap bool, reply string) *ConsumerInfo {
 		})
 	}
 
+	// Account for the stream's removals so the counts below include them.
+	o.processStreamRemovalsLocked()
 	np, err := o.checkNumPending()
 	if err != nil {
 		o.mu.Unlock()
@@ -4801,6 +4804,8 @@ func (o *consumer) processNextMsgRequest(reply string, msg, rci []byte) {
 	if mset == nil {
 		return
 	}
+	// A NoWait request is decided from num pending, so account for the stream's removals first.
+	o.processStreamRemovalsLocked()
 
 	sendErr := func(status int, description string) {
 		hdr := fmt.Appendf(nil, "NATS/1.0 %d %s\r\n\r\n", status, description)
@@ -5124,6 +5129,8 @@ func (o *consumer) getNextMsg() (*jsPubMsg, uint64, error) {
 	if o.mset == nil || o.mset.store == nil {
 		return nil, 0, errBadConsumer
 	}
+	// Account for the stream's removals before stepping past any of them.
+	o.processStreamRemovalsLocked()
 	// Deliveries proposed before a reset applies would mix into the delivered state after it.
 	// Only our own resets are tracked, these always have a reply when replicated.
 	if len(o.rsm) > 0 {
@@ -5476,6 +5483,10 @@ func (o *consumer) processInboundAcks(qch chan struct{}) {
 				ack.returnToPool()
 			}
 			o.ackMsgs.recycle(&acks)
+		case <-o.removals.ch:
+			o.mu.Lock()
+			o.processStreamRemovalsLocked()
+			o.mu.Unlock()
 		case <-ticker.C:
 			o.checkAckFloor()
 		case <-qch:
@@ -5921,6 +5932,8 @@ func (o *consumer) streamNumPending() (uint64, error) {
 		o.npc, o.npf = 0, 0
 		return 0, nil
 	}
+	// Removals queued before the recalculation must not be counted again after it.
+	o.processStreamRemovalsLocked()
 	npc, npf, err := o.calculateNumPending()
 	if err != nil {
 		return 0, err
@@ -7219,41 +7232,47 @@ type streamRemoval struct {
 	subj string
 }
 
+// decStreamPending is the stream's storage callback for a message it removed. The stream calls it
+// with its own locks held, often from its apply loop, so the consumer's leader only queues the
+// removal here and accounts for it under its own lock (processStreamRemovalsLocked).
 func (o *consumer) decStreamPending(sseq uint64, subj string) {
 	// The pending count and the pending deliveries are kept on the consumer's leader only. A replica
 	// clears them when it stops leading and reads them from its store when it starts, so a replica
-	// that is not the leader has nothing to update here, and must not take its lock for every
-	// message the stream removes.
+	// that is not the leader has nothing to update here.
 	if !o.leader.Load() {
 		return
 	}
-	o.mu.Lock()
+	o.removals.push(streamRemoval{sseq, subj})
+}
 
-	// Update our cached num pending only if we think deliverMsg has not done so.
-	if sseq >= o.sseq && o.isFilteredMatch(subj) {
-		o.npc--
+// processStreamRemovalsLocked accounts for the messages the stream removed since the last call:
+// num pending, the pending deliveries (terminated) and the redelivery counts.
+// Lock should be held.
+func (o *consumer) processStreamRemovalsLocked() {
+	rms := o.removals.pop()
+	if rms == nil {
+		return
 	}
-
-	// Check if this message was pending.
-	p, wasPending := o.pending[sseq]
-	var rdc uint64
-	if wasPending {
-		rdc = o.deliveryCount(sseq)
-	} else if _, ok := o.rdc[sseq]; ok && o.isLeader() {
-		delete(o.rdc, sseq)
-		// Pass 0 as the delivered sequence to only remove the redelivered state.
-		o.updateAcks(0, sseq, _EMPTY_, false)
+	defer o.removals.recycle(&rms)
+	// A stopped consumer keeps o.leader set, and processInboundAcks can still pick the queue's
+	// signal after qch closes, so check closed too.
+	if o.closed || o.mset == nil || !o.isLeader() {
+		return
 	}
-
-	o.mu.Unlock()
-
-	// If it was pending process it like an ack.
-	if wasPending {
-		// We could have the lock for the stream so do this in a go routine.
-		// TODO(dlc) - We should do this with ipq vs naked go routines.
-		// The message is gone from the stream, so scope the term to this
-		// sequence only and never ack the pending entries below it.
-		go o.processTerm(sseq, p.Sequence, rdc, ackTermUnackedLimitsReason, _EMPTY_, true)
+	for _, rm := range rms {
+		// Update our cached num pending only if we think deliverMsg has not done so.
+		if rm.seq >= o.sseq && o.isFilteredMatch(rm.subj) {
+			o.npc--
+		}
+		if p, ok := o.pending[rm.seq]; ok {
+			// The message is gone from the stream, so scope the term to this
+			// sequence only and never ack the pending entries below it.
+			o.processTermLocked(rm.seq, p.Sequence, o.deliveryCount(rm.seq), ackTermUnackedLimitsReason, _EMPTY_, false, true)
+		} else if _, ok := o.rdc[rm.seq]; ok {
+			delete(o.rdc, rm.seq)
+			// Pass 0 as the delivered sequence to only remove the redelivered state.
+			o.updateAcks(0, rm.seq, _EMPTY_, false)
+		}
 	}
 }
 
