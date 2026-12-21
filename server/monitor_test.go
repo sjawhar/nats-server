@@ -233,6 +233,40 @@ func TestMonitorHTTPBasePath(t *testing.T) {
 	readBodyEx(t, url, http.StatusOK, textHTML)
 }
 
+func TestMonitorIdleConnectionClosed(t *testing.T) {
+	s := runMonitorServer()
+	defer s.Shutdown()
+
+	addr := s.MonitorAddr().String()
+	c, err := net.Dial("tcp", addr)
+	require_NoError(t, err)
+	defer c.Close()
+	br := bufio.NewReader(c)
+
+	// Requests sent back to back reuse the connection, as a scrape does.
+	for _, path := range []string{"varz", "connz"} {
+		req, err := http.NewRequest(http.MethodGet, fmt.Sprintf("http://%s/%s", addr, path), nil)
+		require_NoError(t, err)
+		require_NoError(t, req.Write(c))
+		resp, err := http.ReadResponse(br, req)
+		require_NoError(t, err)
+		_, err = io.Copy(io.Discard, resp.Body)
+		require_NoError(t, err)
+		resp.Body.Close()
+		require_Equal(t, resp.StatusCode, http.StatusOK)
+		require_False(t, resp.Close)
+	}
+
+	// Once idle, the connection must be closed by the server instead of
+	// staying open forever.
+	require_NoError(t, c.SetReadDeadline(time.Now().Add(10*time.Second)))
+	_, err = br.ReadByte()
+	if ne, ok := err.(net.Error); ok && ne.Timeout() {
+		t.Fatalf("Expected the idle connection to be closed: %v", err)
+	}
+	require_Error(t, err, io.EOF)
+}
+
 func readBody(t *testing.T, url string) []byte {
 	t.Helper()
 	return readBodyEx(t, url, http.StatusOK, appJSONContent)
