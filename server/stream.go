@@ -9330,12 +9330,20 @@ func (mset *stream) noInterestWithSubject(seq uint64, subj string, obs *consumer
 
 // Write lock should be held here for the stream to avoid race conditions on state.
 func (mset *stream) checkForInterest(seq uint64, obs *consumer) bool {
-	// Filtered consumers look up the subject when needed.
+	// The subject is looked up once, in checkForInterestWithSubject.
 	return mset.checkForInterestWithSubject(seq, _EMPTY_, obs)
 }
 
 // Checks for interest given a sequence and subject.
 func (mset *stream) checkForInterestWithSubject(seq uint64, subj string, obs *consumer) bool {
+	if subj == _EMPTY_ {
+		var err error
+		if subj, err = mset.store.SubjectForSeq(seq); err == ErrStoreMsgNotFound {
+			// The store no longer holds the message, so no consumer can need it.
+			mset.clearAllPreAcks(seq)
+			return false
+		}
+	}
 	for _, o := range mset.consumers {
 		// If this is us or we have a registered preAck for this consumer continue inspecting.
 		if o == obs || mset.hasPreAck(o, seq) {
