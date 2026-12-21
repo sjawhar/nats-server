@@ -9194,6 +9194,43 @@ func (mset *stream) interestWalkRequested() bool {
 	return false
 }
 
+// An interest walk reads the whole stream, from disk when its blocks are cold, under the store's
+// read lock, while the stream's apply loop takes the store's write lock for each run of deletes it
+// applies. While the apply loop trails the stream's log, the walk only delays the removals the
+// applied deletes make, so the state walk waits for it: no pass starts, and a running pass ends
+// without compacting, while more than interestWalkMaxApplyLag entries of the log are not applied.
+// 10,000 is a tenth of pauseQuorumThreshold, the apply backlog at which a raft leader steps down and
+// a follower pauses its quorum. A pass checks again every interestWalkApplyCheckEvery messages.
+const (
+	interestWalkMaxApplyLag     = 10_000
+	interestWalkApplyCheckEvery = 1024
+)
+
+// testInterestWalkMaxApplyLag, when a test stores a value in it, replaces interestWalkMaxApplyLag.
+var testInterestWalkMaxApplyLag atomic.Uint64
+
+// testInterestWalkApplyLags, when a test stores a function in it, decides interestWalkApplyLags.
+var testInterestWalkApplyLags atomic.Pointer[func(mset *stream) bool]
+
+// interestWalkApplyLags reports whether more than interestWalkMaxApplyLag entries of the stream's
+// log are not applied: its last index against its applied index, which counts a follower's entries
+// held while its applies are paused too. A stream with no raft node applies as it stores.
+func (mset *stream) interestWalkApplyLags() bool {
+	if hook := testInterestWalkApplyLags.Load(); hook != nil {
+		return (*hook)(mset)
+	}
+	n := mset.raftNode()
+	if n == nil {
+		return false
+	}
+	index, _, applied := n.Progress()
+	limit := uint64(interestWalkMaxApplyLag)
+	if v := testInterestWalkMaxApplyLag.Load(); v > 0 {
+		limit = v
+	}
+	return index > applied && index-applied > limit
+}
+
 // runInterestWalk makes one pass of the walk of kind, reading the state as it is now.
 func (mset *stream) runInterestWalk(kind int) {
 	switch kind {

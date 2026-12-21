@@ -15745,6 +15745,138 @@ func TestJetStreamInterestWalkKeepsMessagesForAResetBeforeItsCompact(t *testing.
 	}
 }
 
+// interestWalkStream stores numMsgs messages in an interest stream with consumer A, which has
+// acknowledged all of them, and consumer B, which has acknowledged the first bAcked, while both
+// check floors are still at the start, as on a replica, whose acknowledgements propose removals
+// rather than make them: only an interest walk removes the messages. It holds the walk guard, so
+// that no walk the stream's creation started reads this state; the caller releases it.
+func interestWalkStream(t *testing.T, s *Server, storage StorageType, numMsgs, bAcked uint64) (*stream, *consumer, *consumer) {
+	t.Helper()
+	nc, js := jsClientConnect(t, s)
+	defer nc.Close()
+	mset, err := s.globalAccount().addStream(&StreamConfig{Name: "TEST", Subjects: []string{"foo"}, Retention: InterestPolicy, Storage: storage})
+	require_NoError(t, err)
+	a, err := mset.addConsumer(&ConsumerConfig{Durable: "A", AckPolicy: AckExplicit})
+	require_NoError(t, err)
+	b, err := mset.addConsumer(&ConsumerConfig{Durable: "B", AckPolicy: AckExplicit})
+	require_NoError(t, err)
+	for range numMsgs {
+		_, err = js.Publish("foo", nil)
+		require_NoError(t, err)
+	}
+	checkFor(t, 5*time.Second, 10*time.Millisecond, func() error {
+		if !mset.cisrun.CompareAndSwap(false, true) {
+			return errors.New("an interest walk is running")
+		}
+		return nil
+	})
+	for o, acked := range map[*consumer]uint64{a: numMsgs, b: bAcked} {
+		o.mu.Lock()
+		err = o.store.Update(&ConsumerState{
+			Delivered: SequencePair{Consumer: acked, Stream: acked},
+			AckFloor:  SequencePair{Consumer: acked, Stream: acked},
+		})
+		o.chkflr = 1
+		o.mu.Unlock()
+		require_NoError(t, err)
+	}
+	return mset, a, b
+}
+
+// walkInterestOnce releases the walk guard interestWalkStream holds, requests a walk and waits for
+// it to end.
+func walkInterestOnce(t *testing.T, mset *stream) {
+	t.Helper()
+	mset.cisrun.Store(false)
+	mset.checkInterestState()
+	checkFor(t, 5*time.Second, 10*time.Millisecond, func() error {
+		if mset.cisrun.Load() {
+			return errors.New("the interest walk is running")
+		}
+		return nil
+	})
+}
+
+// An interest walk that a backlog in the stream's apply loop ends partway checked only part of the
+// stream: it raises no consumer's check floor, compacts nothing, and leaves its request queued.
+func TestJetStreamInterestWalkEndedByApplyBacklogDoesNotCompact(t *testing.T) {
+	const numMsgs = 5 * interestWalkApplyCheckEvery
+	for _, storage := range []StorageType{FileStorage, MemoryStorage} {
+		t.Run(storage.String(), func(t *testing.T) {
+			s := RunBasicJetStreamServer(t)
+			defer s.Shutdown()
+			mset, a, b := interestWalkStream(t, s, storage, numMsgs, numMsgs)
+
+			// The apply loop is current when the pass starts, and behind at its next check.
+			var checks atomic.Int32
+			lags := func(walked *stream) bool { return walked == mset && checks.Add(1) > 1 }
+			testInterestWalkApplyLags.Store(&lags)
+			defer testInterestWalkApplyLags.Store(nil)
+			var compacts atomic.Int32
+			hook := func(walked *stream) {
+				if walked == mset {
+					compacts.Add(1)
+				}
+			}
+			testInterestWalkBeforeCompact.Store(&hook)
+			defer testInterestWalkBeforeCompact.Store(nil)
+			walkInterestOnce(t, mset)
+
+			require_Equal(t, compacts.Load(), 0)
+			require_True(t, checks.Load() >= 2)
+			require_True(t, mset.cisreq[interestWalkState].Load())
+			for _, o := range []*consumer{a, b} {
+				o.mu.RLock()
+				chkflr := o.chkflr
+				o.mu.RUnlock()
+				require_Equal(t, chkflr, 1)
+			}
+			var ss StreamState
+			mset.store.FastState(&ss)
+			require_True(t, ss.Msgs > 0)
+		})
+	}
+}
+
+// The pass made for the request that an ended pass left queued checks the whole stream: it removes
+// every message that lost its interest and none that a consumer still needs.
+func TestJetStreamInterestWalkAfterAnEndedPassRemovesEveryMessageWithoutInterest(t *testing.T) {
+	const numMsgs, bAcked = 5 * interestWalkApplyCheckEvery, 5 * interestWalkApplyCheckEvery / 2
+	for _, storage := range []StorageType{FileStorage, MemoryStorage} {
+		t.Run(storage.String(), func(t *testing.T) {
+			s := RunBasicJetStreamServer(t)
+			defer s.Shutdown()
+			mset, _, _ := interestWalkStream(t, s, storage, numMsgs, bAcked)
+
+			var checks atomic.Int32
+			lags := func(walked *stream) bool { return walked == mset && checks.Add(1) > 1 }
+			testInterestWalkApplyLags.Store(&lags)
+			defer testInterestWalkApplyLags.Store(nil)
+			walkInterestOnce(t, mset)
+			require_True(t, mset.cisreq[interestWalkState].Load())
+
+			current := func(walked *stream) bool { return false }
+			testInterestWalkApplyLags.Store(&current)
+			var passes atomic.Int32
+			hook := func(walked *stream) {
+				if walked == mset {
+					passes.Add(1)
+				}
+			}
+			testInterestWalkBeforeCompact.Store(&hook)
+			defer testInterestWalkBeforeCompact.Store(nil)
+			walkInterestOnce(t, mset)
+
+			require_Equal(t, passes.Load(), 1)
+			require_False(t, mset.cisreq[interestWalkState].Load())
+			var ss StreamState
+			mset.store.FastState(&ss)
+			require_Equal(t, ss.FirstSeq, bAcked+1)
+			require_Equal(t, ss.Msgs, numMsgs-bAcked)
+		})
+	}
+}
+
 func TestJetStreamInterestCheckRequestsDuringWalk(t *testing.T) {
 	for _, scenario := range []string{"ConsumerReset", "RetentionSwitch", "Burst"} {
 		t.Run(scenario, func(t *testing.T) {
