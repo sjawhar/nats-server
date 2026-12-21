@@ -10138,12 +10138,23 @@ func (a *Account) RestoreStream(ncfg *StreamConfig, r io.Reader) (*stream, error
 
 // This is to check for dangling messages on interest and workqueue retention streams. Only called on account enable.
 // Issue https://github.com/nats-io/nats-server/issues/3612
+//
+// It runs before the recovered stream serves, so it makes its pass in the calling go routine and
+// returns when the pass has ended: it takes the stream-wide walk's guard, waiting while another walk
+// holds it, so its pass reads the stream as recovered. Requests queued meanwhile run after it.
 func (mset *stream) checkForOrphanMsgs() {
 	if mset == nil || !mset.isInterestRetention() {
 		return
 	}
-	// One stream-wide interest walk at a time, shared with checkInterestState.
-	mset.requestInterestWalk(interestWalkOrphan)
+	for !mset.cisrun.CompareAndSwap(false, true) {
+		if mset.closed.Load() {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	mset.cisreq[interestWalkOrphan].Store(false)
+	mset.runInterestWalk(interestWalkOrphan)
+	mset.runInterestWalks()
 }
 
 // walkForOrphanMsgs is one pass of checkForOrphanMsgs, made by requestInterestWalk.

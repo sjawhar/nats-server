@@ -1711,9 +1711,7 @@ func (a *Account) EnableJetStream(limits map[string]JetStreamAccountLimits, tq c
 		// Collect to check for dangling messages.
 		// TODO(dlc) - Can be removed eventually.
 		if cfg.StreamConfig.Retention != LimitsPolicy {
-			// checkForOrphanMsgs can read the whole stream, so run it in its own go routine and
-			// let recovery finish and the stream serve.
-			go mset.checkForOrphanMsgs()
+			mset.checkForOrphanMsgs()
 			mset.checkConsumerReplication()
 		}
 
