@@ -30144,6 +30144,7 @@ func TestJetStreamRemoveMsgClearsItsPreAck(t *testing.T) {
 	_, ok := mset.preAcks[4]
 	mset.mu.RUnlock()
 	require_True(t, ok)
+	require_Equal(t, mset.preAckSeqs.Load(), int64(1))
 
 	_, err = mset.removeMsg(4)
 	require_NoError(t, err)
@@ -30151,4 +30152,5 @@ func TestJetStreamRemoveMsgClearsItsPreAck(t *testing.T) {
 	_, ok = mset.preAcks[4]
 	mset.mu.RUnlock()
 	require_False(t, ok)
+	require_Equal(t, mset.preAckSeqs.Load(), int64(0))
 }

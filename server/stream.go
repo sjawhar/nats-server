@@ -649,6 +649,9 @@ type stream struct {
 	// For non limits policy streams when they process an ack before the actual msg.
 	// Can happen in stretch clusters, multi-cloud, or during catchup for a restarted server.
 	preAcks map[uint64]map[*consumer]struct{}
+	// preAckSeqs is len(preAcks), set under the write lock and read without it, so a removal with no
+	// pre-ack registered need not take the stream's lock to clear one.
+	preAckSeqs atomic.Int64
 
 	// TODO(dlc) - Hide everything below behind two pointers.
 	// Clustered mode.
@@ -3302,9 +3305,7 @@ func (mset *stream) deleteMsg(seq uint64) (bool, error) {
 	if err != nil {
 		return removed, err
 	}
-	mset.mu.Lock()
-	mset.clearAllPreAcks(seq)
-	mset.mu.Unlock()
+	mset.clearAllPreAcksLock(seq)
 	return removed, err
 }
 
@@ -3334,13 +3335,16 @@ func (mset *stream) removeMsgs(seqs []uint64) []removeResult {
 		// Deletes mutate message state, so hold the isolation lock like any other write.
 		mset.isolateMu.Lock()
 		runResults := fs.RemoveMsgs(run)
-		mset.mu.Lock()
-		for i, r := range runResults {
-			if r.err == nil {
-				mset.clearAllPreAcks(run[i])
+		// As in clearAllPreAcksLock, take the lock only when a pre-ack is registered.
+		if mset.preAckSeqs.Load() > 0 {
+			mset.mu.Lock()
+			for i, r := range runResults {
+				if r.err == nil {
+					mset.clearAllPreAcks(run[i])
+				}
 			}
+			mset.mu.Unlock()
 		}
-		mset.mu.Unlock()
 		mset.isolateMu.Unlock()
 		results = append(results, runResults...)
 	}
@@ -3359,9 +3363,7 @@ func (mset *stream) eraseMsg(seq uint64) (bool, error) {
 	if err != nil {
 		return removed, err
 	}
-	mset.mu.Lock()
-	mset.clearAllPreAcks(seq)
-	mset.mu.Unlock()
+	mset.clearAllPreAcksLock(seq)
 	return removed, err
 }
 
@@ -9765,6 +9767,19 @@ func (mset *stream) hasAllPreAcks(seq uint64, subj string) bool {
 // Write lock should be held.
 func (mset *stream) clearAllPreAcks(seq uint64) {
 	delete(mset.preAcks, seq)
+	mset.preAckSeqs.Store(int64(len(mset.preAcks)))
+}
+
+// clearAllPreAcksLock clears the pre-acks of a message the stream just removed. A pre-ack for a
+// message is registered before the message is stored, and a removal finds the message only after
+// that, so with no pre-ack registered now there is none to clear and no need for the lock.
+func (mset *stream) clearAllPreAcksLock(seq uint64) {
+	if mset.preAckSeqs.Load() == 0 {
+		return
+	}
+	mset.mu.Lock()
+	mset.clearAllPreAcks(seq)
+	mset.mu.Unlock()
 }
 
 // Clear all preAcks below floor.
@@ -9775,6 +9790,7 @@ func (mset *stream) clearAllPreAcksBelowFloor(floor uint64) {
 			delete(mset.preAcks, seq)
 		}
 	}
+	mset.preAckSeqs.Store(int64(len(mset.preAcks)))
 }
 
 // Clear all preAcks in [first, last]. Iterates the preAcks map, not the
@@ -9786,6 +9802,7 @@ func (mset *stream) clearAllPreAcksInRange(first, last uint64) {
 			delete(mset.preAcks, seq)
 		}
 	}
+	mset.preAckSeqs.Store(int64(len(mset.preAcks)))
 }
 
 // This will register an ack for a consumer if it arrives before the actual message.
@@ -9809,6 +9826,7 @@ func (mset *stream) registerPreAck(o *consumer, seq uint64) {
 		mset.preAcks[seq] = make(map[*consumer]struct{})
 	}
 	mset.preAcks[seq][o] = struct{}{}
+	mset.preAckSeqs.Store(int64(len(mset.preAcks)))
 }
 
 // This will clear an ack for a consumer.
@@ -9821,6 +9839,7 @@ func (mset *stream) clearPreAck(o *consumer, seq uint64) {
 		delete(consumers, o)
 		if len(consumers) == 0 {
 			delete(mset.preAcks, seq)
+			mset.preAckSeqs.Store(int64(len(mset.preAcks)))
 		}
 	}
 }

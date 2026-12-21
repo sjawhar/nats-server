@@ -6016,7 +6016,7 @@ func (js *jetStream) applyStreamEntries(mset *stream, n RaftNode, ce *CommittedE
 				}
 				if !md.NoErase {
 					removed, err := mset.eraseMsg(md.Seq)
-					js.applyMsgDeleteResult(mset, md, removed, err, isRecovering)
+					js.applyMsgDeleteResult(mset, n, md, removed, err, isRecovering)
 					continue
 				}
 				// The delete entries that follow this one in the batch, up to the next entry of any
@@ -6037,7 +6037,7 @@ func (js *jetStream) applyStreamEntries(mset *stream, n RaftNode, ce *CommittedE
 					seqs[k] = md.Seq
 				}
 				for k, r := range mset.removeMsgs(seqs) {
-					js.applyMsgDeleteResult(mset, mds[k], r.removed, r.err, isRecovering)
+					js.applyMsgDeleteResult(mset, n, mds[k], r.removed, r.err, isRecovering)
 				}
 				next = i + len(mds)
 			case purgeStreamOp:
@@ -6152,19 +6152,15 @@ func (js *jetStream) applyStreamEntries(mset *stream, n RaftNode, ce *CommittedE
 }
 
 // applyMsgDeleteResult logs the result of one applied delete entry and, on the stream leader,
-// answers the client that asked for it.
-func (js *jetStream) applyMsgDeleteResult(mset *stream, md *streamMsgDelete, removed bool, err error, isRecovering bool) {
+// answers the client that asked for it. n is the stream's raft node, the one that applies it.
+func (js *jetStream) applyMsgDeleteResult(mset *stream, n RaftNode, md *streamMsgDelete, removed bool, err error, isRecovering bool) {
 	s := js.server()
-	// Only respond for deletes that originated from a client request.
-	isClientReq := md.Client != nil
-
-	var isLeader bool
-	if node := mset.raftNode(); node != nil && node.Leader() {
-		isLeader = true
-	}
+	// Only the stream leader responds, and only to deletes that originated from a client request.
+	// Ask the node, not mset.raftNode(), whose stream read lock would wait for every queued writer.
+	respond := md.Client != nil && !isRecovering && n != nil && n.Leader()
 
 	if err == ErrStoreEOF {
-		if isClientReq && isLeader && !isRecovering {
+		if respond {
 			var resp = JSApiMsgDeleteResponse{ApiResponse: ApiResponse{Type: JSApiMsgDeleteResponseType}}
 			resp.Error = NewJSStreamMsgDeleteFailedError(err, Unless(err))
 			s.sendAPIErrResponse(md.Client, mset.account(), md.Subject, md.Reply, _EMPTY_, s.jsonResponse(resp))
@@ -6177,7 +6173,7 @@ func (js *jetStream) applyMsgDeleteResult(mset *stream, md *streamMsgDelete, rem
 			md.Seq, md.Client.serviceAccount(), md.Stream, err)
 	}
 
-	if isClientReq && isLeader && !isRecovering {
+	if respond {
 		var resp = JSApiMsgDeleteResponse{ApiResponse: ApiResponse{Type: JSApiMsgDeleteResponseType}}
 		if err != nil {
 			resp.Error = NewJSStreamMsgDeleteFailedError(err, Unless(err))
