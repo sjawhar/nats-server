@@ -30140,17 +30140,189 @@ func TestJetStreamRemoveMsgClearsItsPreAck(t *testing.T) {
 	mset.registerPreAckLock(oA, 4)
 	_, err = js.Publish("foo", nil)
 	require_NoError(t, err)
-	mset.mu.RLock()
-	_, ok := mset.preAcks[4]
-	mset.mu.RUnlock()
-	require_True(t, ok)
+	_, _, n := preAckState(mset, 4)
+	require_True(t, n > 0)
 	require_Equal(t, mset.preAckSeqs.Load(), int64(1))
 
 	_, err = mset.removeMsg(4)
 	require_NoError(t, err)
-	mset.mu.RLock()
-	_, ok = mset.preAcks[4]
-	mset.mu.RUnlock()
-	require_False(t, ok)
+	_, _, n = preAckState(mset, 4)
+	require_Equal(t, n, 0)
 	require_Equal(t, mset.preAckSeqs.Load(), int64(0))
+}
+
+func TestJetStreamRemoveMsgWithOtherPreAcksTakesNoStreamLock(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+	nc, js := jsClientConnect(t, s)
+	defer nc.Close()
+
+	_, err := js.AddStream(&nats.StreamConfig{Name: "TEST", Subjects: []string{"foo"}, Retention: nats.InterestPolicy})
+	require_NoError(t, err)
+	mset, err := s.globalAccount().lookupStream("TEST")
+	require_NoError(t, err)
+	o, err := mset.addConsumer(&ConsumerConfig{Durable: "C", AckPolicy: AckExplicit})
+	require_NoError(t, err)
+	for range 3 {
+		_, err = js.Publish("foo", nil)
+		require_NoError(t, err)
+	}
+	// A pre-ack for a message the stream has not stored yet.
+	mset.registerPreAckLock(o, 100)
+
+	mset.mu.RLock()
+	defer mset.mu.RUnlock()
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := mset.removeMsg(1)
+		errCh <- err
+	}()
+	select {
+	case err := <-errCh:
+		require_NoError(t, err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("removing a message without a pre-ack waited for the stream lock")
+	}
+}
+
+func TestJetStreamRemoveMsgsWithOtherPreAcksTakesNoStreamLock(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+	nc, js := jsClientConnect(t, s)
+	defer nc.Close()
+
+	_, err := js.AddStream(&nats.StreamConfig{Name: "TEST", Subjects: []string{"foo"}, Retention: nats.InterestPolicy})
+	require_NoError(t, err)
+	mset, err := s.globalAccount().lookupStream("TEST")
+	require_NoError(t, err)
+	o, err := mset.addConsumer(&ConsumerConfig{Durable: "C", AckPolicy: AckExplicit})
+	require_NoError(t, err)
+	for range 3 {
+		_, err = js.Publish("foo", nil)
+		require_NoError(t, err)
+	}
+	// A pre-ack for a message the stream has not stored yet.
+	mset.registerPreAckLock(o, 100)
+
+	mset.mu.RLock()
+	defer mset.mu.RUnlock()
+	resCh := make(chan []removeResult, 1)
+	go func() { resCh <- mset.removeMsgs([]uint64{1, 2}) }()
+	select {
+	case rs := <-resCh:
+		require_Len(t, len(rs), 2)
+		for _, r := range rs {
+			require_NoError(t, r.err)
+			require_True(t, r.removed)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("removing messages without a pre-ack waited for the stream lock")
+	}
+}
+
+func TestJetStreamRemoveMsgClearsItsPreAckWithoutStreamLock(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+	nc, js := jsClientConnect(t, s)
+	defer nc.Close()
+
+	_, err := js.AddStream(&nats.StreamConfig{Name: "TEST", Subjects: []string{"foo"}, Retention: nats.InterestPolicy})
+	require_NoError(t, err)
+	mset, err := s.globalAccount().lookupStream("TEST")
+	require_NoError(t, err)
+	oA, err := mset.addConsumer(&ConsumerConfig{Durable: "A", AckPolicy: AckExplicit})
+	require_NoError(t, err)
+	_, err = mset.addConsumer(&ConsumerConfig{Durable: "B", AckPolicy: AckExplicit})
+	require_NoError(t, err)
+	for range 3 {
+		_, err = js.Publish("foo", nil)
+		require_NoError(t, err)
+	}
+	// A acknowledges message 4 before it is stored, and B still wants it once it is.
+	mset.registerPreAckLock(oA, 4)
+	_, err = js.Publish("foo", nil)
+	require_NoError(t, err)
+	_, _, n := preAckState(mset, 4)
+	require_Equal(t, n, 1)
+
+	mset.mu.RLock()
+	unlock := sync.OnceFunc(mset.mu.RUnlock)
+	defer unlock()
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := mset.removeMsg(4)
+		errCh <- err
+	}()
+	select {
+	case err := <-errCh:
+		require_NoError(t, err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("removing a pre-acked message waited for the stream lock")
+	}
+	unlock()
+	_, seqs, n := preAckState(mset, 4)
+	require_Equal(t, seqs, 0)
+	require_Equal(t, n, 0)
+}
+
+func TestJetStreamPreAcksRemovalRacesAcks(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+	nc, js := jsClientConnect(t, s)
+	defer nc.Close()
+
+	_, err := js.AddStream(&nats.StreamConfig{Name: "TEST", Subjects: []string{"foo"}, Retention: nats.InterestPolicy})
+	require_NoError(t, err)
+	mset, err := s.globalAccount().lookupStream("TEST")
+	require_NoError(t, err)
+	oA, err := mset.addConsumer(&ConsumerConfig{Durable: "A", AckPolicy: AckExplicit})
+	require_NoError(t, err)
+	_, err = mset.addConsumer(&ConsumerConfig{Durable: "B", AckPolicy: AckExplicit})
+	require_NoError(t, err)
+	const msgs = 500
+	for range msgs {
+		_, err = js.Publish("foo", nil)
+		require_NoError(t, err)
+	}
+
+	// Removals of stored messages run while A pre-acks messages the stream has not stored yet, as a
+	// lagging replica sees, and B's interest in them is checked.
+	var wg sync.WaitGroup
+	wg.Add(2)
+	var results []removeResult
+	go func() {
+		defer wg.Done()
+		for seq := uint64(1); seq <= msgs; seq += 4 {
+			results = append(results, mset.removeMsgs([]uint64{seq, seq + 1, seq + 2, seq + 3})...)
+		}
+	}()
+	var noInterest int
+	go func() {
+		defer wg.Done()
+		for i := range uint64(msgs) {
+			seq := 1000 + i
+			mset.registerPreAckLock(oA, seq)
+			mset.mu.Lock()
+			if i%2 == 1 {
+				mset.clearPreAck(oA, seq)
+			}
+			if !mset.checkForInterest(seq, nil) {
+				noInterest++
+			}
+			mset.mu.Unlock()
+		}
+	}()
+	wg.Wait()
+
+	require_Len(t, len(results), msgs)
+	for _, r := range results {
+		require_NoError(t, r.err)
+		require_True(t, r.removed)
+	}
+	require_Equal(t, noInterest, 0)
+	_, seqs, _ := preAckState(mset, 0)
+	require_Equal(t, seqs, msgs/2)
+	var state StreamState
+	mset.store.FastState(&state)
+	require_Equal(t, state.Msgs, 0)
 }

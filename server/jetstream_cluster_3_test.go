@@ -16601,3 +16601,53 @@ func TestJetStreamClusterDeleteApplyTakesNoStreamLock(t *testing.T) {
 		return nil
 	})
 }
+
+// As TestJetStreamClusterDeleteApplyTakesNoStreamLock, with pre-acks on the follower, as a lagging
+// replica holds them for replicated consumers.
+func TestJetStreamClusterDeleteApplyWithPreAcksTakesNoStreamLock(t *testing.T) {
+	c := createJetStreamClusterExplicit(t, "R3S", 3)
+	defer c.shutdown()
+	nc, js := jsClientConnect(t, c.randomServer())
+	defer nc.Close()
+
+	_, err := js.AddStream(&nats.StreamConfig{Name: "TEST", Subjects: []string{"foo"}, Replicas: 3, Retention: nats.InterestPolicy})
+	require_NoError(t, err)
+	_, err = js.AddConsumer("TEST", &nats.ConsumerConfig{Durable: "C", AckPolicy: nats.AckExplicitPolicy, Replicas: 3})
+	require_NoError(t, err)
+	for range 10 {
+		_, err = js.Publish("foo", nil)
+		require_NoError(t, err)
+	}
+	c.waitOnAllCurrent()
+
+	s := c.randomNonStreamLeader(globalAccountName, "TEST")
+	mset, err := s.globalAccount().lookupStream("TEST")
+	require_NoError(t, err)
+	var o *consumer
+	checkFor(t, 2*time.Second, 10*time.Millisecond, func() error {
+		if o = mset.lookupConsumer("C"); o == nil {
+			return fmt.Errorf("the follower has no consumer C yet")
+		}
+		return nil
+	})
+	mset.registerPreAckLock(o, 1000)
+	mset.registerPreAckLock(o, 2)
+
+	mset.mu.Lock()
+	unlock := sync.OnceFunc(mset.mu.Unlock)
+	defer unlock()
+	require_NoError(t, js.DeleteMsg("TEST", 1))
+	require_NoError(t, js.DeleteMsg("TEST", 2))
+	checkFor(t, 2*time.Second, 10*time.Millisecond, func() error {
+		var state StreamState
+		mset.store.FastState(&state)
+		if state.Msgs != 8 {
+			return fmt.Errorf("the follower holds %d messages, want 8", state.Msgs)
+		}
+		return nil
+	})
+	unlock()
+	_, seqs, n := preAckState(mset, 2)
+	require_Equal(t, seqs, 1)
+	require_Equal(t, n, 0)
+}

@@ -223,16 +223,11 @@ func TestNoRaceJetStreamClusterDifferentRTTInterestBasedStreamPreAck(t *testing.
 		if state.LastSeq != 1000 {
 			return fmt.Errorf("Haven't received all messages yet (last seq %d)", state.LastSeq)
 		}
-		mset.mu.RLock()
-		preAcks := mset.preAcks
-		mset.mu.RUnlock()
-		if preAcks == nil {
+		if exists, _, _ := preAckState(mset, 0); !exists {
 			return fmt.Errorf("Expected to have preAcks by now")
 		}
 		if state.Msgs == 0 {
-			mset.mu.RLock()
-			lp := len(mset.preAcks)
-			mset.mu.RUnlock()
+			_, lp, _ := preAckState(mset, 0)
 			if lp == 0 {
 				return nil
 			} else {

@@ -7571,8 +7571,8 @@ func TestNoRaceJetStreamClusterInterestStreamConsistencyAfterRollingRestart(t *t
 					t.Logf("Could not retrieve msg for %d: %v", state.FirstSeq, err)
 				}
 
-				if len(mset.preAcks) > 0 {
-					t.Logf("%v preAcks %+v\n", s, mset.preAcks)
+				if _, n, _ := preAckState(mset, 0); n > 0 {
+					t.Logf("%v preAcks %s\n", s, preAcksDump(mset))
 				}
 
 				for _, o := range mset.consumers {
@@ -7862,9 +7862,7 @@ func TestNoRaceJetStreamClusterUnbalancedInterestMultipleConsumers(t *testing.T)
 		require_Equal(t, state.LastSeq, 1000)
 		require_Equal(t, state.Consumers, 2)
 		// Now check preAcks
-		mset.mu.RLock()
-		numPreAcks := len(mset.preAcks)
-		mset.mu.RUnlock()
+		_, numPreAcks, _ := preAckState(mset, 0)
 		require_Len(t, numPreAcks, 0)
 	}
 }
@@ -7970,9 +7968,7 @@ func TestNoRaceJetStreamClusterUnbalancedInterestMultipleFilteredConsumers(t *te
 		require_Equal(t, state.LastSeq, 1000)
 		require_Equal(t, state.Consumers, 2)
 		// Now check preAcks
-		mset.mu.RLock()
-		numPreAcks := len(mset.preAcks)
-		mset.mu.RUnlock()
+		_, numPreAcks, _ := preAckState(mset, 0)
 		require_Len(t, numPreAcks, 0)
 	}
 }

@@ -2073,6 +2073,21 @@ func (o *consumer) setInActiveDeleteThreshold(dthresh time.Duration) error {
 	return nil
 }
 
+// preAckState reports whether mset's pre-ack map exists, how many sequences it holds, and how
+// many consumers pre-acked seq.
+func preAckState(mset *stream, seq uint64) (exists bool, seqs, consumers int) {
+	mset.mu.RLock()
+	defer mset.mu.RUnlock()
+	return mset.preAcks != nil, len(mset.preAcks), len(mset.preAcks[seq])
+}
+
+// preAcksDump formats mset's pre-ack map for a test log.
+func preAcksDump(mset *stream) string {
+	mset.mu.RLock()
+	defer mset.mu.RUnlock()
+	return fmt.Sprintf("%+v", mset.preAcks)
+}
+
 // Net Proxy - For introducing RTT and BW constraints.
 type netProxy struct {
 	sync.RWMutex

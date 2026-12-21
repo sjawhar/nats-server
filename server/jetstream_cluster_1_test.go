@@ -10051,10 +10051,7 @@ func TestJetStreamClusterClearAllPreAcksOnRemoveMsg(t *testing.T) {
 				if err != nil {
 					return err
 				}
-				mset.mu.RLock()
-				numPreAcks := len(mset.preAcks)
-				numSeqPreAcks := len(mset.preAcks[seq])
-				mset.mu.RUnlock()
+				_, numPreAcks, numSeqPreAcks := preAckState(mset, seq)
 				if numPreAcks != expected {
 					return fmt.Errorf("expected %d pre-acks, got %d", expected, numPreAcks)
 				}

@@ -2494,64 +2494,70 @@ func BenchmarkJetStreamDirectGet(b *testing.B) {
 }
 
 // Applies a stream's delete entries, as a follower's apply loop does, while other goroutines
-// acknowledge messages through ackMsg, which takes the stream's lock as a writer.
+// acknowledge messages through ackMsg, which takes the stream's lock as a writer. With preacks=1
+// the stream holds a pre-ack for a message it has not stored, as a lagging replica does.
 func BenchmarkJetStreamDeleteApplyWithAckWriters(b *testing.B) {
 	const deletesPerEntry = 4
-	for _, writers := range []int{0, 4, 16} {
-		b.Run(fmt.Sprintf("writers=%d", writers), func(b *testing.B) {
-			s := RunBasicJetStreamServer(b)
-			defer s.Shutdown()
-			mset, err := s.globalAccount().addStream(&StreamConfig{Name: "TEST", Subjects: []string{"foo"}, Storage: FileStorage, Retention: InterestPolicy})
-			require_NoError(b, err)
-			o, err := mset.addConsumer(&ConsumerConfig{Durable: "C", AckPolicy: AckExplicit})
-			require_NoError(b, err)
-			msg := make([]byte, 128)
-			last := uint64(b.N + 1)
-			for range last {
-				_, _, err = mset.store.StoreMsg("foo", nil, msg, 0)
+	for _, preAcks := range []int{0, 1} {
+		for _, writers := range []int{0, 4, 16} {
+			b.Run(fmt.Sprintf("preacks=%d/writers=%d", preAcks, writers), func(b *testing.B) {
+				s := RunBasicJetStreamServer(b)
+				defer s.Shutdown()
+				mset, err := s.globalAccount().addStream(&StreamConfig{Name: "TEST", Subjects: []string{"foo"}, Storage: FileStorage, Retention: InterestPolicy})
 				require_NoError(b, err)
-			}
-			// Once message 1 is removed, an acknowledgement of it takes the stream's lock and
-			// changes nothing.
-			_, err = mset.removeMsg(1)
-			require_NoError(b, err)
-			ces := make([]*CommittedEntry, 0, b.N/deletesPerEntry+1)
-			for seq := uint64(2); seq <= last; {
-				ce := &CommittedEntry{Index: seq}
-				for ; seq <= last && len(ce.Entries) < deletesPerEntry; seq++ {
-					md := streamMsgDelete{Seq: seq, NoErase: true, Stream: "TEST"}
-					ce.Entries = append(ce.Entries, &Entry{Type: EntryNormal, Data: encodeMsgDelete(&md)})
+				o, err := mset.addConsumer(&ConsumerConfig{Durable: "C", AckPolicy: AckExplicit})
+				require_NoError(b, err)
+				msg := make([]byte, 128)
+				last := uint64(b.N + 1)
+				for range last {
+					_, _, err = mset.store.StoreMsg("foo", nil, msg, 0)
+					require_NoError(b, err)
 				}
-				ces = append(ces, ce)
-			}
-			js := s.getJetStream()
-
-			done := make(chan struct{})
-			var wg sync.WaitGroup
-			for range writers {
-				wg.Add(1)
-				go func() {
-					defer wg.Done()
-					for {
-						select {
-						case <-done:
-							return
-						default:
-							mset.ackMsg(o, 1)
-						}
+				// Once message 1 is removed, an acknowledgement of it takes the stream's lock and
+				// changes nothing.
+				_, err = mset.removeMsg(1)
+				require_NoError(b, err)
+				if preAcks > 0 {
+					mset.registerPreAckLock(o, last+1000)
+				}
+				ces := make([]*CommittedEntry, 0, b.N/deletesPerEntry+1)
+				for seq := uint64(2); seq <= last; {
+					ce := &CommittedEntry{Index: seq}
+					for ; seq <= last && len(ce.Entries) < deletesPerEntry; seq++ {
+						md := streamMsgDelete{Seq: seq, NoErase: true, Stream: "TEST"}
+						ce.Entries = append(ce.Entries, &Entry{Type: EntryNormal, Data: encodeMsgDelete(&md)})
 					}
-				}()
-			}
-			b.ResetTimer()
-			for _, ce := range ces {
-				if _, err := js.applyStreamEntries(mset, nil, ce, false, nil); err != nil {
-					b.Fatalf("apply: %v", err)
+					ces = append(ces, ce)
 				}
-			}
-			b.StopTimer()
-			close(done)
-			wg.Wait()
-			b.ReportMetric(float64(b.N)/b.Elapsed().Seconds(), "deletes/s")
-		})
+				js := s.getJetStream()
+
+				done := make(chan struct{})
+				var wg sync.WaitGroup
+				for range writers {
+					wg.Add(1)
+					go func() {
+						defer wg.Done()
+						for {
+							select {
+							case <-done:
+								return
+							default:
+								mset.ackMsg(o, 1)
+							}
+						}
+					}()
+				}
+				b.ResetTimer()
+				for _, ce := range ces {
+					if _, err := js.applyStreamEntries(mset, nil, ce, false, nil); err != nil {
+						b.Fatalf("apply: %v", err)
+					}
+				}
+				b.StopTimer()
+				close(done)
+				wg.Wait()
+				b.ReportMetric(float64(b.N)/b.Elapsed().Seconds(), "deletes/s")
+			})
+		}
 	}
 }
