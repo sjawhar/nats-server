@@ -2856,6 +2856,51 @@ func TestWSServerReportUpgradeFailure(t *testing.T) {
 	}
 }
 
+func TestWSFailedUpgradeClosesConnection(t *testing.T) {
+	o := testWSOptions()
+	o.Websocket.HandshakeTimeout = time.Second
+	s := RunServer(o)
+	defer s.Shutdown()
+
+	addr := fmt.Sprintf("127.0.0.1:%d", o.Websocket.Port)
+	req := testWSCreateValidReq()
+	req.URL, _ = url.Parse("wss://" + addr)
+	req.Header.Del("Upgrade")
+
+	wsc, err := net.Dial("tcp", addr)
+	require_NoError(t, err)
+	defer wsc.Close()
+	wsc = tls.Client(wsc, &tls.Config{InsecureSkipVerify: true})
+	require_NoError(t, wsc.(*tls.Conn).Handshake())
+
+	require_NoError(t, req.Write(wsc))
+	br := bufio.NewReader(wsc)
+	resp, err := http.ReadResponse(br, req)
+	require_NoError(t, err)
+	resp.Body.Close()
+	require_Equal(t, resp.StatusCode, http.StatusBadRequest)
+	require_Equal(t, s.NumClients(), 0)
+
+	// The server must close the connection after a failed upgrade, so a
+	// second attempt on it gets no response.
+	require_NoError(t, wsc.SetDeadline(time.Now().Add(2*o.Websocket.HandshakeTimeout)))
+	if err := req.Write(wsc); err == nil {
+		resp, err = http.ReadResponse(br, req)
+		if err == nil {
+			resp.Body.Close()
+			t.Fatalf("Expected the connection to be closed, got a second response: %v", resp.Status)
+		}
+		if ne, ok := err.(net.Error); ok && ne.Timeout() {
+			t.Fatalf("Expected the connection to be closed, read timed out: %v", err)
+		}
+	}
+
+	// A valid upgrade still succeeds and is counted as a client.
+	wsc2, _ := testWSCreateClient(t, false, false, o.Websocket.Host, o.Websocket.Port)
+	defer wsc2.Close()
+	checkClientsCount(t, s, 1)
+}
+
 func TestWSCloseMsgSendOnConnectionClose(t *testing.T) {
 	o := testWSOptions()
 	s := RunServer(o)

@@ -1363,6 +1363,10 @@ func (s *Server) startWebsocketServer() {
 		ReadTimeout: o.HandshakeTimeout,
 		ErrorLog:    log.New(&captureHTTPServerLog{s, "websocket: "}, _EMPTY_, 0),
 	}
+	// A successful upgrade hijacks the connection, so every response this
+	// server writes is for a failed upgrade. Close the connection after it
+	// instead of waiting for another attempt.
+	hs.SetKeepAlivesEnabled(false)
 	s.websocket.mu.Lock()
 	s.websocket.server = hs
 	s.websocket.listener = hl
