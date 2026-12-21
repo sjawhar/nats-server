@@ -7209,6 +7209,13 @@ func (o *consumer) requestNextMsgSubject() string {
 }
 
 func (o *consumer) decStreamPending(sseq uint64, subj string) {
+	// The pending count and the pending deliveries are kept on the consumer's leader only. A replica
+	// clears them when it stops leading and reads them from its store when it starts, so a replica
+	// that is not the leader has nothing to update here, and must not take its lock for every
+	// message the stream removes.
+	if !o.leader.Load() {
+		return
+	}
 	o.mu.Lock()
 
 	// Update our cached num pending only if we think deliverMsg has not done so.
