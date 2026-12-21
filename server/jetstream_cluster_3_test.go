@@ -16328,3 +16328,51 @@ func TestJetStreamClusterScaleUpPeerNodeCreation(t *testing.T) {
 		})
 	}
 }
+
+func TestJetStreamClusterAckAppliedAfterRemovalAsksNoConsumer(t *testing.T) {
+	c := createJetStreamClusterExplicit(t, "R3S", 3)
+	defer c.shutdown()
+	nc, js := jsClientConnect(t, c.randomServer())
+	defer nc.Close()
+
+	_, err := js.AddStream(&nats.StreamConfig{Name: "TEST", Subjects: []string{"foo"}, Retention: nats.InterestPolicy, Replicas: 3})
+	require_NoError(t, err)
+	for _, name := range []string{"A", "B"} {
+		_, err = js.AddConsumer("TEST", &nats.ConsumerConfig{Durable: name, FilterSubject: "foo", AckPolicy: nats.AckExplicitPolicy})
+		require_NoError(t, err)
+	}
+	for range 3 {
+		_, err = js.Publish("foo", nil)
+		require_NoError(t, err)
+	}
+	require_NoError(t, js.DeleteMsg("TEST", 2))
+
+	// A follower that applied the removal of message 2 before an acknowledgement of it.
+	s := c.randomNonStreamLeader(globalAccountName, "TEST")
+	mset, err := s.globalAccount().lookupStream("TEST")
+	require_NoError(t, err)
+	checkFor(t, 2*time.Second, 10*time.Millisecond, func() error {
+		var state StreamState
+		mset.store.FastState(&state)
+		if state.Msgs != 2 {
+			return fmt.Errorf("the follower holds %d messages, want 2", state.Msgs)
+		}
+		if mset.lookupConsumer("A") == nil || mset.lookupConsumer("B") == nil {
+			return errors.New("the follower does not have both consumers yet")
+		}
+		return nil
+	})
+	oA, oB := mset.lookupConsumer("A"), mset.lookupConsumer("B")
+
+	oB.mu.Lock()
+	unlock := sync.OnceFunc(oB.mu.Unlock)
+	defer unlock()
+	removed := make(chan bool, 1)
+	go func() { removed <- mset.ackMsg(oA, 2) }()
+	select {
+	case r := <-removed:
+		require_True(t, r)
+	case <-time.After(2 * time.Second):
+		t.Fatal("an acknowledgement applied after its message's removal waited for another consumer's lock")
+	}
+}

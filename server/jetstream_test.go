@@ -29959,3 +29959,71 @@ func TestJetStreamDirectGetGenHeader(t *testing.T) {
 		require_Equal(t, string(hdr), string(orig))
 	}
 }
+
+func TestJetStreamAckOfRemovedMessageAsksNoConsumer(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+	nc, js := jsClientConnect(t, s)
+	defer nc.Close()
+
+	_, err := js.AddStream(&nats.StreamConfig{Name: "TEST", Subjects: []string{"foo"}, Retention: nats.InterestPolicy})
+	require_NoError(t, err)
+	mset, err := s.globalAccount().lookupStream("TEST")
+	require_NoError(t, err)
+	oA, err := mset.addConsumer(&ConsumerConfig{Durable: "A", FilterSubject: "foo", AckPolicy: AckExplicit})
+	require_NoError(t, err)
+	oB, err := mset.addConsumer(&ConsumerConfig{Durable: "B", FilterSubject: "foo", AckPolicy: AckExplicit})
+	require_NoError(t, err)
+	for range 3 {
+		_, err = js.Publish("foo", nil)
+		require_NoError(t, err)
+	}
+	_, err = mset.removeMsg(2)
+	require_NoError(t, err)
+
+	oB.mu.Lock()
+	unlock := sync.OnceFunc(oB.mu.Unlock)
+	defer unlock()
+	removed := make(chan bool, 1)
+	go func() { removed <- mset.ackMsg(oA, 2) }()
+	select {
+	case r := <-removed:
+		require_True(t, r)
+	case <-time.After(2 * time.Second):
+		t.Fatal("the acknowledgement of a removed message waited for another consumer's lock")
+	}
+	unlock()
+	require_Equal(t, mset.state().Msgs, 2)
+}
+
+func TestJetStreamAckOfStoredMessageStillChecksInterest(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+	nc, js := jsClientConnect(t, s)
+	defer nc.Close()
+
+	_, err := js.AddStream(&nats.StreamConfig{Name: "TEST", Subjects: []string{"foo"}, Retention: nats.InterestPolicy})
+	require_NoError(t, err)
+	mset, err := s.globalAccount().lookupStream("TEST")
+	require_NoError(t, err)
+	oA, err := mset.addConsumer(&ConsumerConfig{Durable: "A", FilterSubject: "foo", AckPolicy: AckExplicit})
+	require_NoError(t, err)
+	_, err = mset.addConsumer(&ConsumerConfig{Durable: "B", FilterSubject: "foo", AckPolicy: AckExplicit})
+	require_NoError(t, err)
+	for range 3 {
+		_, err = js.Publish("foo", nil)
+		require_NoError(t, err)
+	}
+
+	// A has delivered and acknowledged every message, B none.
+	oA.mu.Lock()
+	oA.sseq, oA.dseq = 4, 4
+	oA.asflr, oA.adflr = 3, 3
+	oA.mu.Unlock()
+
+	require_False(t, mset.ackMsg(oA, 2))
+	require_Equal(t, mset.state().Msgs, 3)
+	var smv StoreMsg
+	_, err = mset.store.LoadMsg(2, &smv)
+	require_NoError(t, err)
+}
