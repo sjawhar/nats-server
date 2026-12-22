@@ -68,6 +68,13 @@ It must be acquired before any other JetStream lock, and never again while holdi
     writeMu -> jetStream
     writeMu -> isolateMu -> stream
 
+A stream's ack queue ("ackq") hands the acks a consumer applies to the stream's ackLoop, which
+checks their interest with ackMsg. The queue's lock is a leaf: push and popOne take no other lock
+while holding it. A consumer pushes after releasing its own lock, and ackLoop holds no lock when it
+calls ackMsg, which takes the locks in the order ackMsg always has. So the queue adds no edge:
+
+    writeMu -> stream -> consumer
+
 The "eventIdsMu" lock protects the server's event ID generator. It may be acquired
 while holding the Server lock, but the Server lock must not be acquired while
 holding eventIdsMu.

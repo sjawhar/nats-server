@@ -9350,11 +9350,21 @@ func (js *jetStream) applyConsumerMsgOpLocked(o *consumer, buf []byte) (afterUnl
 		if mset == nil {
 			return nil, nil
 		}
-		// The stream checks interest of all consumers, so our lock must be released first.
+		// The stream checks interest of all consumers under its lock, so our lock must be released
+		// first. The stream's ackLoop does the check, so a long holder of the stream's lock does not
+		// stop this apply. A stream without a queue checks here.
 		return func() {
-			mset.ackMsg(o, sseq)
+			ackq := mset.ackq
+			if ackq == nil {
+				mset.ackMsg(o, sseq)
+				for _, seq := range ackAllSeqs {
+					mset.ackMsg(o, seq)
+				}
+				return
+			}
+			ackq.push(consumerAck{o: o, seq: sseq})
 			for _, seq := range ackAllSeqs {
-				mset.ackMsg(o, seq)
+				ackq.push(consumerAck{o: o, seq: seq})
 			}
 		}, nil
 	case updateSkipOp:

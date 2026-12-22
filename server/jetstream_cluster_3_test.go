@@ -7758,6 +7758,67 @@ func TestJetStreamClusterAckQueueSurvivesARetentionSwitch(t *testing.T) {
 	})
 }
 
+// An ack that the stream leader's ack loop checks before the message is stored still removes the
+// message once it is stored, when no consumer needs it.
+func TestJetStreamClusterAckOfAnUnstoredMessageIsStillRemoved(t *testing.T) {
+	c := createJetStreamClusterExplicit(t, "R3S", 3)
+	defer c.shutdown()
+	nc, js := jsClientConnect(t, c.randomServer())
+	defer nc.Close()
+
+	_, err := js.AddStream(&nats.StreamConfig{Name: "TEST", Subjects: []string{"foo"}, Retention: nats.InterestPolicy, Replicas: 3})
+	require_NoError(t, err)
+	_, err = js.AddConsumer("TEST", &nats.ConsumerConfig{Durable: "C", AckPolicy: nats.AckExplicitPolicy})
+	require_NoError(t, err)
+	c.waitOnAllCurrent()
+
+	mset, err := c.streamLeader(globalAccountName, "TEST").globalAccount().lookupStream("TEST")
+	require_NoError(t, err)
+	o := mset.lookupConsumer("C")
+	require_NotNil(t, o)
+	var state StreamState
+	mset.store.FastState(&state)
+	seq := state.LastSeq + 1
+
+	// C on the stream leader needs no message up to seq: its leader fields if it leads there, else
+	// the store a replica reads.
+	o.mu.Lock()
+	if o.isLeader() {
+		o.sseq, o.dseq, o.adflr, o.asflr = seq+1, 2, 1, seq
+	} else if err = o.store.UpdateDelivered(seq, seq, 1, time.Now().UnixNano()); err == nil {
+		err = o.store.UpdateAcks(seq, seq, true)
+	}
+	o.mu.Unlock()
+	require_NoError(t, err)
+
+	mset.ackq.push(consumerAck{o: o, seq: seq})
+	checkFor(t, 2*time.Second, 10*time.Millisecond, func() error {
+		mset.mu.RLock()
+		_, ok := mset.preAcks[seq][o]
+		mset.mu.RUnlock()
+		if !ok {
+			return fmt.Errorf("the ack of %d is not registered", seq)
+		}
+		return nil
+	})
+	_, err = js.Publish("foo", nil)
+	require_NoError(t, err)
+	checkFor(t, 2*time.Second, 10*time.Millisecond, func() error {
+		for _, s := range c.servers {
+			mset, err := s.globalAccount().lookupStream("TEST")
+			if err != nil {
+				return err
+			}
+			var state StreamState
+			mset.store.FastState(&state)
+			if state.Msgs != 0 || state.LastSeq != seq {
+				return fmt.Errorf("%s holds %d messages up to %d, want 0 up to %d", s.Name(), state.Msgs, state.LastSeq, seq)
+			}
+		}
+		return nil
+	})
+}
+
 func TestJetStreamClusterStreamRecreateChangesRaftGroup(t *testing.T) {
 	c := createJetStreamClusterExplicit(t, "R3S", 3)
 	defer c.shutdown()

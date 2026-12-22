@@ -586,7 +586,7 @@ type stream struct {
 	msgs      *ipQueue[*inMsg]        // Intra-process queue for the ingress of messages.
 	gets      *ipQueue[*directGetReq] // Intra-process queue for the direct get requests.
 	store     StreamStore             // The storage for this stream.
-	ackq      *ipQueue[uint64]        // Intra-process queue for acks.
+	ackq      *ipQueue[consumerAck]   // Intra-process queue for acks, whose interest ackLoop checks.
 	lseq      uint64                  // The sequence number of the last message stored in the stream.
 	term      uint64                  // Raft term, used to determine if we are still the leader for the current term (if applicable, 0 otherwise).
 	lmsgId    string                  // The de-duplication message ID of the last message stored in the stream.
@@ -1071,10 +1071,9 @@ func (a *Account) addStreamWithAssignmentAndMode(config *StreamConfig, fsConfig 
 	mset.sigq = newIPQueue[*cMsg](s, qpfx+"obs") // of *cMsg
 	go mset.signalConsumersLoop()
 
-	// For no-ack consumers when we are interest retention.
-	if cfg.Retention != LimitsPolicy {
-		mset.ackq = newIPQueue[uint64](s, qpfx+"acks")
-	}
+	// For the acks whose interest the stream checks, in ackLoop. Every stream has one, since a
+	// stream's retention can be updated from limits to interest.
+	mset.ackq = newIPQueue[consumerAck](s, qpfx+"acks")
 
 	// Check for input subject transform
 	if cfg.SubjectTransform != nil {
@@ -8630,6 +8629,7 @@ func (mset *stream) setupSendCapabilities() {
 	qname := fmt.Sprintf("[ACC:%s] stream '%s' sendQ", mset.acc.Name, mset.cfg.Name)
 	mset.outq = &jsOutQ{newIPQueue[*jsPubMsg](mset.srv, qname)}
 	go mset.internalLoop()
+	go mset.ackLoop()
 }
 
 // Returns the associated account name.
@@ -8670,15 +8670,6 @@ func (mset *stream) internalLoop() {
 	c.registerWithAccount(mset.acc)
 	defer c.closeConnection(ClientClosed)
 	outq, qch, msgs, gets := mset.outq, mset.qch, mset.msgs, mset.gets
-
-	// For the ack msgs queue for interest retention.
-	var (
-		amch chan struct{}
-		ackq *ipQueue[uint64]
-	)
-	if mset.ackq != nil {
-		ackq, amch = mset.ackq, mset.ackq.ch
-	}
 	mset.mu.RUnlock()
 
 	// Raw scratch buffer.
@@ -8779,13 +8770,47 @@ func (mset *stream) internalLoop() {
 				dgPool.Put(dg)
 			}
 			gets.recycle(&dgs)
+		case <-qch:
+			return
+		case <-s.quitCh:
+			return
+		}
+	}
+}
 
-		case <-amch:
-			seqs := ackq.pop()
-			for _, seq := range seqs {
-				mset.ackMsg(nil, seq)
+// ackDrainMax is the most acks ackLoop checks before it returns to its select, so a stop is seen
+// between them.
+const ackDrainMax = 256
+
+// consumerAck is an ack queued for the stream to check the message's interest. A nil consumer is
+// an AckNone consumer's delivery.
+type consumerAck struct {
+	o   *consumer
+	seq uint64
+}
+
+// ackLoop checks the interest of the messages consumers acked, off the go routines that apply the
+// acks: the check takes the stream's lock, which a store write can hold for seconds. Acks still
+// queued when the stream stops are dropped; the stream's interest checks recover their effect.
+func (mset *stream) ackLoop() {
+	mset.mu.RLock()
+	s, qch, ackq := mset.srv, mset.qch, mset.ackq
+	mset.mu.RUnlock()
+
+	for {
+		select {
+		case <-ackq.ch:
+			// popOne signals the channel again while acks remain.
+			for range ackDrainMax {
+				if mset.closed.Load() {
+					return
+				}
+				ca, ok := ackq.popOne()
+				if !ok {
+					break
+				}
+				mset.ackMsg(ca.o, ca.seq)
 			}
-			ackq.recycle(&seqs)
 		case <-qch:
 			return
 		case <-s.quitCh:

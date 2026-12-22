@@ -6026,7 +6026,7 @@ func (o *consumer) deliverMsg(dsubj, ackReply string, pmsg *jsPubMsg, dc uint64,
 	// If we are ack none and mset is interest only we should make sure stream removes interest.
 	if ap == AckNone && rp != LimitsPolicy {
 		if mset != nil && mset.ackq != nil && (!o.isClustered() || o.direct) {
-			mset.ackq.push(seq)
+			mset.ackq.push(consumerAck{seq: seq})
 		} else {
 			o.updateAcks(dseq, seq, _EMPTY_, false)
 		}
