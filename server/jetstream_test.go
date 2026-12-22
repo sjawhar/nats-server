@@ -14234,6 +14234,143 @@ func TestJetStreamAckQueueDropsOnStop(t *testing.T) {
 	require_Equal(t, mset.ackq.len(), 99)
 }
 
+// blockedFastState holds, once armed, every FastState call made while the stream's lock is held,
+// until the test releases it.
+type blockedFastState struct {
+	StreamStore
+	mset    *stream
+	armed   atomic.Bool
+	once    sync.Once
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (s *blockedFastState) FastState(state *StreamState) {
+	if s.armed.Load() {
+		if s.mset.mu.TryRLock() {
+			s.mset.mu.RUnlock()
+		} else {
+			s.once.Do(func() { close(s.entered) })
+			<-s.release
+		}
+	}
+	s.StreamStore.FastState(state)
+}
+
+// The stream's ack drain reads the store, and a store read can wait for seconds behind a writer or
+// a long reader. A publish must not wait for that read.
+func TestJetStreamAckDrainDoesNotHoldTheStreamLockOverAStoreCall(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+	nc, js := jsClientConnect(t, s)
+	defer nc.Close()
+
+	_, err := js.AddStream(&nats.StreamConfig{Name: "TEST", Subjects: []string{"foo"}, Retention: nats.InterestPolicy})
+	require_NoError(t, err)
+	_, err = js.AddConsumer("TEST", &nats.ConsumerConfig{Durable: "C", AckPolicy: nats.AckExplicitPolicy})
+	require_NoError(t, err)
+	const numMsgs = 1000
+	for range numMsgs {
+		_, err = js.Publish("foo", nil)
+		require_NoError(t, err)
+	}
+	mset, err := s.globalAccount().lookupStream("TEST")
+	require_NoError(t, err)
+	o := mset.lookupConsumer("C")
+	require_NotNil(t, o)
+
+	blocked := &blockedFastState{StreamStore: mset.store, mset: mset, entered: make(chan struct{}), release: make(chan struct{})}
+	unblock := sync.OnceFunc(func() { close(blocked.release) })
+	defer unblock()
+	mset.mu.Lock()
+	mset.store = blocked
+	mset.mu.Unlock()
+	blocked.armed.Store(true)
+	for seq := uint64(1); seq <= numMsgs; seq++ {
+		mset.ackq.push(consumerAck{o: o, seq: seq})
+	}
+	// Wait for the drain to read the store under the stream's lock, or to finish without doing so.
+	select {
+	case <-blocked.entered:
+	case <-time.After(time.Second):
+	}
+
+	start := time.Now()
+	_, err = js.Publish("foo", nil, nats.AckWait(time.Second))
+	require_NoError(t, err)
+	require_LessThan(t, time.Since(start), 200*time.Millisecond)
+}
+
+// The stream's ack drain asks each consumer whether it needs the message, under the consumer's
+// lock, and a consumer holds its lock across its own store reads. A publish must not wait for a
+// consumer's lock.
+func TestJetStreamAckDrainDoesNotHoldTheStreamLockOverAConsumerLock(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+	nc, js := jsClientConnect(t, s)
+	defer nc.Close()
+
+	_, err := js.AddStream(&nats.StreamConfig{Name: "TEST", Subjects: []string{"foo"}, Retention: nats.InterestPolicy})
+	require_NoError(t, err)
+	for _, durable := range []string{"A", "B"} {
+		_, err = js.AddConsumer("TEST", &nats.ConsumerConfig{Durable: durable, FilterSubject: "foo", AckPolicy: nats.AckExplicitPolicy})
+		require_NoError(t, err)
+	}
+	const numMsgs = 100
+	for range numMsgs {
+		_, err = js.Publish("foo", nil)
+		require_NoError(t, err)
+	}
+
+	// A acknowledges every message, in place on this server; B still needs them all.
+	sub, err := js.PullSubscribe("foo", "A", nats.Bind("TEST", "A"))
+	require_NoError(t, err)
+	msgs, err := sub.Fetch(numMsgs)
+	require_NoError(t, err)
+	require_Len(t, len(msgs), numMsgs)
+	for _, m := range msgs {
+		require_NoError(t, m.AckSync())
+	}
+	mset, err := s.globalAccount().lookupStream("TEST")
+	require_NoError(t, err)
+	a, b := mset.lookupConsumer("A"), mset.lookupConsumer("B")
+	require_NotNil(t, a)
+	require_NotNil(t, b)
+	checkFor(t, 2*time.Second, 10*time.Millisecond, func() error {
+		if info := a.info(); info.AckFloor.Stream != numMsgs {
+			return fmt.Errorf("A's ack floor is %d, want %d", info.AckFloor.Stream, numMsgs)
+		}
+		return nil
+	})
+	var state StreamState
+	mset.store.FastState(&state)
+	require_Equal(t, state.Msgs, numMsgs)
+	mset.mu.RLock()
+	preAcks := len(mset.preAcks)
+	mset.mu.RUnlock()
+	require_Equal(t, preAcks, 0)
+
+	// This server leads the stream, so the drain asks B about each of A's acks, under B's lock.
+	b.mu.Lock()
+	unlock := sync.OnceFunc(b.mu.Unlock)
+	defer unlock()
+	for seq := uint64(1); seq <= numMsgs; seq++ {
+		mset.ackq.push(consumerAck{o: a, seq: seq})
+	}
+	checkFor(t, 2*time.Second, 10*time.Millisecond, func() error {
+		if n := mset.ackq.len(); n == numMsgs {
+			return errors.New("the drain has not started")
+		}
+		return nil
+	})
+	time.Sleep(50 * time.Millisecond)
+
+	start := time.Now()
+	_, err = js.Publish("foo", nil, nats.AckWait(time.Second))
+	require_NoError(t, err)
+	require_LessThan(t, time.Since(start), 200*time.Millisecond)
+}
+
 // Under load testing for K3S and the KINE interface we saw some stalls.
 // These were caused by a dynamic that would not send a second FC item with one
 // pending, but when we sent the next message and got blocked, if that msg would
