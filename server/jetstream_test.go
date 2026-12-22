@@ -34,6 +34,7 @@ import (
 	"reflect"
 	"runtime"
 	"runtime/debug"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -30054,4 +30055,44 @@ func TestJetStreamDirectGetGenHeader(t *testing.T) {
 		// The stored header must not be modified.
 		require_Equal(t, string(hdr), string(orig))
 	}
+}
+
+// readAheadRecorder records the sequences a stream asks its store to read ahead.
+type readAheadRecorder struct {
+	StreamStore
+	mu   sync.Mutex
+	seqs [][]uint64
+}
+
+func (s *readAheadRecorder) ReadAheadFor(seqs []uint64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.seqs = append(s.seqs, slices.Clone(seqs))
+}
+
+// A run of applied deletes names the removals after its first, so the stream asks a store that
+// can to read their blocks ahead while the first one's block is read.
+func TestJetStreamRemoveMsgsReadsTheRunAhead(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+
+	mset, err := s.globalAccount().addStream(&StreamConfig{Name: "TEST", Subjects: []string{"foo"}})
+	require_NoError(t, err)
+	for range 10 {
+		_, _, err = mset.store.StoreMsg("foo", nil, nil, 0)
+		require_NoError(t, err)
+	}
+	rec := &readAheadRecorder{StreamStore: mset.store}
+	mset.mu.Lock()
+	mset.store = rec
+	mset.mu.Unlock()
+
+	for _, r := range mset.removeMsgs([]uint64{2, 5, 9}) {
+		require_NoError(t, r.err)
+		require_True(t, r.removed)
+	}
+	rec.mu.Lock()
+	defer rec.mu.Unlock()
+	require_Len(t, len(rec.seqs), 1)
+	require_True(t, slices.Equal(rec.seqs[0], []uint64{5, 9}))
 }
