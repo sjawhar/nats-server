@@ -4460,20 +4460,36 @@ func (fs *fileStore) multiLastSeqsByLastBlockLocked(subs map[string]*psi, seqs *
 // only the block's lock, as a count of pending messages would under the store's read lock. A count
 // that reads the blocks first holds the store's lock only to count, so a writer of the store, such
 // as a new stream leader's ResetState, waits for at most one block's read, not for all of them.
-// A block that loses its state again before the count is read in by the count, as before.
+// A block that loses its state again before the count is read in by the count, as before. A cache
+// held only weakly is taken back holding no lock: a revival can wait for a garbage collection's mark
+// phase to end, and a count holding the store's lock may wait for the block's lock.
 // Lock should not be held.
 func warmPerSubjectInfo(blks []*msgBlock) {
 	for _, mb := range blks {
 		mb.mu.Lock()
+		need, ptr := !mb.closed && mb.fssNotLoaded() && mb.cache == nil, mb.ecache
+		mb.mu.Unlock()
+		var revived *cache
+		if need {
+			revived = ptr.Value()
+		}
+		mb.mu.Lock()
+		if revived != nil && mb.cache == nil && mb.ecache == ptr {
+			mb.cache = revived
+		}
+		hc := mb.hideWeakCache()
 		if !mb.closed && mb.fssNotLoaded() {
 			loaded := mb.cacheAlreadyLoaded()
 			// An error is the count's to report, when it reads the block in again.
 			_ = mb.ensurePerSubjectInfoLoaded()
-			// As the count does when it reads a block in, keep the per-subject state only.
+			// As the count does, keep the per-subject state only of a block it read in.
 			if !loaded {
 				mb.tryForceExpireCacheLocked()
+			} else {
+				mb.finishedWithCache()
 			}
 		}
+		mb.restoreWeakCache(hc)
 		mb.mu.Unlock()
 	}
 }
@@ -4722,6 +4738,8 @@ func (fs *fileStore) NumPending(sseq uint64, filter string, lastPerSubject bool)
 		// Now check if we need to inspect the seqStart block.
 		// Grab write lock in case we need to load in msgs.
 		mb.mu.Lock()
+		// Under the store's lock no cache held only weakly is revived: a load reads the block in.
+		hc := mb.hideWeakCache()
 		var updateLLTS bool
 		var shouldExpire bool
 		// We need to walk this block to correct accounting from above.
@@ -4732,6 +4750,7 @@ func (fs *fileStore) NumPending(sseq uint64, filter string, lastPerSubject bool)
 			// This only should be subjects we know have the last blk in this block.
 			if mb.cacheNotLoaded() {
 				if err = mb.loadMsgsWithLock(); err != nil {
+					mb.restoreWeakCache(hc)
 					mb.mu.Unlock()
 					return 0, 0, err
 				}
@@ -4778,6 +4797,7 @@ func (fs *fileStore) NumPending(sseq uint64, filter string, lastPerSubject bool)
 		if updateLLTS {
 			mb.llts = ats.AccessTime()
 		}
+		mb.restoreWeakCache(hc)
 		mb.mu.Unlock()
 		return total, validThrough, nil
 	}
@@ -4792,9 +4812,11 @@ func (fs *fileStore) NumPending(sseq uint64, filter string, lastPerSubject bool)
 				mb.mu.Unlock()
 				continue
 			}
+			hc := mb.hideWeakCache()
 			shouldExpire := mb.fssNotLoaded()
 			n, _, _, err := mb.filteredPendingLocked(filter, wc, sseq)
 			if err != nil {
+				mb.restoreWeakCache(hc)
 				mb.mu.Unlock()
 				return 0, 0, err
 			}
@@ -4803,6 +4825,7 @@ func (fs *fileStore) NumPending(sseq uint64, filter string, lastPerSubject bool)
 			} else {
 				mb.finishedWithCache()
 			}
+			mb.restoreWeakCache(hc)
 			mb.mu.Unlock()
 			total += n
 		}
@@ -4846,6 +4869,7 @@ func (fs *fileStore) NumPending(sseq uint64, filter string, lastPerSubject bool)
 		var shouldExpire bool
 		var updateLLTS bool
 		mb.mu.Lock()
+		hc := mb.hideWeakCache()
 		// Check if we should include all of this block in adjusting. If so work with metadata.
 		if sseq > atomic.LoadUint64(&mb.last.seq) {
 			if isAll {
@@ -4855,6 +4879,7 @@ func (fs *fileStore) NumPending(sseq uint64, filter string, lastPerSubject bool)
 				// Make sure we have fss loaded. This loads whole block now.
 				if mb.fssNotLoaded() {
 					if err = mb.loadMsgsWithLock(); err != nil {
+						mb.restoreWeakCache(hc)
 						mb.mu.Unlock()
 						return 0, 0, err
 					}
@@ -4871,6 +4896,7 @@ func (fs *fileStore) NumPending(sseq uint64, filter string, lastPerSubject bool)
 			// This is the last block. We need to scan per message here.
 			if mb.cacheNotLoaded() {
 				if err = mb.loadMsgsWithLock(); err != nil {
+					mb.restoreWeakCache(hc)
 					mb.mu.Unlock()
 					return 0, 0, err
 				}
@@ -4912,6 +4938,7 @@ func (fs *fileStore) NumPending(sseq uint64, filter string, lastPerSubject bool)
 		if updateLLTS {
 			mb.llts = ats.AccessTime()
 		}
+		mb.restoreWeakCache(hc)
 		mb.mu.Unlock()
 	}
 	// Make final adjustment.
@@ -5062,6 +5089,8 @@ func (fs *fileStore) NumPendingMulti(sseq uint64, sl *gsl.SimpleSublist, lastPer
 		// Now check if we need to inspect the seqStart block.
 		// Grab write lock in case we need to load in msgs.
 		mb.mu.Lock()
+		// Under the store's lock no cache held only weakly is revived: a load reads the block in.
+		hc := mb.hideWeakCache()
 		var shouldExpire bool
 		var updateLLTS bool
 		// We need to walk this block to correct accounting from above.
@@ -5072,6 +5101,7 @@ func (fs *fileStore) NumPendingMulti(sseq uint64, sl *gsl.SimpleSublist, lastPer
 			// This only should be subjects we know have the last blk in this block.
 			if mb.cacheNotLoaded() {
 				if err = mb.loadMsgsWithLock(); err != nil {
+					mb.restoreWeakCache(hc)
 					mb.mu.Unlock()
 					return 0, 0, err
 				}
@@ -5118,6 +5148,7 @@ func (fs *fileStore) NumPendingMulti(sseq uint64, sl *gsl.SimpleSublist, lastPer
 		if updateLLTS {
 			mb.llts = ats.AccessTime()
 		}
+		mb.restoreWeakCache(hc)
 		mb.mu.Unlock()
 		return total, validThrough, nil
 	}
@@ -5134,10 +5165,12 @@ func (fs *fileStore) NumPendingMulti(sseq uint64, sl *gsl.SimpleSublist, lastPer
 				mb.mu.Unlock()
 				continue
 			}
+			hc := mb.hideWeakCache()
 			// If we are here we need to at least scan the subject fss.
 			// Make sure we have fss loaded.
 			if mb.fssNotLoaded() {
 				if err = mb.loadMsgsWithLock(); err != nil {
+					mb.restoreWeakCache(hc)
 					mb.mu.Unlock()
 					return 0, 0, err
 				}
@@ -5167,6 +5200,7 @@ func (fs *fileStore) NumPendingMulti(sseq uint64, sl *gsl.SimpleSublist, lastPer
 				return true
 			})
 			if ierr != nil {
+				mb.restoreWeakCache(hc)
 				mb.mu.Unlock()
 				return 0, 0, ierr
 			}
@@ -5176,6 +5210,7 @@ func (fs *fileStore) NumPendingMulti(sseq uint64, sl *gsl.SimpleSublist, lastPer
 				// Make sure we have the cache loaded.
 				if mb.cacheNotLoaded() {
 					if err = mb.loadMsgsWithLock(); err != nil {
+						mb.restoreWeakCache(hc)
 						mb.mu.Unlock()
 						return 0, 0, err
 					}
@@ -5213,6 +5248,7 @@ func (fs *fileStore) NumPendingMulti(sseq uint64, sl *gsl.SimpleSublist, lastPer
 			if updateLLTS {
 				mb.llts = ats.AccessTime()
 			}
+			mb.restoreWeakCache(hc)
 			mb.mu.Unlock()
 			total += t
 		}
@@ -5248,6 +5284,7 @@ func (fs *fileStore) NumPendingMulti(sseq uint64, sl *gsl.SimpleSublist, lastPer
 		var shouldExpire bool
 		var updateLLTS bool
 		mb.mu.Lock()
+		hc := mb.hideWeakCache()
 		// Check if we should include all of this block in adjusting. If so work with metadata.
 		if sseq > atomic.LoadUint64(&mb.last.seq) {
 			if isAll {
@@ -5257,6 +5294,7 @@ func (fs *fileStore) NumPendingMulti(sseq uint64, sl *gsl.SimpleSublist, lastPer
 				// Make sure we have fss loaded. This loads whole block now.
 				if mb.fssNotLoaded() {
 					if err = mb.loadMsgsWithLock(); err != nil {
+						mb.restoreWeakCache(hc)
 						mb.mu.Unlock()
 						return 0, 0, err
 					}
@@ -5273,6 +5311,7 @@ func (fs *fileStore) NumPendingMulti(sseq uint64, sl *gsl.SimpleSublist, lastPer
 			// This is the last block. We need to scan per message here.
 			if mb.cacheNotLoaded() {
 				if err = mb.loadMsgsWithLock(); err != nil {
+					mb.restoreWeakCache(hc)
 					mb.mu.Unlock()
 					return 0, 0, err
 				}
@@ -5314,6 +5353,7 @@ func (fs *fileStore) NumPendingMulti(sseq uint64, sl *gsl.SimpleSublist, lastPer
 		if updateLLTS {
 			mb.llts = ats.AccessTime()
 		}
+		mb.restoreWeakCache(hc)
 		mb.mu.Unlock()
 	}
 	// Make final adjustment.
@@ -5460,6 +5500,35 @@ func (mb *msgBlock) setupWriteCache(buf []byte) error {
 func (mb *msgBlock) finishedWithCache() {
 	if mb.cache != nil && mb.pendingWriteSizeLocked() == 0 {
 		mb.cache = nil
+	}
+}
+
+// hiddenCache is a block's reference to a cache held only weakly, which hideWeakCache hid.
+type hiddenCache struct {
+	ptr    elastic.Pointer[cache]
+	hidden bool
+}
+
+// hideWeakCache hides the block's cache when it is held only weakly, so that nothing revives it
+// before restoreWeakCache: a revival waits, once a garbage collection's mark phase has tried to end,
+// until the phase ends (runtime gcMarkDone), and a count of pending messages holds the store's lock.
+// Meanwhile the block reads as not in memory, and a load reads it from disk. A cache held strongly,
+// as one in use or with pending writes is, stays as it is.
+// Lock should be held.
+func (mb *msgBlock) hideWeakCache() hiddenCache {
+	if mb.cache != nil || mb.ecache.Strong() != nil {
+		return hiddenCache{}
+	}
+	h := hiddenCache{ptr: mb.ecache, hidden: true}
+	mb.ecache = elastic.Pointer[cache]{}
+	return h
+}
+
+// restoreWeakCache puts back the reference hideWeakCache hid, unless a cache loaded since is held.
+// Lock should be held.
+func (mb *msgBlock) restoreWeakCache(h hiddenCache) {
+	if h.hidden && mb.ecache == (elastic.Pointer[cache]{}) {
+		mb.ecache = h.ptr
 	}
 }
 
