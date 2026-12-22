@@ -825,9 +825,6 @@ func (c *client) initClient() {
 					}
 					conn = fmt.Sprintf("%s/%s", cip, conn)
 				}
-				// Now that we have extracted host and port, escape
-				// the string because it is going to be used in Sprintf
-				conn = strings.ReplaceAll(conn, "%", "%%")
 			}
 		}
 	}
@@ -7321,7 +7318,8 @@ func (c *client) isClosed() bool {
 
 func (c *client) format(format string) string {
 	if s := c.String(); s != _EMPTY_ {
-		return fmt.Sprintf("%s - %s", s, format)
+		// Escape since the client info becomes part of the format.
+		return fmt.Sprintf("%s - %s", strings.ReplaceAll(s, "%", "%%"), format)
 	} else {
 		return format
 	}
