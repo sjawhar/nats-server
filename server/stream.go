@@ -3311,8 +3311,12 @@ func (mset *stream) deleteMsg(seq uint64) (bool, error) {
 // removeMsgs removes each of seqs, in order, as removeMsg would one at a time, and returns each
 // result in the same order. A file store takes its lock once for a run of them (RemoveMsgs), and
 // the isolation lock is held for each run of at most removeMsgsMaxRun; any other store removes them
-// one at a time.
+// one at a time. A store that can read blocks ahead is first asked to, for the removals after the
+// first, so their blocks are in the page cache when the removals reach them.
 func (mset *stream) removeMsgs(seqs []uint64) []removeResult {
+	if ra, ok := mset.store.(interface{ ReadAheadFor([]uint64) }); ok && len(seqs) > 1 {
+		ra.ReadAheadFor(seqs[1:])
+	}
 	results := make([]removeResult, 0, len(seqs))
 	fs, ok := mset.store.(*fileStore)
 	if !ok {
