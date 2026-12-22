@@ -7982,6 +7982,113 @@ func TestFileStoreNumPendingCanSkipStartingBlock(t *testing.T) {
 	}
 }
 
+// A count of pending messages that has to read blocks in from disk does not hold the store's lock
+// while it reads them, so a reset of the store's state, which a new stream leader makes before it
+// serves, does not wait for the count. Here the count is stalled at a block whose lock the test
+// holds, for a count that reads up from the starting block and for one that reads the blocks below.
+func TestFileStoreNumPendingDoesNotHoldStoreLockWhileLoadingBlocks(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		filter string
+		multi  bool
+		sseq   uint64
+		want   uint64
+	}{
+		// The "foo.x" messages are the odd sequences up to 199.
+		{"literal-up", "foo.x", false, 150, 25},
+		{"wildcard-up", "foo.*", false, 150, 25},
+		{"multi-up", "foo.*", true, 150, 25},
+		{"literal-below", "foo.x", false, 60, 70},
+		{"wildcard-below", "foo.*", false, 60, 70},
+		{"multi-below", "foo.*", true, 60, 70},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			fs, err := newFileStore(
+				FileStoreConfig{StoreDir: t.TempDir(), BlockSize: 256},
+				StreamConfig{Name: "TEST", Subjects: []string{"foo.x", "bar.x"}, Storage: FileStorage})
+			require_NoError(t, err)
+			defer fs.Stop()
+			msg := bytes.Repeat([]byte("A"), 100)
+			for i := range 200 {
+				subj := "bar.x"
+				if i%2 == 0 {
+					subj = "foo.x"
+				}
+				_, _, err = fs.StoreMsg(subj, nil, msg, 0)
+				require_NoError(t, err)
+			}
+			require_NoError(t, fs.FlushAllPending())
+			// No block has its per-subject state or its messages in memory.
+			fs.mu.RLock()
+			blks := slices.Clone(fs.blks)
+			seqStart, _ := fs.selectMsgBlockWithIndex(test.sseq)
+			fs.mu.RUnlock()
+			for _, mb := range blks {
+				mb.mu.Lock()
+				mb.fss = nil
+				mb.clearCacheAndOffset()
+				mb.mu.Unlock()
+			}
+			// The count reads the blocks after the starting one, or the blocks below it.
+			read, held := blks[1], blks[2]
+			if seqStart >= len(blks)/2 {
+				require_True(t, seqStart+2 < len(blks))
+				read, held = blks[seqStart+1], blks[seqStart+2]
+			} else {
+				require_True(t, seqStart > 2)
+			}
+			read.mu.RLock()
+			loads := read.cloads
+			read.mu.RUnlock()
+
+			sl := gsl.NewSublist[struct{}]()
+			require_NoError(t, sl.Insert(test.filter, struct{}{}))
+			held.mu.Lock()
+			release := sync.OnceFunc(held.mu.Unlock)
+			defer release()
+			type result struct {
+				total uint64
+				err   error
+			}
+			done := make(chan result, 1)
+			go func() {
+				var r result
+				if test.multi {
+					r.total, _, r.err = fs.NumPendingMulti(test.sseq, sl, false)
+				} else {
+					r.total, _, r.err = fs.NumPending(test.sseq, test.filter, false)
+				}
+				done <- r
+			}()
+			// The count has read in the block before the held one, and waits for the held one.
+			checkFor(t, 5*time.Second, time.Millisecond, func() error {
+				read.mu.RLock()
+				defer read.mu.RUnlock()
+				if read.cloads == loads {
+					return errors.New("the count has not read the block before the held one")
+				}
+				return nil
+			})
+			reset := make(chan struct{})
+			go func() {
+				fs.ResetState()
+				close(reset)
+			}()
+			select {
+			case <-reset:
+				release()
+			case <-time.After(2 * time.Second):
+				release()
+				<-reset
+				t.Fatalf("the reset waited for the count to read its blocks")
+			}
+			r := <-done
+			require_NoError(t, r.err)
+			require_Equal(t, r.total, test.want)
+		})
+	}
+}
+
 // Since 2.10 we no longer have fss, and the approach for calculating NumPending would branch
 // based on the old fss metadata being present. This meant that calculating NumPending in >= 2.10.x
 // would load all blocks to complete. This test makes sure we do not do that anymore.
