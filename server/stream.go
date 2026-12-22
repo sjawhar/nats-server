@@ -8805,14 +8805,20 @@ const (
 	ackDrainSkipMax    = 5 * time.Millisecond
 	ackDrainSkipWindow = 10 * time.Millisecond
 	ackDrainSkipGrain  = 250 * time.Microsecond
-	// ackDrainRetries is how often ackLoop retries an ack whose check found a consumer busy; after
-	// that the ack goes back to the end of the queue. Before each retry, ackLoop waits for the
-	// consumer's lock, without the stream's, for at most ackDrainBusyWait.
+	// ackDrainRetries is how often ackLoop retries an ack whose check found a consumer busy within
+	// the acks it holds; after that the ack waits in ackDrain.later, with what was read for it, and
+	// rejoins a later turn. A turn whose every check found a consumer busy waits for that consumer's
+	// lock, without the stream's, for at most ackDrainBusyWait.
 	ackDrainRetries  = 2
 	ackDrainBusyWait = 5 * time.Millisecond
+	// ackDrainLaterMax is the most acks from ackDrain.later one turn takes.
+	ackDrainLaterMax = ackDrainMax / 4
 	// ackDrainRereads is how often ackLoop reads an ack's subject again when the message was stored
 	// after its read; after that the ack is dropped, the message kept for the interest checks.
 	ackDrainRereads = 2
+	// ackDrainProposedMax is how many of its last proposed removals ackLoop remembers, so it proposes
+	// a sequence once while its removal is under way (ackProposed).
+	ackDrainProposedMax = 1 << 14
 )
 
 // testAckDrainSkipUnbounded lifts ackDrainSkipMax, for a test.
@@ -8866,6 +8872,55 @@ type ackDrain struct {
 	busy        *consumer   // The first consumer this turn's checks found busy.
 	load        []*consumer // Consumers whose state this turn's checks found not in memory.
 	noLoad      []*consumer // Consumers whose state could not be read: the next turn keeps their messages.
+	later       []drainAck  // Acks retried ackDrainRetries times, with what was read for them.
+	proposals   []uint64    // The removals this hold's checks decided, proposed after the hold.
+	proposed    ackProposed
+}
+
+// ackProposed is the sequences whose removal ackLoop proposed, at most ackDrainProposedMax, in the
+// term it proposed them in. While a sequence is here, its other acks propose nothing: the removal is
+// under way. A sequence leaves when ackDrainProposedMax newer proposals push it out, when its
+// proposal fails, or with all the others when the term changes or the server is no longer the
+// leader, so a removal that did not happen can be proposed again.
+type ackProposed struct {
+	term uint64
+	seqs map[uint64]struct{}
+	ring []uint64 // The sequences in the order they were added; next is where the next goes.
+	next int
+}
+
+// reset forgets every sequence, for the given term.
+func (p *ackProposed) reset(term uint64) {
+	clear(p.seqs)
+	clear(p.ring)
+	p.ring, p.next, p.term = p.ring[:0], 0, term
+}
+
+// has reports whether seq's removal was proposed.
+func (p *ackProposed) has(seq uint64) bool {
+	_, ok := p.seqs[seq]
+	return ok
+}
+
+// add remembers seq, forgetting the oldest sequence when full.
+func (p *ackProposed) add(seq uint64) {
+	if p.seqs == nil {
+		p.seqs = make(map[uint64]struct{})
+	}
+	if len(p.ring) < ackDrainProposedMax {
+		p.ring = append(p.ring, seq)
+	} else {
+		delete(p.seqs, p.ring[p.next])
+		p.ring[p.next] = seq
+		p.next = (p.next + 1) % ackDrainProposedMax
+	}
+	p.seqs[seq] = struct{}{}
+}
+
+// remove forgets seq, whose proposal failed. Its slot in the ring is reused when the ring comes
+// round to it.
+func (p *ackProposed) remove(seq uint64) {
+	delete(p.seqs, seq)
 }
 
 // ackLoop checks the interest of the messages consumers acked, off the go routines that apply the
@@ -8878,8 +8933,8 @@ func (mset *stream) ackLoop() {
 
 	var d ackDrain
 	for {
-		// Acks taken but not yet read wait for no signal.
-		if len(d.acks) == 0 {
+		// Acks taken but not yet read, or waiting in later, wait for no signal.
+		if len(d.acks) == 0 && len(d.later) == 0 {
 			select {
 			case <-ackq.ch:
 			case <-qch:
@@ -8902,10 +8957,17 @@ func (mset *stream) ackLoop() {
 	}
 }
 
-// drainAcks is one turn of ackLoop: it takes up to ackDrainMax acks from the queue, reads what their
-// checks need from the store without the stream's lock (readAcks), and checks the acks it read in
-// short holds of the lock (checkAcks). It returns false once the stream is closed.
+// drainAcks is one turn of ackLoop: it takes up to ackDrainMax acks, first up to ackDrainLaterMax
+// of those retried in earlier turns (ackDrain.later), then from the queue, reads what their checks
+// need from the store without the stream's lock (readAcks), and checks the acks it read in short
+// holds of the lock (checkAcks). It returns false once the stream is closed.
 func (mset *stream) drainAcks(ackq *ipQueue[consumerAck], d *ackDrain) bool {
+	if n := min(len(d.later), ackDrainLaterMax, ackDrainMax-len(d.acks)); n > 0 {
+		d.acks = append(d.acks, d.later[:n]...)
+		m := copy(d.later, d.later[n:])
+		clear(d.later[m:])
+		d.later = d.later[:m]
+	}
 	for len(d.acks) < ackDrainMax {
 		// popOne signals the channel again while acks remain.
 		ca, ok := ackq.popOne()
@@ -8943,7 +9005,9 @@ func (mset *stream) drainAcks(ackq *ipQueue[consumerAck], d *ackDrain) bool {
 	}
 	d.busy, d.done = nil, 0
 	// The acks to read again, the acks to check again, then the acks not read, wait for the next
-	// turn, in their order. An ack checked again too often goes to the end of the queue.
+	// turn, in their order. An ack checked again ackDrainRetries times waits in later, with what
+	// was read for it, so one busy consumer neither holds up the acks behind it nor makes its acks
+	// be read again.
 	n := 0
 	for i := range d.read {
 		switch a := d.acks[i]; {
@@ -8951,7 +9015,8 @@ func (mset *stream) drainAcks(ackq *ipQueue[consumerAck], d *ackDrain) bool {
 			d.acks[n] = drainAck{consumerAck: a.consumerAck, tries: a.tries, rereads: a.rereads}
 			n++
 		case a.busy && a.tries >= ackDrainRetries:
-			ackq.push(a.consumerAck)
+			a.busy, a.kept, a.tries = false, true, 0
+			d.later = append(d.later, a)
 		case a.busy:
 			a.busy, a.kept = false, true
 			a.tries++
@@ -9003,11 +9068,13 @@ func (d *ackDrain) readAcks(store StreamStore) {
 
 // checkAcks checks the acks readAcks read, in order, holding the stream's lock for at most
 // ackDrainSliceMax at a time, and skipping (skipForApply) while the stream's apply waits for it.
-// No hold reads the store or a consumer's stored state, or waits for a consumer: an ack whose
-// subject was read takes it into the check; a gone one only clears its pre-acks; an unknown one
-// registers a pre-ack while its message is still not stored, and is otherwise read again in the
-// next turn; and an ack whose check finds a consumer busy, or a consumer's state not in memory, is
-// checked again in the next turn while the hold goes on with the next ack. A follower's removal of
+// No hold reads the store or a consumer's stored state, or waits for a consumer or the raft node:
+// an ack whose subject was read takes it into the check; a gone one only clears its pre-acks; an
+// unknown one registers a pre-ack while its message is still not stored, and is otherwise read again
+// in the next turn; an ack whose check finds a consumer busy, or a consumer's state not in memory, is
+// checked again in the next turn while the hold goes on with the next ack; and an ack of a message
+// whose removal ackLoop already proposed in this term (ackProposed) proposes nothing. The removals
+// a leader's hold decides are proposed after the hold (proposeRemovals). A follower's removal of
 // its first message ends the hold, so the next check sees the store's new first sequence. It
 // returns false once the stream is closed.
 func (mset *stream) checkAcks(d *ackDrain) bool {
@@ -9021,6 +9088,11 @@ func (mset *stream) checkAcks(d *ackDrain) bool {
 			return false
 		}
 		store, interest := mset.store, mset.cfg.Retention != LimitsPolicy
+		node, term := mset.node, mset.term
+		// A removal proposed in another term, or by a server no longer leading, may not happen.
+		if !mset.isLeader() || term != d.proposed.term {
+			d.proposed.reset(term)
+		}
 		// A message stored after the read is at or below the stream's own last sequence.
 		last := max(mset.lseq, d.last)
 		var newFirst bool
@@ -9036,6 +9108,9 @@ func (mset *stream) checkAcks(d *ackDrain) bool {
 				if a.rereads++; a.rereads <= ackDrainRereads {
 					a.again = true
 				}
+			case d.proposed.has(a.seq):
+				// Its removal is under way.
+				mset.clearPreAck(a.o, a.seq)
 			default:
 				switch mset.ackLocked(a.o, a.seq, d.first, last, a.subj, true) {
 				case ackRemove:
@@ -9043,6 +9118,9 @@ func (mset *stream) checkAcks(d *ackDrain) bool {
 				case ackRemoveFirst:
 					d.removals = append(d.removals, a.consumerAck)
 					newFirst = true
+				case ackPropose:
+					d.proposed.add(a.seq)
+					d.proposals = append(d.proposals, a.seq)
 				}
 			}
 			if busy := mset.ackBusy; busy != nil {
@@ -9069,6 +9147,7 @@ func (mset *stream) checkAcks(d *ackDrain) bool {
 		}
 		clear(d.removals)
 		d.removals = d.removals[:0]
+		mset.proposeRemovals(node, term, d)
 		mset.writeMu.RUnlock()
 		if newFirst {
 			var state StreamState
@@ -9080,6 +9159,28 @@ func (mset *stream) checkAcks(d *ackDrain) bool {
 	clear(d.noLoad)
 	d.noLoad = d.noLoad[:0]
 	return true
+}
+
+// proposeRemovals proposes the removals of d.proposals in one batch, holding none of the stream's
+// locks but its write mode (writeMu), as ackMsg's proposal does. A failed batch's sequences leave
+// ackProposed, so a later ack proposes them again. Each batch gets its own entries: the raft node
+// keeps them.
+func (mset *stream) proposeRemovals(node RaftNode, term uint64, d *ackDrain) {
+	if len(d.proposals) == 0 {
+		return
+	}
+	entries := make([]*Entry, 0, len(d.proposals))
+	for _, seq := range d.proposals {
+		md := streamMsgDelete{Seq: seq, NoErase: true, Stream: mset.cfg.Name}
+		entries = append(entries, newEntry(EntryNormal, encodeMsgDelete(&md)))
+	}
+	if err := node.ProposeMulti(term, entries); err != nil {
+		for _, seq := range d.proposals {
+			d.proposed.remove(seq)
+		}
+	}
+	clear(d.proposals)
+	d.proposals = d.proposals[:0]
 }
 
 // loadConsumerState reads the state of a consumer that does not lead from its store into memory,
@@ -9855,6 +9956,10 @@ const (
 	// ackRemoveFirst: as ackRemove, for a follower removing its first message; the removal moves
 	// the store's first sequence, which the follower's next check needs.
 	ackRemoveFirst
+	// ackPropose: on ackLoop's path, the leader of a replicated stream found no interest left; ackLoop
+	// proposes the removal after the hold (proposeRemovals), as the raft node's lock can wait for its
+	// log write.
+	ackPropose
 )
 
 // ackLocked checks an ack of seq by o, given the store's first and last sequences, and the
@@ -9907,6 +10012,9 @@ func (mset *stream) ackLocked(o *consumer, seq, first, last uint64, subj string,
 	if follower {
 		// Must still mark as removal if follower. If we become leader later, we must be able to retry the proposal.
 		return ackDone
+	}
+	if drain {
+		return ackPropose
 	}
 	md := streamMsgDelete{Seq: seq, NoErase: true, Stream: mset.cfg.Name}
 	// Directly proposes if stream leader, otherwise forwards it.
