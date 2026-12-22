@@ -7503,6 +7503,15 @@ func (o *consumer) checkStateForInterestStream(ss *StreamState) error {
 			retryAsflr = ss.LastSeq + 1
 		}
 	}
+	// Loading skips a message whose record fails to read, but a pending message
+	// is still needed (see needAck), so don't move the check floor past it.
+	if retryAsflr > asflr+1 {
+		for pseq := range state.Pending {
+			if pseq >= fseq && pseq < retryAsflr {
+				retryAsflr = pseq
+			}
+		}
+	}
 
 	o.mu.Lock()
 	// Update our check floor.

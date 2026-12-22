@@ -28885,6 +28885,61 @@ func TestJetStreamInterestCheckConsumerAheadOfStreamCompacts(t *testing.T) {
 	}
 }
 
+func TestJetStreamInterestCheckKeepsPendingMessageWithBadRecord(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+
+	nc, js := jsClientConnect(t, s)
+	defer nc.Close()
+
+	_, err := js.AddStream(&nats.StreamConfig{
+		Name:      "TEST",
+		Subjects:  []string{"foo"},
+		Storage:   nats.FileStorage,
+		Retention: nats.InterestPolicy,
+	})
+	require_NoError(t, err)
+
+	sub, err := js.PullSubscribe("foo", "consumer")
+	require_NoError(t, err)
+	const numMsgs = 3
+	for range numMsgs {
+		_, err = js.Publish("foo", nil)
+		require_NoError(t, err)
+	}
+	// Message 1 is delivered and not acked, so it is pending.
+	fetchMsgs(t, sub, 1, 5*time.Second)
+
+	mset, err := s.GlobalAccount().lookupStream("TEST")
+	require_NoError(t, err)
+	fs := mset.store.(*fileStore)
+	require_NoError(t, fs.FlushAllPending())
+	fs.mu.RLock()
+	mb := fs.blks[0]
+	fs.mu.RUnlock()
+
+	// Corrupt the checksum of message 1 in the cache, so its next lookup fails.
+	mb.mu.Lock()
+	if mb.cacheNotLoaded() {
+		err = mb.loadMsgsWithLock()
+	}
+	var ri, rl uint32
+	if err == nil {
+		ri, rl, _, err = mb.slotInfo(int(1 - mb.cache.fseq))
+	}
+	if err == nil {
+		mb.cache.buf[ri+rl-1] ^= 0xff
+		mb.cache.idx[1-mb.cache.fseq] &^= cbit
+	}
+	mb.mu.Unlock()
+	require_NoError(t, err)
+
+	mset.checkInterestState()
+	state := mset.state()
+	require_Equal(t, state.Msgs, numMsgs)
+	require_Equal(t, state.FirstSeq, 1)
+}
+
 func TestJetStreamConcurrentEnableAndCreateFileStream(t *testing.T) {
 	s := RunBasicJetStreamServer(t)
 	defer s.Shutdown()
