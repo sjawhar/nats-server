@@ -30096,3 +30096,45 @@ func TestJetStreamRemoveMsgsReadsTheRunAhead(t *testing.T) {
 	require_Len(t, len(rec.seqs), 1)
 	require_True(t, slices.Equal(rec.seqs[0], []uint64{5, 9}))
 }
+
+// A follower far behind its leader applies committed entries of removals one after another, each
+// reading its blocks from disk. The blocks of the removals in the next committed entries are read
+// ahead while the earlier ones apply, each entry once, and only blocks those removals reach.
+func TestJetStreamApplyReadsTheQueuedRemovalsAhead(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+
+	mset, err := s.globalAccount().addStream(&StreamConfig{Name: "TEST", Subjects: []string{"foo"}})
+	require_NoError(t, err)
+	rec := &readAheadRecorder{StreamStore: mset.store}
+	mset.mu.Lock()
+	mset.store = rec
+	mset.mu.Unlock()
+
+	del := func(seq uint64, noErase bool) *Entry {
+		return newEntry(EntryNormal, encodeMsgDelete(&streamMsgDelete{Seq: seq, NoErase: noErase, Stream: "TEST"}))
+	}
+	ces := []*CommittedEntry{
+		{Entries: []*Entry{del(1, true), del(2, true)}},
+		{Entries: []*Entry{del(11, true), del(12, false), newEntry(EntryNormal, encodeStreamMsg("foo", _EMPTY_, nil, nil, 13, 0, false))}},
+		{Entries: []*Entry{del(21, true)}},
+		nil,
+		{Entries: []*Entry{del(41, true), del(42, true)}},
+		{Entries: []*Entry{del(51, true)}},
+	}
+	// Applying the first entry names the removals of the next four.
+	ahead := mset.readAheadQueued(ces, 0, 0)
+	require_Equal(t, ahead, 5)
+	rec.mu.Lock()
+	require_Len(t, len(rec.seqs), 3)
+	rec.mu.Unlock()
+	for i := 1; i < len(ces); i++ {
+		ahead = mset.readAheadQueued(ces, i, ahead)
+	}
+	rec.mu.Lock()
+	defer rec.mu.Unlock()
+	require_Len(t, len(rec.seqs), 4)
+	for i, want := range [][]uint64{{11}, {21}, {41, 42}, {51}} {
+		require_True(t, slices.Equal(rec.seqs[i], want))
+	}
+}
