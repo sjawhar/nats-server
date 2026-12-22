@@ -4056,32 +4056,53 @@ func (o *consumer) moveAckFloor(dseq, sseq uint64) {
 // This is called for interest and workqueue retention streams to remove messages.
 // An empty subj is looked up if needed and stored, so callers can share it across consumers.
 func (o *consumer) needAck(sseq uint64, subj *string) bool {
+	o.mu.RLock()
+	defer o.mu.RUnlock()
+	return o.needAckLocked(sseq, subj)
+}
+
+// needAckLocked is needAck for a caller that holds the consumer's lock.
+func (o *consumer) needAckLocked(sseq uint64, subj *string) bool {
+	needAck, _ := o.needAckWith(sseq, subj, false)
+	return needAck
+}
+
+// needAckNoIO is needAckLocked for the stream's ack drain, which holds the stream's lock: it reads
+// no subject from the stream's store, and this consumer's state from its store only when the state
+// is in memory and the store's lock is free. ok is false when the answer needs the consumer's
+// state from its store; the drain then reads it without the stream's lock and asks again.
+func (o *consumer) needAckNoIO(sseq uint64, subj *string) (needAck, ok bool) {
+	return o.needAckWith(sseq, subj, true)
+}
+
+func (o *consumer) needAckWith(sseq uint64, subj *string, noIO bool) (bool, bool) {
 	var needAck bool
 	var asflr, osseq uint64
 	var pending map[uint64]*Pending
 	var rdc map[uint64]uint64
 
-	o.mu.RLock()
-	defer o.mu.RUnlock()
-
 	isFiltered := o.subjf != nil
 	if isFiltered && o.mset == nil {
-		return false
+		return false, true
 	}
 
 	// Check if we are filtered, and if so check if this is even applicable to us.
 	if isFiltered {
 		if *subj == _EMPTY_ {
+			if noIO {
+				// We can't tell if the message matches, so keep it.
+				return true, true
+			}
 			var err error
 			if *subj, err = o.mset.store.SubjectForSeq(sseq); err == ErrStoreMsgNotFound {
-				return false
+				return false, true
 			} else if err != nil {
 				// We can't tell if the message matches, so keep it.
-				return true
+				return true, true
 			}
 		}
 		if !o.isFilteredMatch(*subj) {
-			return false
+			return false, true
 		}
 	}
 	if o.isLeader() {
@@ -4089,12 +4110,21 @@ func (o *consumer) needAck(sseq uint64, subj *string) bool {
 		pending, rdc = o.pending, o.rdc
 	} else {
 		if o.store == nil {
-			return false
+			return false, true
 		}
-		state, err := o.store.BorrowState()
-		if err != nil || state == nil {
-			// Fall back to what we track internally for now.
-			return sseq > o.asflr
+		var state *ConsumerState
+		if p, ok := o.store.(interface {
+			borrowStateNoIO() (*ConsumerState, bool)
+		}); noIO && ok {
+			if state, ok = p.borrowStateNoIO(); !ok {
+				return false, false
+			}
+		} else {
+			var err error
+			if state, err = o.store.BorrowState(); err != nil || state == nil {
+				// Fall back to what we track internally for now.
+				return sseq > o.asflr, true
+			}
 		}
 		// If loading state as here, the osseq is +1.
 		asflr, osseq, pending, rdc = state.AckFloor.Stream, state.Delivered.Stream+1, state.Pending, state.Redelivered
@@ -4119,7 +4149,7 @@ func (o *consumer) needAck(sseq uint64, subj *string) bool {
 		_, needAck = rdc[sseq]
 	}
 
-	return needAck
+	return needAck, true
 }
 
 type PriorityGroup struct {

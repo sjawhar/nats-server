@@ -34,6 +34,7 @@ import (
 	"reflect"
 	"runtime"
 	"runtime/debug"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -14212,7 +14213,7 @@ func TestJetStreamAckQueueDropsOnStop(t *testing.T) {
 	require_NoError(t, err)
 
 	// Each delivery of an AckNone consumer queues an acknowledgement, and holding the write lock
-	// stops the drain at the first one.
+	// stops the drain at the acknowledgements it took first.
 	mset.writeMu.Lock()
 	unlock := sync.OnceFunc(mset.writeMu.Unlock)
 	defer unlock()
@@ -14221,9 +14222,12 @@ func TestJetStreamAckQueueDropsOnStop(t *testing.T) {
 	msgs, err := sub.Fetch(100)
 	require_NoError(t, err)
 	require_Len(t, len(msgs), 100)
-	checkFor(t, 2*time.Second, 10*time.Millisecond, func() error {
-		if n := mset.ackq.len(); n != 99 {
-			return fmt.Errorf("the queue holds %d acknowledgements, want 99", n)
+	// The drain holds some of the 100 and waits; the queue holds the rest, and stops changing.
+	queued := -1
+	checkFor(t, 2*time.Second, 50*time.Millisecond, func() error {
+		if n := mset.ackq.len(); n != queued || n == 100 {
+			queued = n
+			return fmt.Errorf("the queue holds %d acknowledgements", n)
 		}
 		return nil
 	})
@@ -14231,7 +14235,7 @@ func TestJetStreamAckQueueDropsOnStop(t *testing.T) {
 	require_NoError(t, mset.stop(false, false))
 	unlock()
 	checkAckLoops(before)
-	require_Equal(t, mset.ackq.len(), 99)
+	require_Equal(t, mset.ackq.len(), queued)
 }
 
 // blockedFastState holds, once armed, every FastState call made while the stream's lock is held,
@@ -14369,6 +14373,526 @@ func TestJetStreamAckDrainDoesNotHoldTheStreamLockOverAConsumerLock(t *testing.T
 	_, err = js.Publish("foo", nil, nats.AckWait(time.Second))
 	require_NoError(t, err)
 	require_LessThan(t, time.Since(start), 200*time.Millisecond)
+}
+
+// The stream's ack drain skips its slices while the stream's apply waits for the stream's lock, but
+// for at most ackDrainSkipMax in any ackDrainSkipWindow, so it keeps draining.
+func TestJetStreamAckDrainKeepsDrainingWhileTheApplyLoopWaits(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+	nc, js := jsClientConnect(t, s)
+	defer nc.Close()
+
+	_, err := js.AddStream(&nats.StreamConfig{Name: "TEST", Subjects: []string{"foo"}, Retention: nats.InterestPolicy})
+	require_NoError(t, err)
+	mset, err := s.globalAccount().lookupStream("TEST")
+	require_NoError(t, err)
+
+	var mu sync.Mutex
+	var skips [][2]time.Time
+	var yield time.Duration
+	record := func(start, end time.Time, longest time.Duration) {
+		mu.Lock()
+		skips = append(skips, [2]time.Time{start, end})
+		yield = max(yield, longest)
+		mu.Unlock()
+	}
+	testAckDrainSkips.Store(&record)
+	defer testAckDrainSkips.Store(nil)
+
+	// The stream's apply waits for the stream's lock for ever.
+	mset.applyWait.Add(1)
+	defer mset.applyWait.Add(-1)
+	const numAcks = 100_000
+	for seq := uint64(1); seq <= numAcks; seq++ {
+		mset.ackq.push(consumerAck{seq: seq})
+	}
+	checkFor(t, 2*time.Second, 10*time.Millisecond, func() error {
+		if n := mset.ackq.len(); n > numAcks-20_000 {
+			return fmt.Errorf("the queue holds %d acks", n)
+		}
+		return nil
+	})
+	// Enough skips to judge the windows, with the queue kept fed so the drain goes on.
+	next := uint64(numAcks + 1)
+	checkFor(t, 5*time.Second, 10*time.Millisecond, func() error {
+		for ; mset.ackq.len() < 20_000; next++ {
+			mset.ackq.push(consumerAck{seq: next})
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if len(skips) < 10 {
+			return fmt.Errorf("%d skips", len(skips))
+		}
+		return nil
+	})
+	testAckDrainSkips.Store(nil)
+
+	// The next skip starts at least ackDrainSkipWindow-ackDrainSkipMax after one ends, and a skip
+	// stops yielding before ackDrainSkipMax, though its last yield can come back late on a loaded
+	// machine: the time skipped in any window of ackDrainSkipWindow is at most ackDrainSkipMax and
+	// the longest yield.
+	mu.Lock()
+	defer mu.Unlock()
+	for i := 1; i < len(skips); i++ {
+		require_True(t, skips[i][0].Sub(skips[i-1][1]) >= ackDrainSkipWindow-ackDrainSkipMax)
+	}
+	windows := make([]time.Duration, 0, len(skips))
+	for _, w := range skips {
+		from := w[1].Add(-ackDrainSkipWindow)
+		var skipped time.Duration
+		for _, s := range skips {
+			if start, end := maxTime(s[0], from), minTime(s[1], w[1]); end.After(start) {
+				skipped += end.Sub(start)
+			}
+		}
+		windows = append(windows, skipped)
+	}
+	slices.Sort(windows)
+	require_LessThan(t, windows[len(windows)-1], ackDrainSkipMax+yield+100*time.Microsecond)
+}
+
+func maxTime(a, b time.Time) time.Time {
+	if a.After(b) {
+		return a
+	}
+	return b
+}
+
+func minTime(a, b time.Time) time.Time {
+	if a.Before(b) {
+		return a
+	}
+	return b
+}
+
+// staleFastState, once armed, holds the first FastState call made without the stream's lock until
+// the test releases it, then answers with the state from before the hold.
+type staleFastState struct {
+	StreamStore
+	mset    *stream
+	armed   atomic.Bool
+	once    sync.Once
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (s *staleFastState) FastState(state *StreamState) {
+	if s.armed.Load() && s.mset.mu.TryRLock() {
+		s.mset.mu.RUnlock()
+		held := false
+		s.once.Do(func() {
+			held = true
+			s.StreamStore.FastState(state)
+			close(s.entered)
+			<-s.release
+		})
+		if held {
+			return
+		}
+	}
+	s.StreamStore.FastState(state)
+}
+
+// The ack drain reads the store's last sequence before it takes the stream's lock. An ack of a
+// message stored after that read must be checked as a stored message, not registered as a pre-ack
+// that no later store-time check would clear.
+func TestJetStreamAckDrainChecksAMessageStoredAfterItsRead(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+	nc, js := jsClientConnect(t, s)
+	defer nc.Close()
+
+	_, err := js.AddStream(&nats.StreamConfig{Name: "TEST", Subjects: []string{"foo"}, Retention: nats.InterestPolicy})
+	require_NoError(t, err)
+	_, err = js.AddConsumer("TEST", &nats.ConsumerConfig{Durable: "C", AckPolicy: nats.AckExplicitPolicy})
+	require_NoError(t, err)
+	for range 10 {
+		_, err = js.Publish("foo", nil)
+		require_NoError(t, err)
+	}
+	mset, err := s.globalAccount().lookupStream("TEST")
+	require_NoError(t, err)
+	o := mset.lookupConsumer("C")
+	require_NotNil(t, o)
+
+	stale := &staleFastState{StreamStore: mset.store, mset: mset, entered: make(chan struct{}), release: make(chan struct{})}
+	unblock := sync.OnceFunc(func() { close(stale.release) })
+	defer unblock()
+	mset.mu.Lock()
+	mset.store = stale
+	mset.mu.Unlock()
+	stale.armed.Store(true)
+	// The ack of 11, then one of a sequence never stored, which registers a pre-ack once checked.
+	mset.ackq.push(consumerAck{o: o, seq: 11})
+	mset.ackq.push(consumerAck{o: o, seq: 1000})
+
+	// Store 11 between the drain's read and its check, if the drain reads without the lock.
+	select {
+	case <-stale.entered:
+	case <-time.After(time.Second):
+	}
+	_, err = js.Publish("foo", nil)
+	require_NoError(t, err)
+	unblock()
+
+	preAcked := func(seq uint64) bool {
+		mset.mu.RLock()
+		defer mset.mu.RUnlock()
+		_, ok := mset.preAcks[seq][o]
+		return ok
+	}
+	checkFor(t, 2*time.Second, 10*time.Millisecond, func() error {
+		if !preAcked(1000) {
+			return errors.New("the drain has not checked the acks")
+		}
+		return nil
+	})
+	require_False(t, preAcked(11))
+}
+
+// subjectProbe counts the store's subject reads made while the stream's lock is held.
+type subjectProbe struct {
+	StreamStore
+	mset  *stream
+	under atomic.Int32
+}
+
+func (p *subjectProbe) SubjectForSeq(seq uint64) (string, error) {
+	if p.mset.mu.TryRLock() {
+		p.mset.mu.RUnlock()
+	} else {
+		p.under.Add(1)
+	}
+	return p.StreamStore.SubjectForSeq(seq)
+}
+
+// An ack the drain read as unknown can be of a message stored before the drain's hold. The drain
+// reads its subject again before checking it, not inside the hold.
+func TestJetStreamAckDrainReadsNoUnknownSubjectInItsHold(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+	nc, js := jsClientConnect(t, s)
+	defer nc.Close()
+
+	_, err := js.AddStream(&nats.StreamConfig{Name: "TEST", Subjects: []string{"foo"}, Retention: nats.InterestPolicy})
+	require_NoError(t, err)
+	_, err = js.AddConsumer("TEST", &nats.ConsumerConfig{Durable: "C", FilterSubject: "foo", AckPolicy: nats.AckExplicitPolicy})
+	require_NoError(t, err)
+	mset, err := s.globalAccount().lookupStream("TEST")
+	require_NoError(t, err)
+	// C has acknowledged message 1, so nothing keeps it once its subject is known.
+	o := mset.lookupConsumer("C")
+	require_NotNil(t, o)
+	o.mu.Lock()
+	o.asflr = 1
+	o.mu.Unlock()
+	probe := &subjectProbe{StreamStore: mset.store, mset: mset}
+	mset.mu.Lock()
+	mset.store = probe
+	mset.mu.Unlock()
+
+	d := ackDrain{acks: []drainAck{{consumerAck: consumerAck{seq: 1}}}}
+	d.readAcks(probe)
+	require_Equal(t, d.acks[0].read, ackUnknown)
+	pa, err := js.Publish("foo", nil)
+	require_NoError(t, err)
+	require_Equal(t, pa.Sequence, 1)
+	require_True(t, mset.checkAcks(&d))
+	require_Equal(t, probe.under.Load(), 0)
+	require_True(t, d.acks[0].again)
+
+	// Read again, the subject is known, the check reads nothing either, and removes the message.
+	d.readAcks(probe)
+	require_Equal(t, d.acks[0].read, ackSubject)
+	require_True(t, mset.checkAcks(&d))
+	require_Equal(t, probe.under.Load(), 0)
+	var state StreamState
+	probe.FastState(&state)
+	require_Equal(t, state.Msgs, 0)
+}
+
+// A follower removes an acked message only when it is the first one it stores. The drain checks the
+// acks of 1 and 2 in one slice, and the follower removes both, as it did one ack at a time.
+func TestJetStreamAckDrainFollowerRemovesEachNewFirstMessage(t *testing.T) {
+	for _, drain := range []bool{false, true} {
+		t.Run(fmt.Sprintf("drain=%v", drain), func(t *testing.T) {
+			cfg := StreamConfig{Name: "TEST", Subjects: []string{"foo"}, Storage: MemoryStorage, Retention: InterestPolicy}
+			store, err := newMemStore(&cfg)
+			require_NoError(t, err)
+			defer store.Stop()
+			for range 2 {
+				_, _, err = store.StoreMsg("foo", nil, nil, 0)
+				require_NoError(t, err)
+			}
+			o := &consumer{asflr: 2}
+			o.leader.Store(true)
+			mset := &stream{cfg: cfg, store: store, node: &raft{}, lseq: 2, consumers: map[string]*consumer{"C": o}}
+			if drain {
+				d := ackDrain{acks: []drainAck{{consumerAck: consumerAck{o: o, seq: 1}}, {consumerAck: consumerAck{o: o, seq: 2}}}}
+				d.readAcks(store)
+				require_True(t, mset.checkAcks(&d))
+			} else {
+				require_True(t, mset.ackMsg(o, 1))
+				require_True(t, mset.ackMsg(o, 2))
+			}
+			var state StreamState
+			store.FastState(&state)
+			require_Equal(t, state.Msgs, 0)
+		})
+	}
+}
+
+// The drain waits for a busy consumer without the stream's lock, for a bounded time, and ends when
+// the stream closes while the consumer stays busy.
+func TestJetStreamAckDrainStopsWhileAConsumerStaysBusy(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+	nc, js := jsClientConnect(t, s)
+	defer nc.Close()
+
+	ackLoops := func() int {
+		buf := make([]byte, 1<<24)
+		n := runtime.Stack(buf, true)
+		return strings.Count(string(buf[:n]), "(*stream).ackLoop(")
+	}
+	before := ackLoops()
+	_, err := js.AddStream(&nats.StreamConfig{Name: "TEST", Subjects: []string{"foo"}, Retention: nats.InterestPolicy})
+	require_NoError(t, err)
+	for _, durable := range []string{"A", "B"} {
+		_, err = js.AddConsumer("TEST", &nats.ConsumerConfig{Durable: durable, FilterSubject: "foo", AckPolicy: nats.AckExplicitPolicy})
+		require_NoError(t, err)
+	}
+	for range 10 {
+		_, err = js.Publish("foo", nil)
+		require_NoError(t, err)
+	}
+	mset, err := s.globalAccount().lookupStream("TEST")
+	require_NoError(t, err)
+	a, b := mset.lookupConsumer("A"), mset.lookupConsumer("B")
+	require_NotNil(t, a)
+	require_NotNil(t, b)
+	require_Equal(t, ackLoops(), before+1)
+	// A has acknowledged every message, so every check asks B, which stays busy.
+	a.mu.Lock()
+	a.asflr = 10
+	a.mu.Unlock()
+
+	b.mu.Lock()
+	unlock := sync.OnceFunc(b.mu.Unlock)
+	defer unlock()
+	for seq := uint64(1); seq <= 10; seq++ {
+		mset.ackq.push(consumerAck{o: a, seq: seq})
+	}
+	checkFor(t, 2*time.Second, 10*time.Millisecond, func() error {
+		if n := mset.ackq.len(); n == 10 {
+			return errors.New("the drain has not started")
+		}
+		return nil
+	})
+	time.Sleep(50 * time.Millisecond)
+	// Stopping the stream would also stop B, which waits for B's lock: close the stream only, as a
+	// stop does first.
+	mset.closed.Store(true)
+	checkFor(t, time.Second, 10*time.Millisecond, func() error {
+		if n := ackLoops(); n != before {
+			return fmt.Errorf("%d ack loops run, want %d", n, before)
+		}
+		return nil
+	})
+	unlock()
+	mset.closed.Store(false)
+}
+
+// readOrderProbe records the sequences of the store's subject reads.
+type readOrderProbe struct {
+	StreamStore
+	mu   sync.Mutex
+	seqs []uint64
+}
+
+func (p *readOrderProbe) SubjectForSeq(seq uint64) (string, error) {
+	p.mu.Lock()
+	p.seqs = append(p.seqs, seq)
+	p.mu.Unlock()
+	return p.StreamStore.SubjectForSeq(seq)
+}
+
+// Acks arrive in the order consumers apply them, from all over the stream. The drain reads their
+// subjects in sequence order, so the acks of one block read it once and find its cache after.
+func TestJetStreamAckDrainReadsSubjectsInSequenceOrder(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+	nc, js := jsClientConnect(t, s)
+	defer nc.Close()
+
+	_, err := js.AddStream(&nats.StreamConfig{Name: "TEST", Subjects: []string{"foo"}, Retention: nats.InterestPolicy})
+	require_NoError(t, err)
+	_, err = js.AddConsumer("TEST", &nats.ConsumerConfig{Durable: "C", AckPolicy: nats.AckExplicitPolicy})
+	require_NoError(t, err)
+	for range 10 {
+		_, err = js.Publish("foo", nil)
+		require_NoError(t, err)
+	}
+	mset, err := s.globalAccount().lookupStream("TEST")
+	require_NoError(t, err)
+	o := mset.lookupConsumer("C")
+	require_NotNil(t, o)
+	probe := &readOrderProbe{StreamStore: mset.store}
+	mset.mu.Lock()
+	mset.store = probe
+	mset.mu.Unlock()
+
+	d := ackDrain{}
+	for _, seq := range []uint64{7, 2, 9, 4, 1} {
+		d.acks = append(d.acks, drainAck{consumerAck: consumerAck{o: o, seq: seq}})
+	}
+	require_True(t, mset.drainAcks(mset.ackq, &d))
+	probe.mu.Lock()
+	defer probe.mu.Unlock()
+	require_True(t, slices.Equal(probe.seqs, []uint64{1, 2, 4, 7, 9}))
+}
+
+// A check that finds a consumer busy decides nothing. The drain checks that ack again in its next
+// turn and goes on with the other acks in the same hold: one busy consumer costs neither a hold nor
+// a wait per ack, which on a drain leader with many busy consumers kept the queue from draining.
+func TestJetStreamAckDrainDefersTheAcksABusyConsumerHolds(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+	nc, js := jsClientConnect(t, s)
+	defer nc.Close()
+
+	_, err := js.AddStream(&nats.StreamConfig{Name: "TEST", Subjects: []string{"foo"}, Retention: nats.InterestPolicy, Storage: nats.MemoryStorage})
+	require_NoError(t, err)
+	for _, durable := range []string{"A", "B"} {
+		_, err = js.AddConsumer("TEST", &nats.ConsumerConfig{Durable: durable, FilterSubject: "foo", AckPolicy: nats.AckExplicitPolicy})
+		require_NoError(t, err)
+	}
+	mset, err := s.globalAccount().lookupStream("TEST")
+	require_NoError(t, err)
+	const numAcks = ackDrainMax
+	for range numAcks {
+		_, _, err = mset.store.StoreMsg("foo", nil, nil, 0)
+		require_NoError(t, err)
+	}
+	a, b := mset.lookupConsumer("A"), mset.lookupConsumer("B")
+	require_NotNil(t, a)
+	require_NotNil(t, b)
+	// Neither consumer needs a message, so every check asks both.
+	for _, o := range []*consumer{a, b} {
+		o.mu.Lock()
+		o.asflr = numAcks
+		o.mu.Unlock()
+	}
+
+	d := ackDrain{}
+	for seq := uint64(1); seq <= numAcks; seq++ {
+		d.acks = append(d.acks, drainAck{consumerAck: consumerAck{o: a, seq: seq}})
+	}
+
+	// B is busy for the whole turn: no check decides, and the turn waits for B at most once.
+	b.mu.Lock()
+	start := time.Now()
+	require_True(t, mset.drainAcks(mset.ackq, &d))
+	took := time.Since(start)
+	b.mu.Unlock()
+	require_LessThan(t, took, 10*ackDrainBusyWait)
+	var state StreamState
+	mset.store.FastState(&state)
+	require_Equal(t, state.Msgs, numAcks)
+
+	// With B free, the acks checked again remove every message.
+	for len(d.acks) > 0 {
+		require_True(t, mset.drainAcks(mset.ackq, &d))
+	}
+	checkFor(t, 2*time.Second, 10*time.Millisecond, func() error {
+		mset.store.FastState(&state)
+		if state.Msgs != 0 {
+			return fmt.Errorf("%d messages left", state.Msgs)
+		}
+		return nil
+	})
+}
+
+// borrowProbe counts the consumer state reads made while the stream's lock is held.
+type borrowProbe struct {
+	*consumerFileStore
+	mset  *stream
+	under atomic.Int32
+}
+
+func (p *borrowProbe) BorrowState() (*ConsumerState, error) {
+	if p.mset.mu.TryRLock() {
+		p.mset.mu.RUnlock()
+	} else {
+		p.under.Add(1)
+	}
+	return p.consumerFileStore.BorrowState()
+}
+
+// A consumer that does not lead reads its state from its store, and from disk when the store has
+// not loaded it. The drain does neither while it holds the stream's lock.
+func TestJetStreamAckDrainLoadsNoConsumerStateInItsHold(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+	nc, js := jsClientConnect(t, s)
+	defer nc.Close()
+
+	_, err := js.AddStream(&nats.StreamConfig{Name: "TEST", Subjects: []string{"foo"}, Retention: nats.InterestPolicy})
+	require_NoError(t, err)
+	for _, durable := range []string{"A", "B"} {
+		_, err = js.AddConsumer("TEST", &nats.ConsumerConfig{Durable: durable, FilterSubject: "foo", AckPolicy: nats.AckExplicitPolicy})
+		require_NoError(t, err)
+	}
+	const numMsgs = 10
+	for range numMsgs {
+		_, err = js.Publish("foo", nil)
+		require_NoError(t, err)
+	}
+	// A acknowledges every message, in place on this server.
+	sub, err := js.PullSubscribe("foo", "A", nats.Bind("TEST", "A"))
+	require_NoError(t, err)
+	msgs, err := sub.Fetch(numMsgs)
+	require_NoError(t, err)
+	require_Len(t, len(msgs), numMsgs)
+	for _, m := range msgs {
+		require_NoError(t, m.AckSync())
+	}
+	mset, err := s.globalAccount().lookupStream("TEST")
+	require_NoError(t, err)
+	a, b := mset.lookupConsumer("A"), mset.lookupConsumer("B")
+	require_NotNil(t, a)
+	require_NotNil(t, b)
+	checkFor(t, 2*time.Second, 10*time.Millisecond, func() error {
+		if info := a.info(); info.AckFloor.Stream != numMsgs {
+			return fmt.Errorf("A's ack floor is %d, want %d", info.AckFloor.Stream, numMsgs)
+		}
+		return nil
+	})
+
+	// B does not lead, and its store has not loaded its state, which delivered nothing.
+	b.mu.Lock()
+	cfs, ok := b.store.(*consumerFileStore)
+	require_True(t, ok)
+	probe := &borrowProbe{consumerFileStore: cfs, mset: mset}
+	b.store = probe
+	b.leader.Store(false)
+	b.mu.Unlock()
+	for seq := uint64(1); seq <= numMsgs; seq++ {
+		mset.ackq.push(consumerAck{o: a, seq: seq})
+	}
+	checkFor(t, 2*time.Second, 10*time.Millisecond, func() error {
+		if n := mset.ackq.len(); n != 0 {
+			return fmt.Errorf("the queue holds %d acks", n)
+		}
+		return nil
+	})
+	time.Sleep(50 * time.Millisecond)
+	require_Equal(t, probe.under.Load(), 0)
+	// B still needs every message.
+	var state StreamState
+	mset.store.FastState(&state)
+	require_Equal(t, state.Msgs, numMsgs)
 }
 
 // Under load testing for K3S and the KINE interface we saw some stalls.

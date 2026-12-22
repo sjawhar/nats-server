@@ -16,6 +16,7 @@ package server
 import (
 	"archive/tar"
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -26,6 +27,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -587,6 +589,11 @@ type stream struct {
 	gets      *ipQueue[*directGetReq] // Intra-process queue for the direct get requests.
 	store     StreamStore             // The storage for this stream.
 	ackq      *ipQueue[consumerAck]   // Intra-process queue for acks, whose interest ackLoop checks.
+	ackTry    bool                    // Set by ackLoop while it checks interest: a busy consumer lock is not waited for.
+	ackBusy   *consumer               // The consumer whose lock was busy, or whose state is not in memory, during ackLoop's check.
+	ackLoad   bool                    // ackBusy's state needs reading from its store.
+	ackNoLoad []*consumer             // Consumers whose state ackLoop could not read: their checks keep the message.
+	applyWait atomic.Int32            // How many of the stream's applies wait for its lock; ackLoop skips its slices meanwhile.
 	lseq      uint64                  // The sequence number of the last message stored in the stream.
 	term      uint64                  // Raft term, used to determine if we are still the leader for the current term (if applicable, 0 otherwise).
 	lmsgId    string                  // The de-duplication message ID of the last message stored in the stream.
@@ -6625,8 +6632,13 @@ func (mset *stream) processJetStreamMsgWithBatch(subject, reply string, hdr, msg
 		mset.isolateMu.Lock()
 		defer mset.isolateMu.Unlock()
 	}
-	// Hold the stream lock for the lifetime of processing a single message.
-	mset.mu.Lock()
+	// Hold the stream lock for the lifetime of processing a single message. While this waits for
+	// it, ackLoop skips its slices.
+	if !mset.mu.TryLock() {
+		mset.applyWait.Add(1)
+		mset.mu.Lock()
+		mset.applyWait.Add(-1)
+	}
 	defer mset.mu.Unlock()
 
 	s, store := mset.srv, mset.store
@@ -8778,15 +8790,82 @@ func (mset *stream) internalLoop() {
 	}
 }
 
-// ackDrainMax is the most acks ackLoop checks before it returns to its select, so a stop is seen
-// between them.
-const ackDrainMax = 256
+const (
+	// ackDrainMax is the most acks ackLoop takes from the queue at a time, so it sees a stop between
+	// them.
+	ackDrainMax = 256
+	// ackDrainReadMax is how long ackLoop reads subjects from the store, without the stream's lock,
+	// before it checks the acks it has read; the rest wait for its next turn.
+	ackDrainReadMax = 2 * time.Millisecond
+	// ackDrainSliceMax is the longest ackLoop holds the stream's lock at a time.
+	ackDrainSliceMax = time.Millisecond
+	// ackLoop skips its slices while the stream's apply waits for the stream's lock, in runs of at
+	// most ackDrainSkipMax, each followed by at least ackDrainSkipWindow-ackDrainSkipMax without a
+	// skip, so it skips at most ackDrainSkipMax in any ackDrainSkipWindow.
+	ackDrainSkipMax    = 5 * time.Millisecond
+	ackDrainSkipWindow = 10 * time.Millisecond
+	ackDrainSkipGrain  = 250 * time.Microsecond
+	// ackDrainRetries is how often ackLoop retries an ack whose check found a consumer busy; after
+	// that the ack goes back to the end of the queue. Before each retry, ackLoop waits for the
+	// consumer's lock, without the stream's, for at most ackDrainBusyWait.
+	ackDrainRetries  = 2
+	ackDrainBusyWait = 5 * time.Millisecond
+	// ackDrainRereads is how often ackLoop reads an ack's subject again when the message was stored
+	// after its read; after that the ack is dropped, the message kept for the interest checks.
+	ackDrainRereads = 2
+)
+
+// testAckDrainSkipUnbounded lifts ackDrainSkipMax, for a test.
+var testAckDrainSkipUnbounded atomic.Bool
+
+// testAckDrainSkips, when set, is called with each skip's start and end and its longest yield, for
+// a test.
+var testAckDrainSkips atomic.Pointer[func(start, end time.Time, yield time.Duration)]
 
 // consumerAck is an ack queued for the stream to check the message's interest. A nil consumer is
 // an AckNone consumer's delivery.
 type consumerAck struct {
 	o   *consumer
 	seq uint64
+}
+
+// ackRead is what ackLoop read from the store for an ack before it takes the stream's lock.
+type ackRead uint8
+
+const (
+	// ackUnknown: not stored when read, or the read failed. The check registers a pre-ack for a
+	// message still not stored, and has the subject of any other read again.
+	ackUnknown ackRead = iota
+	// ackSubject: the message's subject was read.
+	ackSubject
+	// ackGone: the store no longer holds the message, and never will again: it is below the
+	// store's first sequence, or at or below its last and not found.
+	ackGone
+)
+
+// drainAck is an ack ackLoop took from the queue, with what it read for it.
+type drainAck struct {
+	consumerAck
+	subj    string
+	read    ackRead
+	tries   int  // Checks again after a busy consumer.
+	rereads int  // Reads of its subject again.
+	again   bool // Its subject is read again in the next turn.
+	busy    bool // Its check found a consumer busy: it is checked again in the next turn.
+	kept    bool // What was read for it is kept from an earlier turn.
+}
+
+// ackDrain is ackLoop's state across its turns.
+type ackDrain struct {
+	acks        []drainAck // Taken from the queue; acks[:read] have been read.
+	read        int
+	first, last uint64 // The store's first and last sequences, read before the subjects.
+	removals    []consumerAck
+	skipEnd     time.Time   // When the last skip ended.
+	done        int         // The acks this turn's checks decided.
+	busy        *consumer   // The first consumer this turn's checks found busy.
+	load        []*consumer // Consumers whose state this turn's checks found not in memory.
+	noLoad      []*consumer // Consumers whose state could not be read: the next turn keeps their messages.
 }
 
 // ackLoop checks the interest of the messages consumers acked, off the go routines that apply the
@@ -8797,25 +8876,264 @@ func (mset *stream) ackLoop() {
 	s, qch, ackq := mset.srv, mset.qch, mset.ackq
 	mset.mu.RUnlock()
 
+	var d ackDrain
 	for {
-		select {
-		case <-ackq.ch:
-			// popOne signals the channel again while acks remain.
-			for range ackDrainMax {
-				if mset.closed.Load() {
-					return
-				}
-				ca, ok := ackq.popOne()
-				if !ok {
-					break
-				}
-				mset.ackMsg(ca.o, ca.seq)
+		// Acks taken but not yet read wait for no signal.
+		if len(d.acks) == 0 {
+			select {
+			case <-ackq.ch:
+			case <-qch:
+				return
+			case <-s.quitCh:
+				return
 			}
-		case <-qch:
-			return
-		case <-s.quitCh:
+		} else {
+			select {
+			case <-qch:
+				return
+			case <-s.quitCh:
+				return
+			default:
+			}
+		}
+		if !mset.drainAcks(ackq, &d) {
 			return
 		}
+	}
+}
+
+// drainAcks is one turn of ackLoop: it takes up to ackDrainMax acks from the queue, reads what their
+// checks need from the store without the stream's lock (readAcks), and checks the acks it read in
+// short holds of the lock (checkAcks). It returns false once the stream is closed.
+func (mset *stream) drainAcks(ackq *ipQueue[consumerAck], d *ackDrain) bool {
+	for len(d.acks) < ackDrainMax {
+		// popOne signals the channel again while acks remain.
+		ca, ok := ackq.popOne()
+		if !ok {
+			break
+		}
+		d.acks = append(d.acks, drainAck{consumerAck: ca})
+	}
+	if len(d.acks) == 0 {
+		return true
+	}
+	mset.mu.RLock()
+	store := mset.store
+	mset.mu.RUnlock()
+	if mset.closed.Load() {
+		return false
+	}
+	// In sequence order, the acks of one block read it once, the others finding its cache.
+	slices.SortStableFunc(d.acks, func(a, b drainAck) int { return cmp.Compare(a.seq, b.seq) })
+	d.readAcks(store)
+	if !mset.checkAcks(d) {
+		return false
+	}
+	// The states the checks found missing are read with none of the stream's locks held.
+	for _, o := range d.load {
+		if !mset.loadConsumerState(o) {
+			d.noLoad = append(d.noLoad, o)
+		}
+	}
+	clear(d.load)
+	d.load = d.load[:0]
+	// A turn whose every check found a consumer busy waits for one, so the drain does not spin.
+	if d.done == 0 && d.busy != nil && !mset.waitForConsumer(d.busy) {
+		return false
+	}
+	d.busy, d.done = nil, 0
+	// The acks to read again, the acks to check again, then the acks not read, wait for the next
+	// turn, in their order. An ack checked again too often goes to the end of the queue.
+	n := 0
+	for i := range d.read {
+		switch a := d.acks[i]; {
+		case a.again:
+			d.acks[n] = drainAck{consumerAck: a.consumerAck, tries: a.tries, rereads: a.rereads}
+			n++
+		case a.busy && a.tries >= ackDrainRetries:
+			ackq.push(a.consumerAck)
+		case a.busy:
+			a.busy, a.kept = false, true
+			a.tries++
+			d.acks[n] = a
+			n++
+		}
+	}
+	n += copy(d.acks[n:], d.acks[d.read:])
+	clear(d.acks[n:])
+	d.acks, d.read = d.acks[:n], 0
+	return true
+}
+
+// readAcks reads, holding no stream lock, what the checks of the acks taken need: the store's first
+// and last sequences, then each message's subject, for at most ackDrainReadMax.
+func (d *ackDrain) readAcks(store StreamStore) {
+	var state StreamState
+	store.FastState(&state)
+	d.first, d.last = state.FirstSeq, state.LastSeq
+	start := time.Now()
+	for i := range d.acks {
+		if i > 0 && time.Since(start) >= ackDrainReadMax {
+			break
+		}
+		a := &d.acks[i]
+		if a.kept {
+			// Read in an earlier turn, and checked again.
+			d.read = i + 1
+			continue
+		}
+		switch {
+		case a.seq < d.first:
+			a.read = ackGone
+		case a.seq > d.last:
+			a.read = ackUnknown
+		default:
+			switch subj, err := store.SubjectForSeq(a.seq); err {
+			case nil:
+				a.subj, a.read = subj, ackSubject
+			case ErrStoreMsgNotFound:
+				a.read = ackGone
+			default:
+				a.read = ackUnknown
+			}
+		}
+		d.read = i + 1
+	}
+}
+
+// checkAcks checks the acks readAcks read, in order, holding the stream's lock for at most
+// ackDrainSliceMax at a time, and skipping (skipForApply) while the stream's apply waits for it.
+// No hold reads the store or a consumer's stored state, or waits for a consumer: an ack whose
+// subject was read takes it into the check; a gone one only clears its pre-acks; an unknown one
+// registers a pre-ack while its message is still not stored, and is otherwise read again in the
+// next turn; and an ack whose check finds a consumer busy, or a consumer's state not in memory, is
+// checked again in the next turn while the hold goes on with the next ack. A follower's removal of
+// its first message ends the hold, so the next check sees the store's new first sequence. It
+// returns false once the stream is closed.
+func (mset *stream) checkAcks(d *ackDrain) bool {
+	for i := 0; i < d.read; {
+		mset.skipForApply(d)
+		mset.writeMu.RLock()
+		mset.mu.Lock()
+		if mset.closed.Load() {
+			mset.mu.Unlock()
+			mset.writeMu.RUnlock()
+			return false
+		}
+		store, interest := mset.store, mset.cfg.Retention != LimitsPolicy
+		// A message stored after the read is at or below the stream's own last sequence.
+		last := max(mset.lseq, d.last)
+		var newFirst bool
+		mset.ackTry, mset.ackNoLoad = true, d.noLoad
+		for start := time.Now(); i < d.read; {
+			a := &d.acks[i]
+			switch {
+			case !interest:
+			case a.read == ackGone:
+				mset.clearAllPreAcks(a.seq)
+			case a.read == ackUnknown && a.seq <= last:
+				// Stored after the read: its subject is read again, outside this hold.
+				if a.rereads++; a.rereads <= ackDrainRereads {
+					a.again = true
+				}
+			default:
+				switch mset.ackLocked(a.o, a.seq, d.first, last, a.subj, true) {
+				case ackRemove:
+					d.removals = append(d.removals, a.consumerAck)
+				case ackRemoveFirst:
+					d.removals = append(d.removals, a.consumerAck)
+					newFirst = true
+				}
+			}
+			if busy := mset.ackBusy; busy != nil {
+				a.busy = true
+				if d.busy == nil {
+					d.busy = busy
+				}
+				if mset.ackLoad && !slices.Contains(d.load, busy) {
+					d.load = append(d.load, busy)
+				}
+				mset.ackBusy, mset.ackLoad = nil, false
+			} else {
+				d.done++
+			}
+			i++
+			if newFirst || time.Since(start) >= ackDrainSliceMax {
+				break
+			}
+		}
+		mset.ackTry, mset.ackNoLoad = false, nil
+		mset.mu.Unlock()
+		for _, r := range d.removals {
+			mset.removeAcked(store, r.o, r.seq)
+		}
+		clear(d.removals)
+		d.removals = d.removals[:0]
+		mset.writeMu.RUnlock()
+		if newFirst {
+			var state StreamState
+			store.FastState(&state)
+			d.first, d.last = state.FirstSeq, max(d.last, state.LastSeq)
+		}
+		runtime.Gosched()
+	}
+	clear(d.noLoad)
+	d.noLoad = d.noLoad[:0]
+	return true
+}
+
+// loadConsumerState reads the state of a consumer that does not lead from its store into memory,
+// holding none of the stream's locks. It returns false when the state cannot be read.
+func (mset *stream) loadConsumerState(o *consumer) bool {
+	o.mu.RLock()
+	store := o.store
+	o.mu.RUnlock()
+	if store == nil {
+		return true
+	}
+	_, err := store.BorrowState()
+	return err == nil
+}
+
+// waitForConsumer waits, holding none of the stream's locks, for a consumer whose lock was busy,
+// for at most ackDrainBusyWait. It returns false once the stream is closed.
+func (mset *stream) waitForConsumer(o *consumer) bool {
+	for deadline := time.Now().Add(ackDrainBusyWait); !o.mu.TryRLock(); {
+		if mset.closed.Load() {
+			return false
+		}
+		if time.Now().After(deadline) {
+			return true
+		}
+		time.Sleep(50 * time.Microsecond)
+	}
+	o.mu.RUnlock()
+	return !mset.closed.Load()
+}
+
+// skipForApply yields while the stream's apply waits for the stream's lock, so the apply takes it
+// before ackLoop's next hold. It skips in one run of at most ackDrainSkipMax, and not again until
+// ackDrainSkipWindow-ackDrainSkipMax after the last run ended. A run stops yielding while one more
+// yield as long as its longest yield so far (at least ackDrainSkipGrain) would pass the bound.
+func (mset *stream) skipForApply(d *ackDrain) {
+	if mset.applyWait.Load() == 0 {
+		return
+	}
+	unbounded := testAckDrainSkipUnbounded.Load()
+	start := time.Now()
+	if !unbounded && !d.skipEnd.IsZero() && start.Sub(d.skipEnd) < ackDrainSkipWindow-ackDrainSkipMax {
+		return
+	}
+	now, grain := start, ackDrainSkipGrain
+	for mset.applyWait.Load() > 0 && !mset.closed.Load() && (unbounded || now.Sub(start)+grain < ackDrainSkipMax) {
+		runtime.Gosched()
+		t := time.Now()
+		grain = max(grain, t.Sub(now))
+		now = t
+	}
+	d.skipEnd = now
+	if f := testAckDrainSkips.Load(); f != nil {
+		(*f)(start, now, grain)
 	}
 }
 
@@ -9367,12 +9685,38 @@ func (mset *stream) checkForInterestWithSubject(seq uint64, subj string, obs *co
 			continue
 		}
 		// Check if we need an ack.
-		if o.needAck(seq, &subj) {
+		if mset.consumerNeedsAck(o, seq, &subj) {
 			return true
 		}
 	}
 	mset.clearAllPreAcks(seq)
 	return false
+}
+
+// consumerNeedsAck is o.needAck, except on ackLoop's path (mset.ackTry): there it neither waits for
+// a busy consumer lock nor reads a consumer's state from its store under the stream's lock. Such a
+// consumer is recorded in mset.ackBusy (with mset.ackLoad when its state needs reading) and counted
+// as needing the message, so the check decides nothing and ackLoop retries it. Every other caller
+// waits and reads, as before. Write lock should be held.
+func (mset *stream) consumerNeedsAck(o *consumer, seq uint64, subj *string) bool {
+	if !mset.ackTry {
+		return o.needAck(seq, subj)
+	}
+	if !o.mu.TryRLock() {
+		mset.ackBusy = o
+		return true
+	}
+	defer o.mu.RUnlock()
+	needAck, ok := o.needAckNoIO(seq, subj)
+	if !ok {
+		if slices.Contains(mset.ackNoLoad, o) {
+			// Its state could not be read: keep the message.
+			return true
+		}
+		mset.ackBusy, mset.ackLoad = o, true
+		return true
+	}
+	return needAck
 }
 
 // Check if we have a pre-registered ack for this sequence.
@@ -9486,42 +9830,51 @@ func (mset *stream) ackMsg(o *consumer, seq uint64) bool {
 	store := mset.store
 	var state StreamState
 	store.FastState(&state)
+	res := mset.ackLocked(o, seq, state.FirstSeq, state.LastSeq, _EMPTY_, false)
+	mset.mu.Unlock()
+	switch res {
+	case ackKept:
+		return false
+	case ackRemove, ackRemoveFirst:
+		mset.removeAcked(store, o, seq)
+	}
+	return true
+}
 
+// ackResult is what an ack's check under the stream's lock decided.
+type ackResult uint8
+
+const (
+	// ackKept: the message stays, or is already gone.
+	ackKept ackResult = iota
+	// ackDone: a pre-ack was registered, the removal was proposed, or a follower leaves it to the
+	// leader.
+	ackDone
+	// ackRemove: the caller removes the message from the store, after the lock is released.
+	ackRemove
+	// ackRemoveFirst: as ackRemove, for a follower removing its first message; the removal moves
+	// the store's first sequence, which the follower's next check needs.
+	ackRemoveFirst
+)
+
+// ackLocked checks an ack of seq by o, given the store's first and last sequences, and the
+// message's subject when known (else the check looks it up). On ackLoop's path (drain), a
+// follower does not check a sequence it would not remove anyway. Write lock should be held.
+func (mset *stream) ackLocked(o *consumer, seq, first, last uint64, subj string, drain bool) ackResult {
 	// If this has arrived before we have processed the message itself.
-	if seq > state.LastSeq {
+	if seq > last {
 		mset.registerPreAck(o, seq)
-		mset.mu.Unlock()
 		// We have not removed the message, but should still signal so we could retry later
 		// since we potentially need to remove it then.
-		return true
+		return ackDone
 	}
 
 	// Always clear pre-ack if here.
 	mset.clearPreAck(o, seq)
 
 	// Make sure this sequence is not below our first sequence.
-	if seq < state.FirstSeq {
-		mset.mu.Unlock()
-		return false
-	}
-
-	// If there's no interest left on this message for all consumers, we can remove it.
-	shouldRemove := mset.noInterest(seq, nil)
-
-	// If nothing else to do.
-	if !shouldRemove {
-		mset.mu.Unlock()
-		return false
-	}
-
-	if !mset.isClustered() {
-		mset.mu.Unlock()
-		// If we are here we should attempt to remove.
-		if _, err := store.RemoveMsg(seq); err == ErrStoreEOF {
-			// This should not happen, but being pedantic.
-			mset.registerPreAckLock(o, seq)
-		}
-		return true
+	if seq < first {
+		return ackKept
 	}
 
 	// Only propose message deletion to the stream if we're the leader, otherwise followers would also propose.
@@ -9530,29 +9883,44 @@ func (mset *stream) ackMsg(o *consumer, seq uint64) bool {
 	// Or, we've not stored the message yet (rare), and all consumers have registered as pre-acks,
 	// then we do the message delete proposal after we've stored the message instead.
 	// Except for a Direct AckNone consumer, as that has a nil consumer here, we still forward the delete proposal.
-	if o != nil && !mset.isLeader() {
-		// Currently, interest-based streams can race on "no interest" because consumer creates/updates go over
-		// the meta layer and published messages go over the stream layer. Some servers could then either store
-		// or not store some initial set of messages that gained new interest. To get the stream back in sync,
-		// we allow moving the first sequence up.
-		// TODO(mvv): later on only the stream leader should determine "no interest"
-		interestRaiseFirst := mset.cfg.Retention == InterestPolicy && seq == state.FirstSeq
-		mset.mu.Unlock()
-		if interestRaiseFirst {
-			if _, err := store.RemoveMsg(seq); err == ErrStoreEOF {
-				// This should not happen, but being pedantic.
-				mset.registerPreAckLock(o, seq)
-			}
-		}
-		// Must still mark as removal if follower. If we become leader later, we must be able to retry the proposal.
-		return true
+	follower := o != nil && mset.isClustered() && !mset.isLeader()
+	// Currently, interest-based streams can race on "no interest" because consumer creates/updates go over
+	// the meta layer and published messages go over the stream layer. Some servers could then either store
+	// or not store some initial set of messages that gained new interest. To get the stream back in sync,
+	// we allow moving the first sequence up.
+	// TODO(mvv): later on only the stream leader should determine "no interest"
+	interestRaiseFirst := follower && mset.cfg.Retention == InterestPolicy && seq == first
+	if drain && follower && !interestRaiseFirst {
+		return ackDone
 	}
 
+	// If there's no interest left on this message for all consumers, we can remove it.
+	if !mset.noInterestWithSubject(seq, subj, nil) {
+		return ackKept
+	}
+	if interestRaiseFirst {
+		return ackRemoveFirst
+	}
+	if !mset.isClustered() {
+		return ackRemove
+	}
+	if follower {
+		// Must still mark as removal if follower. If we become leader later, we must be able to retry the proposal.
+		return ackDone
+	}
 	md := streamMsgDelete{Seq: seq, NoErase: true, Stream: mset.cfg.Name}
 	// Directly proposes if stream leader, otherwise forwards it.
 	mset.node.ForwardProposal(encodeMsgDelete(&md))
-	mset.mu.Unlock()
-	return true
+	return ackDone
+}
+
+// removeAcked removes the message at seq from store, after an ack's check found no interest left.
+// The stream's lock should not be held.
+func (mset *stream) removeAcked(store StreamStore, o *consumer, seq uint64) {
+	if _, err := store.RemoveMsg(seq); err == ErrStoreEOF {
+		// This should not happen, but being pedantic.
+		mset.registerPreAckLock(o, seq)
+	}
 }
 
 // Snapshot creates a snapshot for the stream and possibly consumers.

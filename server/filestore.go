@@ -13858,6 +13858,7 @@ type consumerFileStore struct {
 	writing bool
 	dirty   bool
 	closed  bool
+	loaded  bool // The state was read from disk, so the state in memory is all there is.
 }
 
 func (fs *fileStore) ConsumerStore(name string, created time.Time, cfg *ConsumerConfig) (ConsumerStore, error) {
@@ -14687,6 +14688,26 @@ func (o *consumerFileStore) BorrowState() (*ConsumerState, error) {
 	return o.stateWithCopy(false)
 }
 
+// borrowStateNoIO is BorrowState for a caller that must neither wait nor read the disk: ok is false
+// unless the state is in memory and the store's lock is free.
+func (o *consumerFileStore) borrowStateNoIO() (*ConsumerState, bool) {
+	if !o.mu.TryLock() {
+		return nil, false
+	}
+	defer o.mu.Unlock()
+	if o.closed || (o.state.Delivered.Consumer == 0 && o.state.Delivered.Stream == 0 && !o.loaded) {
+		return nil, false
+	}
+	state := &ConsumerState{Delivered: o.state.Delivered, AckFloor: o.state.AckFloor}
+	if len(o.state.Pending) > 0 {
+		state.Pending = o.state.Pending
+	}
+	if len(o.state.Redelivered) > 0 {
+		state.Redelivered = o.state.Redelivered
+	}
+	return state, true
+}
+
 func (o *consumerFileStore) stateWithCopy(doCopy bool) (*ConsumerState, error) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
@@ -14732,6 +14753,7 @@ func (o *consumerFileStore) stateWithCopyLocked(doCopy bool) (*ConsumerState, er
 	}
 
 	if len(buf) == 0 {
+		o.loaded = true
 		return state, nil
 	}
 
@@ -14772,7 +14794,7 @@ func (o *consumerFileStore) stateWithCopyLocked(doCopy bool) (*ConsumerState, er
 			o.state.Redelivered = state.Redelivered
 		}
 	}
-
+	o.loaded = true
 	return state, nil
 }
 

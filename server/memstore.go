@@ -3121,6 +3121,13 @@ func (o *consumerMemStore) BorrowState() (*ConsumerState, error) {
 	return o.stateWithCopy(false)
 }
 
+// borrowStateNoIO is BorrowState for a caller that must not read the disk: the state is always in
+// memory.
+func (o *consumerMemStore) borrowStateNoIO() (*ConsumerState, bool) {
+	state, err := o.stateWithCopy(false)
+	return state, err == nil
+}
+
 func (o *consumerMemStore) stateWithCopy(doCopy bool) (*ConsumerState, error) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
