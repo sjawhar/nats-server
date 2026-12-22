@@ -4169,13 +4169,23 @@ control must fail the new text.
 **Rule 13(a), the cursor moves forward.**
 - Old: every budget-ended pass advances the cursor, and the cursor never moves back except at a
   wrap.
-- New: every budget-ended pass advances the cursor. The cursor moves back only at a wrap, or in a
-  pass where the number of floors rose or a consumer's reset count rose. A consumer that joins, or
-  is reset, starts at its own floor, which can be behind the cursor. Reading back to it is the safe
-  behaviour, because the alternative is to skip messages that consumer still wants. Every other
-  move back fails.
-- Planted control: a pass whose cursor moves back with no wrap, no rise in floors and no rise in
-  any reset count fails 13(a).
+- New: every budget-ended pass advances the cursor. The cursor moves back only at a wrap, or once
+  in a pass to exactly the lowest floor among the consumers that joined or were reset in that pass,
+  when that floor is behind the cursor. A consumer joined if it has a floor now and had none at the
+  end of the previous pass. It was reset if its reset count rose since the end of the previous
+  pass. Every other move back fails. This includes a move back in a pass where a consumer joined or
+  was reset when it lands anywhere other than that floor, and a second move back in the same pass.
+  Reading back to a joined or reset consumer's floor is the safe behaviour, because the
+  alternative is to skip messages that consumer still wants.
+- The PASS line reports `rewind_to=`: the lowest floor among the consumers that joined or were
+  reset since the end of the previous pass, or 0 when there are none.
+- Planted controls, each judged by the new text:
+  - must fail: the cursor moves back with no wrap, no joined consumer and no reset;
+  - must fail: a consumer joins with its floor at or ahead of the cursor, and the cursor moves back;
+  - must fail: the cursor moves back past `rewind_to`;
+  - must fail: the cursor moves back to a point short of `rewind_to`;
+  - must pass: a consumer joins and another leaves in one pass (no rise in the number of floors),
+    and the cursor reads back to exactly the new consumer's floor.
 
 **Rule 13(c), floors do not lose ground (instrument fix).**
 - Old: no single rise in `not_at_target` of more than 5% of floors outside a refresh. The PASS
