@@ -14814,6 +14814,197 @@ func TestJetStreamAckDrainDefersTheAcksABusyConsumerHolds(t *testing.T) {
 	})
 }
 
+// proposalProbe is a leading raft node that records the removals proposed to it, and those
+// proposed while the stream's lock was held.
+type proposalProbe struct {
+	RaftNode
+	mset  *stream
+	mu    sync.Mutex
+	seqs  []uint64
+	under int
+	fail  bool // The next ProposeMulti fails.
+}
+
+func (p *proposalProbe) Leader() bool { return true }
+
+func (p *proposalProbe) record(entry []byte) {
+	if p.mset.mu.TryRLock() {
+		p.mset.mu.RUnlock()
+	} else {
+		p.under++
+	}
+	md, err := decodeMsgDelete(entry[1:])
+	if err == nil {
+		p.seqs = append(p.seqs, md.Seq)
+	}
+}
+
+func (p *proposalProbe) ForwardProposal(entry []byte) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.record(entry)
+	return nil
+}
+
+func (p *proposalProbe) ProposeMulti(_ uint64, entries []*Entry) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.fail {
+		p.fail = false
+		return errNotLeader
+	}
+	for _, e := range entries {
+		p.record(e.Data)
+	}
+	return nil
+}
+
+func (p *proposalProbe) proposed() []uint64 {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return slices.Clone(p.seqs)
+}
+
+// newProposalTestStream returns the leader of a replicated interest stream holding messages 1-10,
+// with consumers that have acknowledged them all, and the probe of its raft node.
+func newProposalTestStream(t *testing.T, consumers int) (*stream, *proposalProbe) {
+	t.Helper()
+	cfg := StreamConfig{Name: "TEST", Subjects: []string{"foo"}, Storage: MemoryStorage, Retention: InterestPolicy, Replicas: 3}
+	store, err := newMemStore(&cfg)
+	require_NoError(t, err)
+	t.Cleanup(func() { store.Stop() })
+	for range 10 {
+		_, _, err = store.StoreMsg("foo", nil, nil, 0)
+		require_NoError(t, err)
+	}
+	mset := &stream{cfg: cfg, store: store, lseq: 10, term: 1, consumers: make(map[string]*consumer)}
+	for i := range consumers {
+		o := &consumer{asflr: 10}
+		o.leader.Store(true)
+		mset.consumers[fmt.Sprintf("C%d", i)] = o
+	}
+	probe := &proposalProbe{mset: mset}
+	mset.node = probe
+	return mset, probe
+}
+
+// checkTestAcks reads and checks one turn of acks of the given sequences.
+func checkTestAcks(t *testing.T, mset *stream, d *ackDrain, seqs ...uint64) {
+	t.Helper()
+	d.acks, d.read = d.acks[:0], 0
+	for _, seq := range seqs {
+		d.acks = append(d.acks, drainAck{consumerAck: consumerAck{seq: seq}})
+	}
+	d.readAcks(mset.store)
+	require_True(t, mset.checkAcks(d))
+}
+
+// The leader's check proposes a removal with the raft node, whose lock can wait for its log write.
+// The drain proposes after its hold.
+func TestJetStreamAckDrainProposesRemovalsAfterItsHold(t *testing.T) {
+	mset, probe := newProposalTestStream(t, 2)
+	var d ackDrain
+	checkTestAcks(t, mset, &d, 1, 2, 3)
+	require_True(t, slices.Equal(probe.proposed(), []uint64{1, 2, 3}))
+	require_Equal(t, probe.under, 0)
+}
+
+// Every consumer's ack of a message checked before its removal applies finds no interest left. The
+// drain proposes the removal once, and again only when the proposal failed or the term changed.
+func TestJetStreamAckDrainProposesEachRemovalOnce(t *testing.T) {
+	mset, probe := newProposalTestStream(t, 3)
+	var d ackDrain
+	// Three consumers' acks of 1 in one turn, and another in the next.
+	checkTestAcks(t, mset, &d, 1, 1, 1, 2)
+	checkTestAcks(t, mset, &d, 1)
+	require_True(t, slices.Equal(probe.proposed(), []uint64{1, 2}))
+
+	// A failed proposal is proposed again.
+	probe.mu.Lock()
+	probe.fail = true
+	probe.mu.Unlock()
+	checkTestAcks(t, mset, &d, 3)
+	checkTestAcks(t, mset, &d, 3)
+	require_True(t, slices.Equal(probe.proposed(), []uint64{1, 2, 3}))
+
+	// A new term proposes again what the old one proposed.
+	mset.mu.Lock()
+	mset.term = 2
+	mset.mu.Unlock()
+	checkTestAcks(t, mset, &d, 1)
+	require_True(t, slices.Equal(probe.proposed(), []uint64{1, 2, 3, 1}))
+}
+
+// subjectReads counts the store's subject reads.
+type subjectReads struct {
+	StreamStore
+	n atomic.Int32
+}
+
+func (s *subjectReads) SubjectForSeq(seq uint64) (string, error) {
+	s.n.Add(1)
+	return s.StreamStore.SubjectForSeq(seq)
+}
+
+// An ack checked again after its retries keeps what was read for it and stays off the queue, so a
+// busy consumer neither puts its acks back behind the others nor makes them be read again.
+func TestJetStreamAckDrainKeepsRetriedAcksOffTheQueue(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+	nc, js := jsClientConnect(t, s)
+	defer nc.Close()
+
+	_, err := js.AddStream(&nats.StreamConfig{Name: "TEST", Subjects: []string{"foo"}, Retention: nats.InterestPolicy, Storage: nats.MemoryStorage})
+	require_NoError(t, err)
+	for _, durable := range []string{"A", "B"} {
+		_, err = js.AddConsumer("TEST", &nats.ConsumerConfig{Durable: durable, FilterSubject: "foo", AckPolicy: nats.AckExplicitPolicy})
+		require_NoError(t, err)
+	}
+	mset, err := s.globalAccount().lookupStream("TEST")
+	require_NoError(t, err)
+	const numAcks = 10
+	for range numAcks {
+		_, _, err = mset.store.StoreMsg("foo", nil, nil, 0)
+		require_NoError(t, err)
+	}
+	a, b := mset.lookupConsumer("A"), mset.lookupConsumer("B")
+	require_NotNil(t, a)
+	require_NotNil(t, b)
+	for _, o := range []*consumer{a, b} {
+		o.mu.Lock()
+		o.asflr = numAcks
+		o.mu.Unlock()
+	}
+	reads := &subjectReads{StreamStore: mset.store}
+	mset.mu.Lock()
+	mset.store = reads
+	mset.mu.Unlock()
+
+	q := newIPQueue[consumerAck](s, "TEST acks")
+	defer q.unregister()
+	for seq := uint64(1); seq <= numAcks; seq++ {
+		q.push(consumerAck{o: a, seq: seq})
+	}
+	var d ackDrain
+	// B stays busy for more turns than an ack's retries.
+	b.mu.Lock()
+	for range ackDrainRetries + 3 {
+		require_True(t, mset.drainAcks(q, &d))
+	}
+	b.mu.Unlock()
+	require_Equal(t, q.len(), 0)
+	require_Equal(t, reads.n.Load(), numAcks)
+
+	// With B free, every ack is decided.
+	for range 10 {
+		require_True(t, mset.drainAcks(q, &d))
+	}
+	var state StreamState
+	reads.FastState(&state)
+	require_Equal(t, state.Msgs, 0)
+	require_Equal(t, reads.n.Load(), numAcks)
+}
+
 // borrowProbe counts the consumer state reads made while the stream's lock is held.
 type borrowProbe struct {
 	*consumerFileStore
