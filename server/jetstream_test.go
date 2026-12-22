@@ -30027,3 +30027,32 @@ func TestJetStreamAckOfStoredMessageStillChecksInterest(t *testing.T) {
 	_, err = mset.store.LoadMsg(2, &smv)
 	require_NoError(t, err)
 }
+
+// A sequence past the last stored one may still be stored, so the interest check asks the
+// consumers about it, as a lagging replica does for a message others acknowledged before it arrived.
+func TestJetStreamInterestCheckOfUnstoredMessageAsksConsumers(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+	nc, js := jsClientConnect(t, s)
+	defer nc.Close()
+
+	_, err := js.AddStream(&nats.StreamConfig{Name: "TEST", Subjects: []string{"foo"}, Retention: nats.InterestPolicy})
+	require_NoError(t, err)
+	mset, err := s.globalAccount().lookupStream("TEST")
+	require_NoError(t, err)
+	oA, err := mset.addConsumer(&ConsumerConfig{Durable: "A", AckPolicy: AckExplicit})
+	require_NoError(t, err)
+	_, err = mset.addConsumer(&ConsumerConfig{Durable: "B", AckPolicy: AckExplicit})
+	require_NoError(t, err)
+	for range 3 {
+		_, err = js.Publish("foo", nil)
+		require_NoError(t, err)
+	}
+
+	// A pre-acked message 10, which B still needs once it is stored.
+	mset.registerPreAckLock(oA, 10)
+	mset.mu.Lock()
+	interest := mset.checkForInterest(10, nil)
+	mset.mu.Unlock()
+	require_True(t, interest)
+}
