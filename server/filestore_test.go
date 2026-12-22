@@ -35,6 +35,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"runtime/metrics"
 	"slices"
 	"strconv"
 	"strings"
@@ -19837,4 +19838,53 @@ func TestFileStoreLogBackedFollowsWriteMode(t *testing.T) {
 			return nil
 		})
 	})
+}
+
+func TestFileStoreBlockBufferPoolCapFreesTheBuffers(t *testing.T) {
+	liveHeap := func() uint64 {
+		runtime.GC()
+		sample := []metrics.Sample{{Name: "/gc/heap/live:bytes"}}
+		metrics.Read(sample)
+		return sample[0].Value.Uint64()
+	}
+	// Blocks of a little over 4 MiB, so each load takes a buffer of the big class.
+	fs, err := newFileStore(
+		FileStoreConfig{StoreDir: t.TempDir(), BlockSize: 5 * 1024 * 1024},
+		StreamConfig{Name: "zzz", Subjects: []string{"foo"}, Storage: FileStorage},
+	)
+	require_NoError(t, err)
+	defer fs.Stop()
+	msg := make([]byte, 256*1024)
+	for fs.numMsgBlocks() <= 50 {
+		_, _, err = fs.StoreMsg("foo", nil, msg, 0)
+		require_NoError(t, err)
+	}
+	require_NoError(t, fs.FlushAllPending())
+	fs.mu.RLock()
+	blks := append([]*msgBlock(nil), fs.blks[:50]...)
+	fs.mu.RUnlock()
+	clearCaches := func() {
+		for _, mb := range blks {
+			mb.mu.Lock()
+			mb.clearCacheAndOffset()
+			mb.mu.Unlock()
+		}
+	}
+	clearCaches()
+	// The second collection frees what earlier loads left in the pool.
+	runtime.GC()
+	before := liveHeap()
+
+	// Load all fifty blocks so their caches are live at once, then release them all.
+	for _, mb := range blks {
+		mb.mu.Lock()
+		require_NoError(t, mb.loadMsgsWithLock())
+		require_Equal(t, cap(mb.cache.buf), defaultLargeBlockSize)
+		mb.mu.Unlock()
+	}
+	clearCaches()
+	// A pool keeps what is put in it through the next collection. Unbounded, all fifty big
+	// buffers (400 MiB) stay live; bounded, the pool keeps at most 128 MiB of them.
+	after := liveHeap()
+	require_LessThan(t, after, before+192*1024*1024)
 }
