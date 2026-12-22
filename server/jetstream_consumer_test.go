@@ -8175,8 +8175,8 @@ func TestJetStreamConsumerFilterUpdate(t *testing.T) {
 	})
 	require_NoError(t, err)
 
-	// and expect that it reports correctly.
-	checkNumFilter(0)
+	// and expect it under the full wildcard, as a consumer created without filters is.
+	checkNumFilter(1)
 }
 
 func TestJetStreamConsumerAckFloorWithExpired(t *testing.T) {

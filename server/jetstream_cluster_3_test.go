@@ -7545,7 +7545,7 @@ func TestJetStreamClusterInterestStreamWithConsumerFilterUpdate(t *testing.T) {
 	require_NoError(t, err)
 	defer sub.Drain()
 
-	checkFilterSubject := func(expected string) {
+	checkFilterSubject := func(expected ...string) {
 		checkFor(t, 2*time.Second, 100*time.Millisecond, func() error {
 			for _, s := range c.servers {
 				mset, err := s.globalAccount().lookupStream("TEST")
@@ -7556,14 +7556,14 @@ func TestJetStreamClusterInterestStreamWithConsumerFilterUpdate(t *testing.T) {
 				if o == nil {
 					return errors.New("consumer not found")
 				}
-				if !slices.Contains(o.config().FilterSubjects, expected) {
-					return fmt.Errorf("expected filter subject %q, got %q", expected, o.config().FilterSubjects)
+				if filters := o.config().FilterSubjects; !slices.Equal(filters, expected) {
+					return fmt.Errorf("expected filter subjects %q, got %q", expected, filters)
 				}
 			}
 			return nil
 		})
 	}
-	checkFilterSubject("foo.a")
+	checkFilterSubject("foo.a", "foo.c")
 
 	// Publishing a message to 'foo.a' should be persisted since it matches the consumer.
 	_, err = js.Publish("foo.a", nil)
@@ -7589,7 +7589,7 @@ func TestJetStreamClusterInterestStreamWithConsumerFilterUpdate(t *testing.T) {
 	cfg.FilterSubjects = []string{"foo.b", "foo.c"}
 	_, err = js.UpdateConsumer("TEST", cfg)
 	require_NoError(t, err)
-	checkFilterSubject("foo.b")
+	checkFilterSubject("foo.b", "foo.c")
 
 	// Publishing a message to 'foo.b' should be persisted since it matches the consumer.
 	_, err = js.Publish("foo.b", nil)
@@ -7615,6 +7615,41 @@ func TestJetStreamClusterInterestStreamWithConsumerFilterUpdate(t *testing.T) {
 		if state, err := checkStateAndErr(t, c, globalAccountName, "TEST"); err != nil {
 			return err
 		} else if state.Msgs != 0 || state.FirstSeq != 3 || state.LastSeq != 2 {
+			return fmt.Errorf("expected 0 msgs, got %d [%d:%d]", state.Msgs, state.FirstSeq, state.LastSeq)
+		}
+		return nil
+	})
+
+	// Update the consumer, removing all filters.
+	cfg.FilterSubjects = nil
+	_, err = js.UpdateConsumer("TEST", cfg)
+	require_NoError(t, err)
+	checkFilterSubject()
+
+	// Publishing a message to 'foo.d' should be persisted since the consumer now has no filters.
+	_, err = js.Publish("foo.d", nil)
+	require_NoError(t, err)
+	checkFor(t, 2*time.Second, 200*time.Millisecond, func() error {
+		if state, err := checkStateAndErr(t, c, globalAccountName, "TEST"); err != nil {
+			return err
+		} else if state.Msgs != 1 || state.FirstSeq != 3 || state.LastSeq != 3 {
+			return fmt.Errorf("expected 1 msg, got %d [%d:%d]", state.Msgs, state.FirstSeq, state.LastSeq)
+		}
+		return nil
+	})
+
+	// Fetch and ack the message with 'foo.d'.
+	msgs, err = sub.Fetch(1)
+	require_NoError(t, err)
+	require_Len(t, len(msgs), 1)
+	msg = msgs[0]
+	require_Equal(t, msg.Subject, "foo.d")
+	require_NoError(t, msg.AckSync())
+
+	checkFor(t, 2*time.Second, 200*time.Millisecond, func() error {
+		if state, err := checkStateAndErr(t, c, globalAccountName, "TEST"); err != nil {
+			return err
+		} else if state.Msgs != 0 || state.FirstSeq != 4 || state.LastSeq != 3 {
 			return fmt.Errorf("expected 0 msgs, got %d [%d:%d]", state.Msgs, state.FirstSeq, state.LastSeq)
 		}
 		return nil
