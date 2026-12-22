@@ -8032,9 +8032,7 @@ func (js *jetStream) processClusterCreateConsumer(oca, ca *consumerAssignment, s
 
 	// If we have an initial state set apply that now.
 	if state != nil && o != nil {
-		o.mu.Lock()
-		err = o.setStoreState(state)
-		o.mu.Unlock()
+		err = o.installState(state)
 	}
 
 	if err != nil {
@@ -9275,16 +9273,35 @@ func (js *jetStream) applyConsumerEntries(o *consumer, ce *CommittedEntry) error
 				return err
 			}
 
-			if err = o.store.Update(state); err != nil && err != ErrStoreOldUpdate {
+			// The installed state can want messages again that the interest walk found unwanted:
+			// reset the walk's view of the consumer under the stream's cmpMu, so that no Compact runs
+			// on the floor the state lowers.
+			mset := o.getStream()
+			if mset != nil {
+				mset.cmpMu.Lock()
+			}
+			err = o.store.Update(state)
+			if err == nil {
+				o.mu.Lock()
+				o.resetCheckFloorLocked(min(o.chkflr, o.keptFloorLocked()))
+				if hook := testInterestFloorResetLocked.Load(); hook != nil {
+					(*hook)(o)
+				}
+				o.mu.Unlock()
+			}
+			if mset != nil {
+				mset.cmpMu.Unlock()
+			}
+			if err != nil && err != ErrStoreOldUpdate {
 				o.mu.RLock()
-				s, acc, mset, name := o.srv, o.acc, o.mset, o.name
+				s, acc, name := o.srv, o.acc, o.name
 				o.mu.RUnlock()
 				if s != nil && mset != nil {
 					s.Warnf("Consumer '%s > %s > %s' error on store update from snapshot entry: %v", acc, mset.name(), name, err)
 				}
 			}
 			// Check our interest state if applicable.
-			if mset := o.getStream(); mset != nil {
+			if mset != nil {
 				// This runs on the apply path, so start the check in its own go routine. We used
 				// to register preacks here if our ack floor was higher than the last sequence.
 				// Now when streams catch up they properly call checkInterestState() and
@@ -9422,7 +9439,8 @@ func (js *jetStream) applyConsumerMsgOpLocked(o *consumer, buf []byte) (afterUnl
 		var checkInterest func()
 		if resetErr == nil && o.retention == InterestPolicy {
 			if mset := o.mset; mset != nil {
-				checkInterest = func() { o.checkStateForInterestStreamInBackground(mset) }
+				// As a local reset does, a paced pass ends its wait for it.
+				checkInterest = func() { mset.requestInterestWalkNow(interestWalkState) }
 			}
 		}
 		// Recalculate pending, and re-trigger message delivery.

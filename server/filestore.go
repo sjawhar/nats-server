@@ -226,6 +226,7 @@ type fileStore struct {
 	lpex        time.Time // Last PurgeEx call.
 	dios        *diskIOSemaphore
 	sources     map[string]*StreamSourceState
+	blkLoads    atomic.Uint64 // Message blocks read in, see BlocksLoaded.
 	// Tests only, nil otherwise: the next-message reads' walks of the whole subject index, and the
 	// highest sequence their block scans examine.
 	testIndexWalks *atomic.Int64
@@ -3187,9 +3188,110 @@ loop:
 	return seq
 }
 
-// Find the first matching message against a sublist, up to stop.
-func (mb *msgBlock) firstMatchingMulti(sl *gsl.SimpleSublist, start, stop uint64, sm *StoreMsg) (*StoreMsg, bool, error) {
-	mb.mu.Lock()
+// errColdBudget is the answer of a block read that would read the block in from disk after its
+// read's budget of such loads is spent. It is returned before the load.
+var errColdBudget = errors.New("cold block budget spent")
+
+// testColdLoadHook, when a test stores a function in it, runs after a bounded read reads a block in,
+// with the block's lock held.
+var testColdLoadHook atomic.Pointer[func(mb *msgBlock)]
+
+// cacheComplete reports whether mb.cache, as it is, holds every message of the block.
+// Lock should be held.
+func (mb *msgBlock) cacheComplete() bool {
+	if mb.cache == nil || mb.cache.fseq == 0 || len(mb.cache.buf) == 0 {
+		return false
+	}
+	numEntries := mb.msgs + uint64(mb.dmap.Size()) + (atomic.LoadUint64(&mb.first.seq) - mb.cache.fseq)
+	return numEntries == uint64(len(mb.cache.idx))
+}
+
+// lockFor takes the block's lock for rb's read. A resident read (rb.Resident) holds the store's lock
+// and waits for no block's: when another holder has the block's lock, it takes nothing, sets
+// rb.Busy, and the read ends before the block as a spent cold-block budget ends it.
+func (mb *msgBlock) lockFor(rb *BoundedRead) bool {
+	if rb == nil || !rb.Resident {
+		mb.mu.Lock()
+		return true
+	}
+	if mb.mu.TryLock() {
+		return true
+	}
+	rb.Busy = true
+	return false
+}
+
+// cacheLoadedFor is cacheAlreadyLoaded for rb's read. A resident read (rb.Resident) does not revive
+// a weakly held cache, which can wait for a garbage collection's mark phase to end while the read
+// holds the store's lock: it takes back the cache WarmBlockFor pinned, if another reader let it go
+// meanwhile, and otherwise finds the block not loaded.
+// Lock should be held.
+func (mb *msgBlock) cacheLoadedFor(rb *BoundedRead) bool {
+	if rb == nil || !rb.Resident {
+		return mb.cacheAlreadyLoaded()
+	}
+	if mb.cache == nil && rb.pinBlock == mb && mb.ecache == rb.pinPtr {
+		mb.cache = rb.pinCache
+	}
+	return mb.cacheComplete()
+}
+
+// coldLoad reads the block in for a bounded read. A block the read reads in from disk counts once
+// in rb.Cold, however often the read reads it in: the per-subject state and the messages are two
+// loads, and the cache can go between them. The read is refused, with errColdBudget, only on entering
+// a block whose cache is not in memory, nor revivable from its weak reference, once rb.MaxCold blocks
+// are spent; never in a block it has entered, so the block it is refused is past its start. A nil
+// rb or a MaxCold of 0 is no budget. A resident read (rb.Resident) reads nothing in and revives
+// nothing: a block whose messages and subject index are not held in memory refuses it.
+// Lock should be held.
+func (mb *msgBlock) coldLoad(rb *BoundedRead) error {
+	if rb == nil {
+		return mb.loadMsgsWithLock()
+	}
+	if rb.Resident {
+		if mb.cacheLoadedFor(rb) && !mb.fssNotLoaded() {
+			return nil
+		}
+		return errColdBudget
+	}
+	if rb.block != mb {
+		if rb.MaxCold > 0 && rb.Cold >= rb.MaxCold && !mb.cacheAlreadyLoaded() {
+			return errColdBudget
+		}
+		rb.block, rb.blockCold = mb, false
+	}
+	loads := mb.cloads
+	if err := mb.loadMsgsWithLock(); err != nil {
+		return err
+	}
+	if mb.cloads > loads && !rb.blockCold {
+		rb.blockCold = true
+		rb.Cold++
+	}
+	if hook := testColdLoadHook.Load(); hook != nil {
+		(*hook)(mb)
+	}
+	return nil
+}
+
+// recalculateForSubjBounded is recalculateForSubj for a bounded read: the messages it scans are read
+// in through coldLoad, within rb's budget, not around it.
+// Lock should be held.
+func (mb *msgBlock) recalculateForSubjBounded(subj string, ss *SimpleState, rb *BoundedRead) error {
+	if rb != nil && !mb.cacheLoadedFor(rb) {
+		if err := mb.coldLoad(rb); err != nil {
+			return err
+		}
+	}
+	return mb.recalculateForSubj(subj, ss)
+}
+
+// Find the first matching message against a sublist, up to stop. It reads the block in from disk,
+// for its per-subject state or its messages, only within rb's budget (coldLoad).
+func (mb *msgBlock) firstMatchingMulti(sl *gsl.SimpleSublist, start, stop uint64, sm *StoreMsg, rb *BoundedRead) (*StoreMsg, bool, error) {
+	if !mb.lockFor(rb) {
+		return nil, false, errColdBudget
+	}
 	var didLoad bool
 	var updateLLTS bool
 	defer func() {
@@ -3202,7 +3304,7 @@ func (mb *msgBlock) firstMatchingMulti(sl *gsl.SimpleSublist, start, stop uint64
 
 	if mb.fssNotLoaded() {
 		// Make sure we have fss loaded.
-		if err := mb.loadMsgsWithLock(); err != nil {
+		if err := mb.coldLoad(rb); err != nil {
 			return nil, false, err
 		}
 		didLoad = true
@@ -3237,7 +3339,7 @@ func (mb *msgBlock) firstMatchingMulti(sl *gsl.SimpleSublist, start, stop uint64
 		var ierr error
 		stree.IntersectGSL(mb.fss, sl, func(subj []byte, ss *SimpleState) bool {
 			if ss.firstNeedsUpdate || ss.lastNeedsUpdate {
-				if ierr = mb.recalculateForSubj(bytesToString(subj), ss); ierr != nil {
+				if ierr = mb.recalculateForSubjBounded(bytesToString(subj), ss, rb); ierr != nil {
 					return false
 				}
 			}
@@ -3256,8 +3358,8 @@ func (mb *msgBlock) firstMatchingMulti(sl *gsl.SimpleSublist, start, stop uint64
 	}
 
 	// Need messages loaded from here on out.
-	if mb.cacheNotLoaded() {
-		if err := mb.loadMsgsWithLock(); err != nil {
+	if !mb.cacheLoadedFor(rb) {
+		if err := mb.coldLoad(rb); err != nil {
 			return nil, false, err
 		}
 		didLoad = true
@@ -3282,16 +3384,20 @@ func (mb *msgBlock) firstMatchingMulti(sl *gsl.SimpleSublist, start, stop uint64
 		mb.fs.countRecordRead(seq)
 		fsm, err := mb.cacheLookupNoCopy(seq, &scanMsg)
 		if err != nil {
-			// A read up to stop cannot pass over a record it could not read.
-			if stop != math.MaxUint64 && (err == errPartialCache || err == errNoCache) {
+			// A read up to stop cannot pass over a record it could not read: only a deleted
+			// record is no match.
+			if stop != math.MaxUint64 && err != errDeletedMsg && err != ErrStoreMsgNotFound {
 				return nil, false, err
 			}
 			continue
 		}
-		expireOk := !useIndex && seq == blast && mb.llseq != llseq && mb.llseq == seq
+		// A resident read does not expire the cache: that revives it, under the store's lock.
+		expireOk := !useIndex && seq == blast && mb.llseq != llseq && mb.llseq == seq && (rb == nil || !rb.Resident)
 		updateLLTS = false // cacheLookup already updated it.
 		if sl.HasInterest(fsm.subj) {
-			fsm.deepCopy(sm)
+			if !rb.takeMatch(fsm, sm) {
+				return nil, false, errBatchFull
+			}
 			return sm, expireOk, nil
 		}
 		// If we are here we did not match, so put the llseq back.
@@ -3301,10 +3407,13 @@ func (mb *msgBlock) firstMatchingMulti(sl *gsl.SimpleSublist, start, stop uint64
 	return nil, didLoad && !partial, ErrStoreMsgNotFound
 }
 
-// Find the first matching message, up to stop.
+// Find the first matching message, up to stop, reading the block in from disk only within rb's
+// budget (coldLoad).
 // fs lock should be held.
-func (mb *msgBlock) firstMatching(filter string, wc bool, start, stop uint64, sm *StoreMsg) (*StoreMsg, bool, error) {
-	mb.mu.Lock()
+func (mb *msgBlock) firstMatching(filter string, wc bool, start, stop uint64, sm *StoreMsg, rb *BoundedRead) (*StoreMsg, bool, error) {
+	if !mb.lockFor(rb) {
+		return nil, false, errColdBudget
+	}
 	var updateLLTS bool
 	defer func() {
 		if updateLLTS {
@@ -3319,7 +3428,7 @@ func (mb *msgBlock) firstMatching(filter string, wc bool, start, stop uint64, sm
 	var didLoad bool
 	if mb.fssNotLoaded() {
 		// Make sure we have fss loaded.
-		if err := mb.loadMsgsWithLock(); err != nil {
+		if err := mb.coldLoad(rb); err != nil {
 			return nil, false, err
 		}
 		didLoad = true
@@ -3375,7 +3484,7 @@ func (mb *msgBlock) firstMatching(filter string, wc bool, start, stop uint64, sm
 	// would need to scan vs the full range of the linear walk. Optimize for
 	// 25th quantile of a match in a linear walk. Filter should be a wildcard.
 	// We should consult fss if our cache is not loaded and we only have fss loaded.
-	if !doLinearScan && wc && mb.cacheAlreadyLoaded() {
+	if !doLinearScan && wc && mb.cacheLoadedFor(rb) {
 		doLinearScan = mb.fss.Size()*4 > int(lseq-fseq)
 	}
 
@@ -3386,7 +3495,7 @@ func (mb *msgBlock) firstMatching(filter string, wc bool, start, stop uint64, sm
 			var ierr error
 			mb.fss.MatchUntil(bfilter, func(bsubj []byte, ss *SimpleState) bool {
 				if ss.firstNeedsUpdate || ss.lastNeedsUpdate {
-					if ierr = mb.recalculateForSubj(bytesToString(bsubj), ss); ierr != nil {
+					if ierr = mb.recalculateForSubjBounded(bytesToString(bsubj), ss, rb); ierr != nil {
 						return false
 					}
 				}
@@ -3401,7 +3510,7 @@ func (mb *msgBlock) firstMatching(filter string, wc bool, start, stop uint64, sm
 			}
 		} else if ss, _ := mb.fss.Find(bfilter); ss != nil {
 			if ss.firstNeedsUpdate || ss.lastNeedsUpdate {
-				if err := mb.recalculateForSubj(filter, ss); err != nil {
+				if err := mb.recalculateForSubjBounded(filter, ss, rb); err != nil {
 					return nil, false, err
 				}
 			}
@@ -3416,8 +3525,8 @@ func (mb *msgBlock) firstMatching(filter string, wc bool, start, stop uint64, sm
 	}
 
 	// Need messages loaded from here on out.
-	if mb.cacheNotLoaded() {
-		if err := mb.loadMsgsWithLock(); err != nil {
+	if !mb.cacheLoadedFor(rb) {
+		if err := mb.coldLoad(rb); err != nil {
 			return nil, false, err
 		}
 		didLoad = true
@@ -3427,9 +3536,12 @@ func (mb *msgBlock) firstMatching(filter string, wc bool, start, stop uint64, sm
 		sm = new(StoreMsg)
 	}
 
+	// A batch read takes a match's subject, not the whole message (takeMatch).
+	batch := rb != nil && rb.MaxBatch > 1
+	var scanMsg StoreMsg
 	fsm := sm
-	if !isAll {
-		fsm = &StoreMsg{}
+	if !isAll || batch {
+		fsm = &scanMsg
 	}
 	for seq := fseq; seq <= lseq; seq++ {
 		if end, deleted := mb.dmap.SpanEnd(seq); deleted {
@@ -3444,20 +3556,28 @@ func (mb *msgBlock) firstMatching(filter string, wc bool, start, stop uint64, sm
 		}
 		llseq := mb.llseq
 		mb.fs.countRecordRead(seq)
-		_, err := mb.cacheLookupEx(seq, fsm, isAll)
+		_, err := mb.cacheLookupEx(seq, fsm, isAll && !batch)
 		if err != nil {
 			if err == errPartialCache || err == errNoCache {
+				return nil, false, err
+			}
+			// A read up to stop cannot pass over a record it could not read: only a deleted
+			// record is no match.
+			if stop != math.MaxUint64 && err != errDeletedMsg && err != ErrStoreMsgNotFound {
 				return nil, false, err
 			}
 			continue
 		}
 		updateLLTS = false // cacheLookup already updated it.
-		expireOk := seq == blast && mb.llseq != llseq && mb.llseq == seq
-		if isAll {
+		// A resident read does not expire the cache: that revives it, under the store's lock.
+		expireOk := seq == blast && mb.llseq != llseq && mb.llseq == seq && (rb == nil || !rb.Resident)
+		if isAll && !batch {
 			return sm, expireOk, nil
 		}
-		if (wc && isMatch(fsm.subj)) || (!wc && fsm.subj == filter) {
-			fsm.deepCopy(sm)
+		if isAll || (wc && isMatch(fsm.subj)) || (!wc && fsm.subj == filter) {
+			if !rb.takeMatch(fsm, sm) {
+				return nil, false, errBatchFull
+			}
 			return sm, expireOk, nil
 		}
 		// If we are here we did not match, so put the llseq back.
@@ -6392,7 +6512,7 @@ func (fs *fileStore) enforceMsgPerSubjectLimit(fireCallback bool) error {
 				}
 			}
 			for first := ss.First; *total > maxMsgsPer && first <= ss.Last; {
-				m, _, err := mb.firstMatching(bytesToString(subj), false, first, math.MaxUint64, &sm)
+				m, _, err := mb.firstMatching(bytesToString(subj), false, first, math.MaxUint64, &sm, nil)
 				if err != nil {
 					break
 				}
@@ -9438,6 +9558,18 @@ func (mb *msgBlock) loadBlock(buf []byte) ([]byte, error) {
 
 // Lock should be held.
 func (mb *msgBlock) loadMsgsWithLock() error {
+	return mb.loadMsgsInto(nil)
+}
+
+// loadMsgsInto is loadMsgsWithLock reading the block into into, a buffer from getMsgBlockBuf that
+// the caller took before the lock, when it has room. It gives into back when it does not keep it.
+// Lock should be held.
+func (mb *msgBlock) loadMsgsInto(into []byte) error {
+	defer func() {
+		if into != nil {
+			recycleMsgBlockBuf(into)
+		}
+	}()
 	if err := mb.checkAndLoadEncryption(); err != nil {
 		return err
 	}
@@ -9482,7 +9614,10 @@ checkCache:
 
 	// Load in the whole block.
 	// We want to hold the mb lock here to avoid any changes to state.
-	buf, err := mb.loadBlock(nil)
+	buf, err := mb.loadBlock(into)
+	if len(buf) > 0 && cap(into) > 0 && &buf[0] == &into[:1][0] {
+		into = nil
+	}
 	if err != nil {
 		mb.fs.warn("loadBlock error: %v", err)
 		if err == errNoBlkData {
@@ -9524,6 +9659,7 @@ checkCache:
 
 	if len(buf) > 0 {
 		mb.cloads++
+		mb.fs.blkLoads.Add(1)
 		mb.startCacheExpireTimer()
 	}
 
@@ -10182,23 +10318,168 @@ func (fs *fileStore) LoadNextMsgMulti(sl *gsl.SimpleSublist, start uint64, smp *
 	}
 	fs.mu.RLock()
 	defer fs.mu.RUnlock()
-	return fs.loadNextMsgMultiLocked(sl, start, math.MaxUint64, smp)
+	return fs.loadNextMsgMultiLocked(sl, start, math.MaxUint64, nil, smp)
 }
 
-// LoadNextMsgMultiUpTo is LoadNextMsgMulti limited to sequences up to stop.
-func (fs *fileStore) LoadNextMsgMultiUpTo(sl *gsl.SimpleSublist, start, stop uint64, smp *StoreMsg) (sm *StoreMsg, skip uint64, err error) {
+// LoadNextMsgMultiUpTo is LoadNextMsgMulti limited to sequences up to stop, reading in at most
+// rb.MaxCold blocks from disk when that is above 0, returning up to rb.MaxBatch matches in rb.Batch,
+// and reporting the read's cost in rb. See StreamStore.
+func (fs *fileStore) LoadNextMsgMultiUpTo(sl *gsl.SimpleSublist, start, stop uint64, rb *BoundedRead, smp *StoreMsg) (sm *StoreMsg, skip uint64, err error) {
 	if fs.isClosed() {
 		return nil, 0, ErrStoreClosed
 	}
+	if rb != nil {
+		rb.Cold, rb.block, rb.blockCold, rb.Batch, rb.Subjects = 0, nil, false, rb.Batch[:0], rb.Subjects[:0]
+		rb.subjectsCap, rb.Busy = cap(rb.Subjects), false
+	}
+	began := time.Now()
+	fs.mu.RLock()
+	acquired := time.Now()
+	defer func() {
+		fs.mu.RUnlock()
+		if rb != nil {
+			rb.Held, rb.LockWait, rb.block = time.Since(acquired), acquired.Sub(began), nil
+		}
+	}()
+	for {
+		next, nskip, nerr := fs.loadNextMsgUpToLocked(sl, start, stop, rb, smp)
+		if nerr == errBatchFull {
+			// The next match's subject does not fit beside the batch's: the batch is full, and it
+			// proves no further than its last match.
+			return sm, sm.seq, nil
+		}
+		sm, skip, err = next, nskip, nerr
+		if err != nil || rb == nil || rb.MaxBatch <= 1 {
+			return sm, skip, err
+		}
+		rb.Batch = append(rb.Batch, SubjectSeq{Subject: sm.subj, Seq: sm.seq})
+		// A full batch is all the read examined: it proves no further than its last match.
+		if len(rb.Batch) >= rb.MaxBatch || sm.seq >= stop {
+			return sm, sm.seq, nil
+		}
+		start = sm.seq + 1
+	}
+}
+
+// loadNextMsgUpToLocked finds the first message from start up to stop that the sublist matches.
+// Read lock should be held.
+func (fs *fileStore) loadNextMsgUpToLocked(sl *gsl.SimpleSublist, start, stop uint64, rb *BoundedRead, smp *StoreMsg) (*StoreMsg, uint64, error) {
+	if sl == nil || sl.MatchesFullWildcard() {
+		return fs.loadNextMsgLocked(_EMPTY_, false, start, stop, rb, smp)
+	}
+	// A read with a budget, or a resident one, takes the sublist path for one filter too: the
+	// single-filter path's first-read index check repairs a stale first block of the filter by
+	// reading blocks in, outside the budget (numFilteredPendingNoLast).
+	if filter, ok := sl.MatchesSingleFilter(); ok && (rb == nil || (rb.MaxCold == 0 && !rb.Resident)) {
+		return fs.loadNextMsgLocked(filter, subjectHasWildcard(filter), start, stop, rb, smp)
+	}
+	return fs.loadNextMsgMultiLocked(sl, start, stop, rb, smp)
+}
+
+// ProbeFirstSeqs reports the stored subjects the sublist matches, each with the first sequence of
+// the first block that holds it, from the subject index. See StreamStore.
+func (fs *fileStore) ProbeFirstSeqs(sl *gsl.SimpleSublist, out []SubjectSeq) ([]SubjectSeq, bool) {
+	if sl == nil || sl.MatchesFullWildcard() || fs.isClosed() {
+		return out, false
+	}
 	fs.mu.RLock()
 	defer fs.mu.RUnlock()
-	if sl == nil || sl.MatchesFullWildcard() {
-		return fs.loadNextMsgLocked(_EMPTY_, false, start, stop, smp)
+	// A removal can leave a subject's first block behind its first message, or name a block that
+	// is gone: either way the sequence is at or below the first message.
+	first := func(subj string, psi *psi) {
+		seq := fs.state.FirstSeq
+		if mb := fs.bim[psi.fblk]; mb != nil {
+			seq = max(seq, atomic.LoadUint64(&mb.first.seq))
+		}
+		out = append(out, SubjectSeq{Subject: subj, Seq: seq})
 	}
-	if filter, ok := sl.MatchesSingleFilter(); ok {
-		return fs.loadNextMsgLocked(filter, subjectHasWildcard(filter), start, stop, smp)
+	if subjects, ok := sl.LiteralSubjects(); ok {
+		for _, subj := range subjects {
+			if psi, ok := fs.psim.Find(stringToBytes(subj)); ok {
+				first(subj, psi)
+			}
+		}
+		return out, true
 	}
-	return fs.loadNextMsgMultiLocked(sl, start, stop, smp)
+	if fs.psim.Size() > probeMaxSubjects() {
+		return out, false
+	}
+	stree.IntersectGSL(fs.psim, sl, func(subj []byte, psi *psi) bool {
+		first(string(subj), psi)
+		return true
+	})
+	return out, true
+}
+
+// BlocksLoaded counts the message blocks read in from disk. See StreamStore.
+func (fs *fileStore) BlocksLoaded() uint64 {
+	return fs.blkLoads.Load()
+}
+
+// SeqAfterBlocks returns the first sequence of the n-th message block after the one that holds seq,
+// from fs.blks. See StreamStore.
+func (fs *fileStore) SeqAfterBlocks(seq, n uint64) uint64 {
+	fs.mu.RLock()
+	defer fs.mu.RUnlock()
+	bi, _ := fs.selectMsgBlockWithIndex(max(seq, fs.state.FirstSeq))
+	if bi < 0 || n >= uint64(len(fs.blks)-bi) {
+		return math.MaxUint64
+	}
+	return atomic.LoadUint64(&fs.blks[bi+int(n)].first.seq)
+}
+
+// WarmBlockFor makes the block that holds seq resident for a resident read, holding no store lock,
+// and pins its cache in rb. See StreamStore.
+func (fs *fileStore) WarmBlockFor(seq uint64, rb *BoundedRead) error {
+	rb.pinBlock, rb.pinCache, rb.pinPtr = nil, nil, elastic.Pointer[cache]{}
+	fs.mu.RLock()
+	_, mb := fs.selectMsgBlockWithIndex(max(seq, fs.state.FirstSeq))
+	fs.mu.RUnlock()
+	if mb == nil {
+		return nil
+	}
+	mb.mu.Lock()
+	ptr, c, size := mb.ecache, mb.cache, mb.rbytes
+	mb.mu.Unlock()
+	// A revival of a weakly held cache waits, once a garbage collection's mark phase has tried to
+	// end, until the phase ends (runtime gcMarkDone), so it holds no lock. So does the allocation
+	// of a buffer to read the block into, which can be made to help the collector first.
+	var buf []byte
+	if c == nil {
+		if c = ptr.Value(); c == nil && size > 0 {
+			buf = getMsgBlockBuf(int(size))
+		}
+	}
+	mb.mu.Lock()
+	defer mb.mu.Unlock()
+	if mb.closed {
+		if buf != nil {
+			recycleMsgBlockBuf(buf)
+		}
+		return nil
+	}
+	if mb.cache == nil && c != nil && mb.ecache == ptr {
+		mb.cache = c
+	}
+	if !mb.cacheComplete() {
+		// A pointer that revived nothing names no cache: drop it, so the read in does not try to
+		// revive it again under the block's lock.
+		if c == nil && mb.cache == nil && mb.ecache == ptr {
+			mb.ecache = elastic.Pointer[cache]{}
+		}
+		err := mb.loadMsgsInto(buf)
+		if buf = nil; err != nil {
+			return err
+		}
+	}
+	if buf != nil {
+		recycleMsgBlockBuf(buf)
+	}
+	if err := mb.ensurePerSubjectInfoLoaded(); err != nil {
+		return err
+	}
+	rb.pinBlock, rb.pinCache, rb.pinPtr = mb, mb.cache, mb.ecache
+	return nil
 }
 
 // boundedMissLocked is the answer of a read up to stop that found no match: the end of the stream
@@ -10211,17 +10492,33 @@ func (fs *fileStore) boundedMissLocked(stop uint64) (*StoreMsg, uint64, error) {
 	return nil, stop, ErrStoreMsgNotFound
 }
 
+// coldBudgetMiss is the answer of a bounded read that stops before block mb because its budget of
+// blocks read in from disk is spent, or because it is resident and mb's lock is held: a miss whose
+// skip is the sequence before mb's first, the last one it examined, and never below the sequence
+// before start, which is no proof at all. It is never the read's stop, nor the end of the stream
+// (boundedMissLocked): the read examined nothing in or past mb.
+func coldBudgetMiss(mb *msgBlock, start uint64) (*StoreMsg, uint64, error) {
+	return nil, max(atomic.LoadUint64(&mb.first.seq), start) - 1, ErrStoreMsgNotFound
+}
+
 // loadNextMsgMultiLocked finds the first message from start up to stop that matches any entry in
-// the sublist. A block whose first sequence is past stop is not read.
+// the sublist. A block whose first sequence is past stop is not read, nor, once rb.MaxCold blocks
+// were read in from disk for this read, another block that needs it: the read then ends with a miss
+// whose skip is the sequence before that block. The budget is counted where a block is read in
+// (coldLoad), so a block whose subject index lets the read skip it is no load.
 // Read lock should be held.
-func (fs *fileStore) loadNextMsgMultiLocked(sl *gsl.SimpleSublist, start, stop uint64, smp *StoreMsg) (*StoreMsg, uint64, error) {
+func (fs *fileStore) loadNextMsgMultiLocked(sl *gsl.SimpleSublist, start, stop uint64, rb *BoundedRead, smp *StoreMsg) (*StoreMsg, uint64, error) {
 	if fs.state.Msgs == 0 || start > fs.state.LastSeq {
 		return nil, fs.state.LastSeq, ErrStoreEOF
 	}
 	if start < fs.state.FirstSeq {
 		start = fs.state.FirstSeq
 	}
-	stop = max(stop, start)
+	// The head can have moved past stop since the caller chose it: then nothing from the caller's
+	// start up to stop is stored, and the read reports nothing past stop.
+	if start > stop {
+		return fs.boundedMissLocked(stop)
+	}
 	// A read that ends before the stream does reads only its span, unless its filters are all
 	// literal: walking the store's whole subject index to skip ahead is work beyond the span, done
 	// under the store's lock, while a literal subject's entry is found without that walk.
@@ -10264,7 +10561,11 @@ func (fs *fileStore) loadNextMsgMultiLocked(sl *gsl.SimpleSublist, start, stop u
 			if atomic.LoadUint64(&mb.first.seq) > stop {
 				break
 			}
-			if sm, expireOk, err := mb.firstMatchingMulti(sl, start, stop, smp); err == nil {
+			sm, expireOk, err := mb.firstMatchingMulti(sl, start, stop, smp, rb)
+			if err == errColdBudget {
+				return coldBudgetMiss(mb, start)
+			}
+			if err == nil {
 				if expireOk {
 					mb.tryForceExpireCache()
 				}
@@ -10313,20 +10614,24 @@ func (fs *fileStore) LoadNextMsg(filter string, wc bool, start uint64, sm *Store
 
 	fs.mu.RLock()
 	defer fs.mu.RUnlock()
-	return fs.loadNextMsgLocked(filter, wc, start, math.MaxUint64, sm)
+	return fs.loadNextMsgLocked(filter, wc, start, math.MaxUint64, nil, sm)
 }
 
 // loadNextMsgLocked finds the first message from start up to stop that matches the filter. A block
-// whose first sequence is past stop is not read.
+// whose first sequence is past stop is not read, nor, once rb.MaxCold blocks were read in from
+// disk, another that needs it, as in loadNextMsgMultiLocked.
 // Read lock should be held.
-func (fs *fileStore) loadNextMsgLocked(filter string, wc bool, start, stop uint64, sm *StoreMsg) (*StoreMsg, uint64, error) {
+func (fs *fileStore) loadNextMsgLocked(filter string, wc bool, start, stop uint64, rb *BoundedRead, sm *StoreMsg) (*StoreMsg, uint64, error) {
 	if fs.state.Msgs == 0 || start > fs.state.LastSeq {
 		return nil, fs.state.LastSeq, ErrStoreEOF
 	}
 	if start < fs.state.FirstSeq {
 		start = fs.state.FirstSeq
 	}
-	stop = max(stop, start)
+	// The head can have moved past stop since the caller chose it, as above.
+	if start > stop {
+		return fs.boundedMissLocked(stop)
+	}
 
 	// If start is less than or equal to beginning of our stream, meaning our first call,
 	// let's check the psim to see if we can skip ahead.
@@ -10358,7 +10663,11 @@ func (fs *fileStore) loadNextMsgLocked(filter string, wc bool, start, stop uint6
 			if atomic.LoadUint64(&mb.first.seq) > stop {
 				break
 			}
-			if sm, expireOk, err := mb.firstMatching(filter, wc, start, stop, sm); err == nil {
+			sm, expireOk, err := mb.firstMatching(filter, wc, start, stop, sm, rb)
+			if err == errColdBudget {
+				return coldBudgetMiss(mb, start)
+			}
+			if err == nil {
 				if expireOk {
 					mb.tryForceExpireCache()
 				}

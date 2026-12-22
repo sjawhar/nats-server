@@ -22,10 +22,12 @@ import (
 	"math/bits"
 	"os"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unsafe"
 
 	"github.com/nats-io/nats-server/v2/server/avl"
+	"github.com/nats-io/nats-server/v2/server/elastic"
 	"github.com/nats-io/nats-server/v2/server/gsl"
 )
 
@@ -105,8 +107,40 @@ type StreamStore interface {
 	// LoadNextMsgMultiUpTo is LoadNextMsgMulti limited to sequences up to stop, so a caller can read
 	// a long range in spans and release the store's lock between them. A nil sublist matches every
 	// message. When nothing up to stop matches, it returns ErrStoreEOF with the last sequence as the
-	// skip if stop reaches the last sequence, else ErrStoreMsgNotFound with stop as the skip.
-	LoadNextMsgMultiUpTo(sl *gsl.SimpleSublist, start, stop uint64, smp *StoreMsg) (sm *StoreMsg, skip uint64, err error)
+	// skip if stop reaches the last sequence, else ErrStoreMsgNotFound with stop as the skip. With
+	// rb.MaxCold above 0 it reads in at most that many blocks from disk: before the next block that
+	// needs it, the read ends with ErrStoreMsgNotFound and the sequence before that block's first as
+	// the skip, having examined everything up to there. With rb.Resident it reads in no block and
+	// revives no block's cache, and ends the same way before a block whose messages are not held in
+	// memory. With rb.MaxBatch above 1 it goes on after a match, under the same hold, the same stop
+	// and the same block budget, and puts up to that many matches in rb.Batch, their subjects in
+	// rb.Subjects and not their bodies: a full batch returns its last match, which is all the read
+	// examined, and a short one returns the error of a read of one match, having examined everything
+	// up to its skip. It reports in rb what the read cost; a nil rb is no bound, no batch and no
+	// report.
+	LoadNextMsgMultiUpTo(sl *gsl.SimpleSublist, start, stop uint64, rb *BoundedRead, smp *StoreMsg) (sm *StoreMsg, skip uint64, err error)
+	// WarmBlockFor makes the messages and the subject index of the block that holds seq resident for
+	// a read with rb.Resident, holding no store lock: a block cache held only weakly is revived with
+	// no lock held, since a revival can wait for a garbage collection's mark phase to end, and a block
+	// not in memory is read in holding only that block's lock. It pins the block's cache in rb for
+	// the reads that follow. A store that holds every message in memory does nothing.
+	WarmBlockFor(seq uint64, rb *BoundedRead) error
+	// ProbeFirstSeqs appends to out, for each subject of the store's subject index that the
+	// sublist matches, the subject and a sequence at or below its first message: the first
+	// sequence of the first block that holds it. It reads no message block and calls nothing back,
+	// so its caller attributes the answers after the store's lock is released. ok is false when the
+	// probe did not run: for a nil or full-wildcard sublist, which every subject matches, or for a
+	// sublist with a wildcard while the index holds more than interestProbeMaxSubjects subjects,
+	// since that walk visits every subject under the wildcard, matching or not. A literal sublist
+	// is looked up subject by subject, whatever the index's size.
+	ProbeFirstSeqs(sl *gsl.SimpleSublist, out []SubjectSeq) (res []SubjectSeq, ok bool)
+	// BlocksLoaded counts the message blocks the store has read in to serve its reads.
+	BlocksLoaded() uint64
+	// SeqAfterBlocks returns the first sequence of the n-th message block after the one that holds
+	// seq, from the store's list of blocks, reading none: a read from seq that stops before it reads
+	// in at most n blocks. It is math.MaxUint64 when fewer blocks follow, and for a store that
+	// reads no blocks in.
+	SeqAfterBlocks(seq, n uint64) uint64
 	LoadLastMsg(subject string, sm *StoreMsg) (*StoreMsg, error)
 	LoadLastSeq(subject string) (uint64, error)
 	LoadPrevMsg(filter string, wc bool, start uint64, smp *StoreMsg) (sm *StoreMsg, skip uint64, err error)
@@ -200,6 +234,94 @@ type SimpleState struct {
 	firstNeedsUpdate bool
 	// Internal usage for when the last needs to be updated before use.
 	lastNeedsUpdate bool
+}
+
+// BoundedRead carries a read's limits into LoadNextMsgMultiUpTo and what the read found and cost out
+// of it.
+type BoundedRead struct {
+	// In: the distinct blocks the read may read in from disk; 0 is no bound. A revived cache is no
+	// load, and a block the read has entered costs nothing more, however often it is read in.
+	MaxCold int
+	// In: read only blocks whose messages and subject index are held in memory, as WarmBlockFor
+	// leaves them, and end the read before any other block, as a spent MaxCold does. Under the
+	// store's lock such a read reads in no block and revives no weakly held cache: a revival can wait
+	// for a garbage collection's mark phase to end, and a read in allocates the block's buffer.
+	Resident bool
+	// Out: the resident read ended before a block whose lock another holder had, which it does not
+	// wait for under the store's lock; the next read waits for it holding no store lock.
+	Busy bool
+	// In: the matches one read may return in Batch; 0 or 1 is one match, the return value.
+	MaxBatch int
+	// Out: the matches the read found, in sequence order, reused between reads. Reserve its capacity
+	// before the read: under the store's lock it grows only past that.
+	Batch []SubjectSeq
+	// Out: the bytes of Batch's subjects, which stay valid until the next read with this rb. A
+	// capacity reserved before the read bounds it: a subject that does not fit beside the batch's
+	// earlier ones ends the batch at the match before it, as a full one, and only a batch's first
+	// subject grows it. Without a reserved capacity it grows as the batch needs, under the lock.
+	Subjects []byte
+	// Out: the distinct blocks the read read in from disk.
+	Cold int
+	// Out: the read's hold of the store's lock, from its acquisition to its release.
+	Held time.Duration
+	// Out: the read's wait for the store's lock.
+	LockWait time.Duration
+
+	// The block the read is in, and whether it was read in from disk and counted in Cold.
+	block     *msgBlock
+	blockCold bool
+	// The capacity of Subjects reserved before the read, 0 for none.
+	subjectsCap int
+	// The block WarmBlockFor made resident, its cache and its cache's pointer then: a resident read
+	// takes the cache back when another reader let it go meanwhile, without reviving it.
+	pinBlock *msgBlock
+	pinCache *cache
+	pinPtr   elastic.Pointer[cache]
+}
+
+// errBatchFull is the answer of a batch read's next match whose subject does not fit in the
+// batch's Subjects: the batch is full.
+var errBatchFull = errors.New("batch subjects full")
+
+// takeMatch puts a match into sm for rb's read: the whole message, its subject cloned, or for a
+// batch read (rb.MaxBatch above 1) only its subject, copied into rb.Subjects, its sequence and its
+// time, so a batch allocates nothing under the store's lock. It is false, putting nothing, when the
+// subject does not fit beside the batch's earlier ones.
+func (rb *BoundedRead) takeMatch(fsm, sm *StoreMsg) bool {
+	if rb == nil || rb.MaxBatch <= 1 {
+		fsm.deepCopy(sm)
+		return true
+	}
+	n := len(rb.Subjects)
+	if rb.subjectsCap > 0 && n > 0 && n+len(fsm.subj) > rb.subjectsCap {
+		return false
+	}
+	rb.Subjects = append(rb.Subjects, fsm.subj...)
+	sm.subj, sm.hdr, sm.msg, sm.seq, sm.ts = bytesToString(rb.Subjects[n:]), nil, nil, fsm.seq, fsm.ts
+	return true
+}
+
+// SubjectSeq is a subject and a sequence, as ProbeFirstSeqs reports them.
+type SubjectSeq struct {
+	Subject string
+	Seq     uint64
+}
+
+// interestProbeMaxSubjects is the largest subject index ProbeFirstSeqs walks for a sublist with a
+// wildcard, the size up to which a read checks a wildcard against the index (wcMaxSizeToCheck in
+// fileStore.loadNextMsgLocked). The walk holds the store's read lock while the apply loop waits to
+// store and remove messages.
+const interestProbeMaxSubjects = 64 * 1024
+
+// testInterestProbeMaxSubjects, when a test stores a value in it, replaces interestProbeMaxSubjects.
+var testInterestProbeMaxSubjects atomic.Pointer[int]
+
+// probeMaxSubjects is the largest subject index ProbeFirstSeqs walks for a sublist with a wildcard.
+func probeMaxSubjects() int {
+	if v := testInterestProbeMaxSubjects.Load(); v != nil {
+		return *v
+	}
+	return interestProbeMaxSubjects
 }
 
 // LostStreamData indicates msgs that have been lost.

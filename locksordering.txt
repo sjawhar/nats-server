@@ -42,6 +42,18 @@ The "clsMu" lock protects the consumer list on a stream, used for signalling con
 
     stream -> clsMu
 
+The "cmpMu" lock on a stream serializes an interest walk's last check of the consumers' reset
+counts and its Compact with a consumer's filter update, which changes the filters and resets the
+consumer's check floor under it, and with an install of a consumer's state (a snapshot a follower
+applies, a meta assignment's state, a restore), which resets the check floor under it. Neither
+the stream lock nor a consumer lock may be held while acquiring it.
+
+    cmpMu -> clsMu -> consumer
+    cmpMu -> consumer
+    cmpMu -> consumer store
+    cmpMu -> store
+    cmpMu -> jsa.usageMu
+
 The "clMu" and "ddMu" locks protect clustered and dedupe state respectively.
 The stream lock (`mset.mu`) is optional, but if holding "clMu" or "ddMu",
 locking the stream lock afterward would violate locking order.

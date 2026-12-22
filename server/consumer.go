@@ -458,6 +458,7 @@ type consumer struct {
 	adflr             uint64             // ack delivery floor
 	asflr             uint64             // ack store floor
 	chkflr            uint64             // our check floor, interest streams only.
+	chkread           uint64             // How far the stream's interest walk has read for us since it last started from chkflr.
 	chkgen            uint64             // Counts resets: a check of an older count is discarded.
 	npc               int64              // Num Pending Count
 	npf               uint64             // Num Pending Floor Sequence
@@ -2741,6 +2742,10 @@ func (o *consumer) updateConfig(cfg *ConsumerConfig) error {
 		// Consumer lock can not be held.
 		mset := o.mset
 		o.mu.Unlock()
+		// An interest walk's last check of the consumers' reset counts and its Compact hold
+		// cmpMu, so a Compact on floors read before this update finishes before the new filters
+		// take effect, and one after it sees the update below.
+		mset.cmpMu.Lock()
 		mset.swapSigSubs(o, newSubjf.subjects())
 		o.mu.Lock()
 
@@ -2760,6 +2765,14 @@ func (o *consumer) updateConfig(cfg *ConsumerConfig) error {
 				}
 			}
 		}
+		// The interest walk's view of this consumer is of the old filters: a message only the new
+		// ones match can be wanted below its check floor, its ack floor+1 or a message it was
+		// delivered as often as it may that the old filters did not match.
+		o.resetCheckFloorLocked(min(o.chkflr, o.keptFloorLocked()))
+		if hook := testInterestFloorResetLocked.Load(); hook != nil {
+			(*hook)(o)
+		}
+		mset.cmpMu.Unlock()
 	}
 
 	// Check whether the pause has changed
@@ -3036,10 +3049,10 @@ VALID:
 	if o.store != nil {
 		o.store.Reset(seq - 1)
 		// Cleanup messages that lost interest, in its own go routine so a reset does not wait for
-		// a walk of the stream.
+		// a walk of the stream. A paced pass ends its wait for it.
 		if o.retention == InterestPolicy {
 			if mset := o.mset; mset != nil {
-				o.checkStateForInterestStreamInBackground(mset)
+				mset.requestInterestWalkNow(interestWalkState)
 			}
 		}
 	}
@@ -3087,10 +3100,9 @@ func (o *consumer) resetLocalStartingSeq(seq uint64) (bool, error) {
 	o.sseq, o.dseq = seq, 1
 	o.adflr, o.asflr = o.dseq-1, o.sseq-1
 	o.ldt, o.lat = time.Time{}, time.Time{}
-	// The consumer may need messages again from seq on, so its check floor goes back with it, and
-	// a check that read its state before this reset must not raise the floor again.
-	o.chkflr = min(o.chkflr, seq)
-	o.chkgen++
+	// The consumer needs messages from seq on, and none below, which it has not acknowledged, so its
+	// check floor is seq.
+	o.resetCheckFloorLocked(seq)
 	return recalcPending, nil
 }
 
@@ -3601,6 +3613,8 @@ func (o *consumer) setStoreState(state *ConsumerState) error {
 	err := o.store.Update(state)
 	if err == nil {
 		o.applyState(state)
+		// The state can want messages again that the interest walk found unwanted.
+		o.resetCheckFloorLocked(min(o.chkflr, o.keptFloorLocked()))
 	} else if err == ErrStoreOldUpdate {
 		// Our store already has a newer state, which is normal during recovery
 		// when the consumer was loaded from disk before the meta snapshot state
@@ -3608,6 +3622,33 @@ func (o *consumer) setStoreState(state *ConsumerState) error {
 		return nil
 	}
 	return err
+}
+
+// installState sets the consumer's state as setStoreState does, holding the stream's cmpMu so that
+// an interest walk's Compact never runs on a check floor the state lowers. No lock held on entry.
+func (o *consumer) installState(state *ConsumerState) error {
+	if mset := o.getStream(); mset != nil {
+		mset.cmpMu.Lock()
+		defer mset.cmpMu.Unlock()
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	err := o.setStoreState(state)
+	if hook := testInterestFloorResetLocked.Load(); hook != nil {
+		(*hook)(o)
+	}
+	return err
+}
+
+// resetCheckFloorLocked sets the consumer's check floor to floor, makes the interest walk read for it
+// from there again, and makes a check that read the consumer's state before discard its result.
+// Lock should be held. A caller that can take the stream's cmpMu first holds it, so that no
+// Compact runs on the floor this replaces: a filter update and a state install do; a reset, which
+// holds the consumer's lock throughout, does not.
+func (o *consumer) resetCheckFloorLocked(floor uint64) {
+	o.chkflr = floor
+	o.chkread = 0
+	o.chkgen++
 }
 
 // Update our state to the store.
@@ -7431,10 +7472,21 @@ type interestFloor struct {
 	dflr     uint64
 	fseq     uint64 // The first sequence the check covers for this consumer.
 	pending  map[uint64]*Pending
-	retry    uint64 // The check floor found so far, 0 if none yet.
-	next     uint64 // The first sequence above the ack floor that the filters match, 0 if none seen.
-	seen     uint64 // The last sequence a pass over the stream visited for this consumer.
-	gen      uint64 // The consumer's reset count when the check read its state (chkgen).
+	rdc      map[uint64]uint64 // Delivered again, not acked: at its maximum deliveries it stays (needAck).
+	retry    uint64            // The check floor found so far, 0 if none yet.
+	next     uint64            // The first sequence above the ack floor that the filters match, 0 if none seen.
+	seen     uint64            // The last sequence a pass over the stream visited for this consumer.
+	gen      uint64            // The consumer's reset count when the check read its state (chkgen).
+	// Where an earlier pass that ended early stopped reading for this consumer (chkread). A floor
+	// below it is held: this pass reads for it only from there, so it cannot see the message that
+	// holds the floor, and leaves the floor as it is.
+	read uint64
+	held bool
+	// What the pass's probe of the store's subject index found for this consumer.
+	probed     bool   // The probe ran with this consumer's filters.
+	hasMatch   bool   // The probe found a stored subject that the filters match.
+	probeStart uint64 // With hasMatch, a sequence at or below the first stored message they match.
+	done       bool   // The probe found no stored subject they match, and the floor is finished.
 }
 
 // interestFloor reads what an interest check needs of the consumer's state. It returns nil when
@@ -7458,7 +7510,7 @@ func (o *consumer) interestFloor(ss *StreamState) (*interestFloor, error) {
 	if f.filters == nil && o.subjf != nil {
 		f.filter, f.wc = o.subjf[0].subject, o.subjf[0].hasWildcard
 	}
-	chkfloor := o.chkflr
+	chkfloor, chkread := o.chkflr, o.chkread
 	f.gen = o.chkgen
 	o.mu.RUnlock()
 	f.store = mset.Store()
@@ -7477,11 +7529,15 @@ func (o *consumer) interestFloor(ss *StreamState) (*interestFloor, error) {
 		f.dflr = state.Delivered.Stream
 	}
 	f.pending = state.Pending
+	f.rdc = state.Redelivered
 
 	// Check if the underlying stream's last sequence is less than our floor.
-	// This can happen if the stream has been reset and has not caught up yet.
-	// We have no interest in any of the stream's messages, so our check floor is our ack floor+1.
-	if f.asflr > ss.LastSeq {
+	// This can happen if the stream has been reset and has not caught up yet, or if the consumer
+	// acknowledged messages stored after the check read the stream's state.
+	// We have no interest in any of the stream's messages, so our check floor is our ack floor+1,
+	// unless a message below it reached its maximum deliveries and stays (needAck): then the check
+	// reads the consumer as any other, and its floor holds at that message.
+	if f.asflr > ss.LastSeq && lowestKeptRedelivered(f.rdc, ss.FirstSeq, f.asflr) == 0 {
 		o.mu.Lock()
 		if f.gen == o.chkgen && f.asflr+1 > o.chkflr {
 			o.chkflr = f.asflr + 1
@@ -7490,10 +7546,31 @@ func (o *consumer) interestFloor(ss *StreamState) (*interestFloor, error) {
 		return nil, errAckFloorHigherThanLastSeq
 	}
 
+	// A consumer that has been delivered nothing has acknowledged nothing: its ack floor is where it
+	// starts (a new consumer delivering new messages or from a sequence, or a reset), and the walk
+	// owes it nothing below that. Its floor starts there, so it does not hold off the compaction
+	// until a pass reaches it. The floor is set here, when a pass first reads the consumer, not at
+	// its creation: a consumer created during a pass still has floor 0 when that pass compacts, so
+	// that pass does not compact.
+	if state.Delivered.Consumer == 0 && chkfloor < f.asflr+1 {
+		chkfloor = f.asflr + 1
+		o.mu.Lock()
+		if f.gen == o.chkgen && chkfloor > o.chkflr {
+			o.chkflr = chkfloor
+		}
+		o.mu.Unlock()
+	}
+
 	// Start at first stream seq or a previous check floor, whichever is higher.
 	// Note this will really help for interest retention, with WQ the loadNextMsg
 	// gets us a long way already since it will skip deleted msgs not for our filter.
 	f.fseq = max(ss.FirstSeq, chkfloor)
+	// Resume where an earlier pass stopped reading for this consumer, unless the stream no longer
+	// reaches that far, after a truncation or a reset of the stream.
+	if chkread <= ss.LastSeq {
+		f.read = chkread
+	}
+	f.held = f.read > f.fseq
 	return f, nil
 }
 
@@ -7502,24 +7579,29 @@ func (f *interestFloor) walks() bool {
 	return f.dflr > 0 && f.fseq <= f.dflr
 }
 
+// unresolved reports whether a pass has yet to find what finishes this consumer's check floor: a
+// message above its ack floor that its filters match, a retry floor, or the probe's answer that no
+// stored subject matches. A held floor is not finished by the pass, so it has nothing to find.
+func (f *interestFloor) unresolved() bool {
+	return !f.done && !f.held && f.next == 0 && f.retry == 0
+}
+
+// start is the first sequence a pass reads for this consumer: its first sequence, the probe's start
+// for its first match when that is later, or where an earlier pass stopped reading for it.
+func (f *interestFloor) start() uint64 {
+	s := f.fseq
+	if f.hasMatch {
+		s = max(s, f.probeStart)
+	}
+	return max(s, f.read)
+}
+
 // loadNext loads the first stored message at or after start that the filters match.
 func (f *interestFloor) loadNext(start uint64, smv *StoreMsg) (*StoreMsg, uint64, error) {
 	if f.filters != nil {
 		return f.store.LoadNextMsgMulti(f.filters, start, smv)
 	}
 	return f.store.LoadNextMsg(f.filter, f.wc, start, smv)
-}
-
-// sublist is the consumer's filters as the sublist a read up to a sequence takes, nil for all.
-func (f *interestFloor) sublist() (*gsl.SimpleSublist, error) {
-	if f.filters != nil || f.filter == _EMPTY_ {
-		return f.filters, nil
-	}
-	sl := gsl.NewSublist[struct{}]()
-	if err := sl.Insert(f.filter, struct{}{}); err != nil {
-		return nil, err
-	}
-	return sl, nil
 }
 
 // matches reports whether the filters match subj.
@@ -7536,6 +7618,36 @@ func (f *interestFloor) matches(subj string) bool {
 	}
 }
 
+// lowestKeptRedelivered returns the lowest sequence from first up to asflr in rdc, a message below
+// the ack floor that reached its maximum deliveries without an ack and stays (needAck), or 0 when
+// there is none.
+func lowestKeptRedelivered(rdc map[uint64]uint64, first, asflr uint64) uint64 {
+	var lowest uint64
+	for seq := range rdc {
+		if seq >= first && seq <= asflr && (lowest == 0 || seq < lowest) {
+			lowest = seq
+		}
+	}
+	return lowest
+}
+
+// keptFloorLocked returns the lowest sequence the consumer can still want whatever its filters: its
+// ack floor+1, or a message below it that reached its maximum deliveries without an ack (needAck),
+// from the consumer's stored state, which the interest walk reads too. Lock should be held.
+func (o *consumer) keptFloorLocked() uint64 {
+	asflr := o.asflr
+	var rdc map[uint64]uint64
+	if o.store != nil {
+		if state, err := o.store.BorrowState(); err == nil && state != nil {
+			asflr, rdc = state.AckFloor.Stream, state.Redelivered
+		}
+	}
+	if seq := lowestKeptRedelivered(rdc, 0, asflr); seq != 0 {
+		return seq
+	}
+	return asflr + 1
+}
+
 // wants reports whether the check acks seq for this consumer, a stored message at or after fseq
 // that its filters match: one at or below its ack floor, or a delivered one that is not pending.
 func (f *interestFloor) wants(seq uint64) bool {
@@ -7543,6 +7655,14 @@ func (f *interestFloor) wants(seq uint64) bool {
 		f.next = seq
 	}
 	if f.dflr == 0 || seq > f.dflr {
+		return false
+	}
+	// A message still in the redelivered set reached its maximum deliveries without an ack, and
+	// stays (needAck), also below the ack floor, so it is not acked and holds the check floor.
+	if _, ok := f.rdc[seq]; ok {
+		if f.retry == 0 {
+			f.retry = seq
+		}
 		return false
 	}
 	if seq <= f.asflr {
@@ -7575,19 +7695,29 @@ func (f *interestFloor) finish(next uint64) {
 	if retry == 0 {
 		retry = max(f.asflr+1, next)
 	}
+	f.raise(retry)
+}
+
+// raise moves the consumer's check floor up to floor. Check floor must never be greater than the
+// next message we may still need to check, otherwise subsequent checks would skip work.
+func (f *interestFloor) raise(floor uint64) {
 	o := f.o
 	o.mu.Lock()
 	// A reset since the check read the consumer's state makes the check's result stale: the
 	// consumer may need messages again that the check found it no longer needed.
-	if f.gen != o.chkgen {
-		o.mu.Unlock()
-		return
+	if f.gen == o.chkgen && floor > o.chkflr {
+		o.chkflr = floor
 	}
-	// Update our check floor.
-	// Check floor must never be greater than the next message we may still need to check,
-	// otherwise subsequent calls to this function would skip work.
-	if retry > o.chkflr {
-		o.chkflr = retry
+	o.mu.Unlock()
+}
+
+// readTo records how far a pass that ended early read for the consumer, where the next pass resumes
+// for it; 0 when the pass read to the end of the stream, so that the next one starts from the floor.
+func (f *interestFloor) readTo(seq uint64) {
+	o := f.o
+	o.mu.Lock()
+	if f.gen == o.chkgen {
+		o.chkread = seq
 	}
 	o.mu.Unlock()
 }

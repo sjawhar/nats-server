@@ -1977,14 +1977,55 @@ func (ms *memStore) loadLastLocked(subject string, smp *StoreMsg) (*StoreMsg, er
 
 // LoadNextMsgMulti will find the next message matching any entry in the sublist.
 func (ms *memStore) LoadNextMsgMulti(sl *gsl.SimpleSublist, start uint64, smp *StoreMsg) (sm *StoreMsg, skip uint64, err error) {
-	return ms.LoadNextMsgMultiUpTo(sl, start, math.MaxUint64, smp)
+	return ms.LoadNextMsgMultiUpTo(sl, start, math.MaxUint64, nil, smp)
 }
 
-// LoadNextMsgMultiUpTo is LoadNextMsgMulti limited to sequences up to stop.
-func (ms *memStore) LoadNextMsgMultiUpTo(sl *gsl.SimpleSublist, start, stop uint64, smp *StoreMsg) (sm *StoreMsg, skip uint64, err error) {
+// LoadNextMsgMultiUpTo is LoadNextMsgMulti limited to sequences up to stop, returning up to
+// rb.MaxBatch matches in rb.Batch. A memory store reads no blocks in, so rb's block budget changes
+// nothing; it reports the read's hold and lock wait in rb. A batch's subjects are the stored
+// messages' own, which outlive the lock, so it leaves rb.Subjects empty. See StreamStore.
+func (ms *memStore) LoadNextMsgMultiUpTo(sl *gsl.SimpleSublist, start, stop uint64, rb *BoundedRead, smp *StoreMsg) (sm *StoreMsg, skip uint64, err error) {
 	// TODO(dlc) - for now simple linear walk to get started.
+	if rb != nil {
+		rb.Batch, rb.Subjects, rb.Busy = rb.Batch[:0], rb.Subjects[:0], false
+	}
+	began := time.Now()
 	ms.mu.RLock()
-	defer ms.mu.RUnlock()
+	acquired := time.Now()
+	defer func() {
+		ms.mu.RUnlock()
+		if rb != nil {
+			rb.Cold, rb.Held, rb.LockWait = 0, time.Since(acquired), acquired.Sub(began)
+		}
+	}()
+	batch := rb != nil && rb.MaxBatch > 1
+	for {
+		var stored *StoreMsg
+		if stored, skip, err = ms.loadNextMsgUpToLocked(sl, start, stop); err != nil {
+			return nil, skip, err
+		}
+		if smp == nil {
+			smp = new(StoreMsg)
+		}
+		if !batch {
+			stored.copy(smp)
+			return smp, skip, nil
+		}
+		// A batch takes a match's subject, sequence and time, not its body.
+		smp.subj, smp.hdr, smp.msg, smp.seq, smp.ts = stored.subj, nil, nil, stored.seq, stored.ts
+		rb.Batch = append(rb.Batch, SubjectSeq{Subject: stored.subj, Seq: stored.seq})
+		// A full batch is all the read examined: it proves no further than its last match.
+		if len(rb.Batch) >= rb.MaxBatch || stored.seq >= stop {
+			return smp, stored.seq, nil
+		}
+		start = stored.seq + 1
+	}
+}
+
+// loadNextMsgUpToLocked finds the first stored message from start up to stop that the sublist
+// matches, and returns it as stored: the caller copies what it keeps.
+// Read lock should be held.
+func (ms *memStore) loadNextMsgUpToLocked(sl *gsl.SimpleSublist, start, stop uint64) (*StoreMsg, uint64, error) {
 
 	if start < ms.state.FirstSeq {
 		start = ms.state.FirstSeq
@@ -1995,8 +2036,11 @@ func (ms *memStore) LoadNextMsgMultiUpTo(sl *gsl.SimpleSublist, start, stop uint
 		return nil, ms.state.LastSeq, ErrStoreEOF
 	}
 
-	// Initial setup.
-	stop = max(stop, start)
+	// The head can have moved past stop since the caller chose it: then nothing from the caller's
+	// start up to stop is stored, and the read reports nothing past stop.
+	if start > stop {
+		return nil, stop, ErrStoreMsgNotFound
+	}
 	all := sl == nil || sl.MatchesFullWildcard()
 	fseq, lseq := start, min(stop, ms.state.LastSeq)
 
@@ -2012,17 +2056,55 @@ func (ms *memStore) LoadNextMsgMultiUpTo(sl *gsl.SimpleSublist, start, stop uint
 			continue
 		}
 		if all || sl.HasInterest(sm.subj) {
-			if smp == nil {
-				smp = new(StoreMsg)
-			}
-			sm.copy(smp)
-			return smp, nseq, nil
+			return sm, nseq, nil
 		}
 	}
 	if stop >= ms.state.LastSeq {
 		return nil, ms.state.LastSeq, ErrStoreEOF
 	}
 	return nil, stop, ErrStoreMsgNotFound
+}
+
+// WarmBlockFor does nothing: a memory store holds every message in memory. See StreamStore.
+func (ms *memStore) WarmBlockFor(uint64, *BoundedRead) error {
+	return nil
+}
+
+// ProbeFirstSeqs reports the stored subjects the sublist matches, each with its first sequence, from
+// the per-subject state. See StreamStore.
+func (ms *memStore) ProbeFirstSeqs(sl *gsl.SimpleSublist, out []SubjectSeq) ([]SubjectSeq, bool) {
+	if sl == nil || sl.MatchesFullWildcard() {
+		return out, false
+	}
+	ms.mu.RLock()
+	defer ms.mu.RUnlock()
+	// A subject's first sequence can still name a removed message, which is below its first one.
+	if subjects, ok := sl.LiteralSubjects(); ok {
+		for _, subj := range subjects {
+			if ss, ok := ms.fss.Find(stringToBytes(subj)); ok {
+				out = append(out, SubjectSeq{Subject: subj, Seq: ss.First})
+			}
+		}
+		return out, true
+	}
+	if ms.fss.Size() > probeMaxSubjects() {
+		return out, false
+	}
+	stree.IntersectGSL(ms.fss, sl, func(subj []byte, ss *SimpleState) bool {
+		out = append(out, SubjectSeq{Subject: string(subj), Seq: ss.First})
+		return true
+	})
+	return out, true
+}
+
+// BlocksLoaded is 0: a memory store reads no blocks in. See StreamStore.
+func (ms *memStore) BlocksLoaded() uint64 {
+	return 0
+}
+
+// SeqAfterBlocks is math.MaxUint64: a memory store reads no blocks in. See StreamStore.
+func (ms *memStore) SeqAfterBlocks(_, _ uint64) uint64 {
+	return math.MaxUint64
 }
 
 // LoadNextMsg will find the next message matching the filter subject starting at the start sequence.

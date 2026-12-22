@@ -608,9 +608,22 @@ type stream struct {
 	// and/or mirror/sources consumers are scheduled to be established or already started.
 	closed atomic.Bool // Set to true when stop() is called on the stream.
 	cisrun atomic.Bool // Indicates one stream-wide interest walk is running.
+	// cmpMu is held by an interest walk across its last check of the consumers' reset counts and
+	// its Compact, by a consumer's filter update while it changes the filters and resets the
+	// consumer's check floor, and by an install of a consumer's state, so a Compact never runs on a
+	// floor they have lowered.
+	cmpMu sync.Mutex
 	// cisreq[interestWalkState] and cisreq[interestWalkOrphan] indicate that a walk of that kind
 	// has been requested while one runs, so it gets its own pass once that one ends.
-	cisreq        [numInterestWalks]atomic.Bool
+	cisreq [numInterestWalks]atomic.Bool
+	// walkPace paces the state walk's store holds and its reads in of blocks; only the holder of
+	// cisrun uses it. walkHold sums the walk's store-hold time, and walkLockWait its waits for the
+	// store's lock, which no bucket is charged for. walkWake ends a pass's wait for the buckets, for
+	// a request that must not wait behind it (requestInterestWalkNow).
+	walkPace      interestWalkPace
+	walkHold      atomic.Int64
+	walkLockWait  atomic.Int64
+	walkWake      chan struct{}
 	restoring     bool
 	restoreLeader bool
 	restoreTerm   uint64
@@ -1057,6 +1070,7 @@ func (a *Account) addStreamWithAssignmentAndMode(config *StreamConfig, fsConfig 
 		),
 		gets:      newIPQueue[*directGetReq](s, qpfx+"direct gets"),
 		qch:       make(chan struct{}),
+		walkWake:  make(chan struct{}, 1),
 		mqch:      make(chan struct{}),
 		uch:       make(chan struct{}, 4),
 		sch:       make(chan struct{}, 1),
@@ -1531,8 +1545,11 @@ func (mset *stream) setLeader(isLeader bool, term uint64) error {
 	// If we are interest based make sure to check consumers.
 	// This is to make sure we process any outstanding acks.
 	// The check can read the whole stream, and a leader change must not wait for it, so it runs
-	// in its own go routine. It only removes messages no consumer needs.
-	go mset.checkInterestState()
+	// in its own go routine, and a paced pass ends its wait for it. It only removes messages no
+	// consumer needs.
+	if mset.isInterestRetention() {
+		mset.requestInterestWalkNow(interestWalkState)
+	}
 
 	return nil
 }
@@ -9161,6 +9178,21 @@ func (mset *stream) requestInterestWalkInBackground(kind int) {
 	}
 }
 
+// requestInterestWalkNow is requestInterestWalkInBackground for a request that must not wait behind
+// a paced pass, from a consumer's reset or a leader change: a state pass that waits for its bucket
+// ends at what it proved, and the requested pass starts at once, paying for its reads like any
+// other.
+func (mset *stream) requestInterestWalkNow(kind int) {
+	mset.cisreq[kind].Store(true)
+	select {
+	case mset.walkWake <- struct{}{}:
+	default:
+	}
+	if mset.cisrun.CompareAndSwap(false, true) {
+		go mset.runInterestWalks()
+	}
+}
+
 // runInterestWalks makes a pass for each queued request until none is left that can run now. The
 // caller holds the walk's guard, cisrun. The state walk waits while the stream's apply loop lags
 // (interestWalkApplyLags): its request stays queued, for the next request or the periodic check.
@@ -9217,17 +9249,208 @@ func (mset *stream) interestWalkCanRun(kind int) bool {
 // An interest walk reads the whole stream, from disk when its blocks are cold, under the store's
 // read lock, while the stream's apply loop takes the store's write lock for each run of deletes it
 // applies. While the apply loop trails the stream's log, the walk only delays the removals the
-// applied deletes make, so the state walk waits for it: no pass starts, and a running pass ends
-// without compacting, while more than interestWalkMaxApplyLag entries of the log are not applied.
+// applied deletes make, so the state walk waits for it: no pass starts, and a running pass ends,
+// while more than interestWalkMaxApplyLag entries of the log are not applied; an ended pass
+// compacts only on the floors it proved, and leaves its request queued.
 // 10,000 is a tenth of pauseQuorumThreshold, the apply backlog at which a raft leader steps down and
 // a follower pauses its quorum. A pass reads at most interestWalkReadSpan sequences under one hold
 // of the store's read lock, and checks the apply loop again before each read. 2,048 sequences are
 // a few blocks for messages of a few KiB, so one read loads only a few blocks however far apart the
-// messages the walk needs are.
+// messages the walk needs are. A pass also ends at whichever comes first of interestWalkPassBlocks
+// blocks read in, about 4 GiB of 8 MiB blocks, and interestWalkPassReads reads: a read returns at
+// most one message, so it spends a read per message where the messages it needs are dense, and a
+// read per span where they are sparse, and no read reads in more blocks than the budget has left.
+// The next pass resumes where this one stopped.
 const (
 	interestWalkMaxApplyLag = 10_000
 	interestWalkReadSpan    = 2048
+	interestWalkPassBlocks  = 512
+	interestWalkPassReads   = 262_144
 )
+
+// The state walk is paced by two buckets of time (interestWalkPace). The first is of its store holds:
+// the walk takes at most interestWalkDuty of the store's time over any interestWalkDutyWindow, plus
+// one read. The read's hold of the store's lock, from its acquisition to its release, is paid from
+// it, and its wait for the lock is not. The second is of the time it spends making blocks resident
+// holding no store lock (WarmBlockFor), which is reading them in from disk: at most
+// interestWalkWarmDuty of the time, a share of the disk's time apart from the store's. Before a read
+// the pass waits, holding no lock, until both buckets hold interestWalkMinToken. A read reads in at
+// most interestWalkMaxCold blocks from disk: several cold blocks in one read made run 13's 85-305 ms
+// holds. A pass ends once it has run for interestWalkPassWall, waiting included: the bound is
+// checked before each read and in each wait for the buckets, so a pass runs for at most the bound
+// plus one read and that read's wait for the store's lock, which cannot be cut short. A pass that its
+// budget or that bound ends schedules the next for when the buckets allow, so the shares hold across
+// passes. A request from a consumer's reset or a leader change ends a pass's wait
+// (requestInterestWalkNow), and its pass starts at once and pays for its reads like any other.
+const (
+	interestWalkDutyWindow = 10 * time.Second
+	interestWalkDuty       = 0.10
+	// Run 18 read a cold 8 MiB block in about 25 ms, and it proved about 750 sequences, so a sweep of
+	// the hub's 6.5 M-sequence stream reads in about 8,700 blocks, about 217 s of reading: at 35% of
+	// the time a cold sweep takes about 10 minutes, within rule 13's 13.9, and blocks of up to 33 ms
+	// still fit. Paid from the store-hold bucket's 10% the same sweep took about 36 minutes.
+	interestWalkWarmDuty = 0.35
+	// The store-hold bucket holds at most this share of what it earns in interestWalkDutyWindow, so
+	// a window that starts with a full bucket holds the store for at most (1 + 0.4) of the duty,
+	// plus the read that ends in it: 14% at a 10% duty, under W4.2's 15%. A bucket that held a whole
+	// window's earning let run 18's windows reach 20%. The warm bucket holds a whole window's.
+	interestWalkHoldBurst = 0.4
+	interestWalkMinToken  = 20 * time.Millisecond
+	interestWalkMaxCold   = 1
+	interestWalkPassWall  = 30 * time.Second
+	// A read returns up to this many matches. Where the consumers the pass walks match most stored
+	// messages, a read of one match proves one sequence, so a lock hold proved about 10,000
+	// sequences a second on the hub's rig (run 15) where an empty span proves 2,048 a read. The
+	// matches of one batch come from the same span and the same block the read already holds.
+	interestWalkBatch = 64
+	// A batch's subjects are copied into an arena reserved before the read, this many bytes a
+	// match: a batch of longer subjects ends early, as a full one (BoundedRead.Subjects).
+	interestWalkSubjectBytes = 256
+)
+
+// testInterestWalkDuty, when a test stores a value in it, replaces interestWalkDuty.
+var testInterestWalkDuty atomic.Pointer[float64]
+
+func interestWalkDutyShare() float64 {
+	if v := testInterestWalkDuty.Load(); v != nil {
+		return *v
+	}
+	return interestWalkDuty
+}
+
+// testInterestWalkWarmDuty, when a test stores a value in it, replaces interestWalkWarmDuty.
+var testInterestWalkWarmDuty atomic.Pointer[float64]
+
+// interestWalkWarmDutyShare is the share of the time the walk may spend making blocks resident. A
+// walk unpaced (a store-hold duty of 1 or more, which only a test sets) is unpaced here too.
+func interestWalkWarmDutyShare() float64 {
+	if v := testInterestWalkWarmDuty.Load(); v != nil {
+		return *v
+	}
+	if interestWalkDutyShare() >= 1 {
+		return 1
+	}
+	return interestWalkWarmDuty
+}
+
+// testInterestWalkPassWall, when a test stores a value in it, replaces interestWalkPassWall.
+var testInterestWalkPassWall atomic.Pointer[time.Duration]
+
+func interestWalkPassWallTime() time.Duration {
+	if v := testInterestWalkPassWall.Load(); v != nil {
+		return *v
+	}
+	return interestWalkPassWall
+}
+
+// interestWalkPace paces a stream's state walk: hold is its bucket of store-hold time, at
+// interestWalkDuty, and warm its bucket of time spent making blocks resident holding no store lock,
+// at interestWalkWarmDuty.
+type interestWalkPace struct {
+	hold  interestWalkBucket
+	warm  interestWalkBucket
+	timer *time.Timer
+}
+
+// interestWalkBucket is a bucket of time that earns duty's share of the time that passes, up to
+// burst of what it earns in interestWalkDutyWindow, and never less than one read's worth.
+type interestWalkBucket struct {
+	tokens time.Duration
+	at     time.Time
+}
+
+// refill adds the time earned since the last refill, up to the bucket's capacity. A new bucket
+// starts full, so a short pass after a start or a leadership change finishes at once: a bucket that
+// started with one read's worth made the start-up orphan pass wait between its reads, and the
+// long-run share is the duty either way.
+func (b *interestWalkBucket) refill(now time.Time, duty, burst float64) {
+	capacity := max(time.Duration(float64(interestWalkDutyWindow)*duty*burst), interestWalkMinToken)
+	if b.at.IsZero() {
+		b.tokens, b.at = capacity, now
+		return
+	}
+	b.tokens += time.Duration(float64(now.Sub(b.at)) * duty)
+	b.tokens = min(b.tokens, capacity)
+	b.at = now
+}
+
+// wait is how long until the bucket holds enough for a read, and false when it never will. A duty
+// share of 1 or more is no pacing, so it never waits.
+func (b *interestWalkBucket) wait(now time.Time, duty, burst float64) (time.Duration, bool) {
+	if duty >= 1 {
+		return 0, true
+	}
+	b.refill(now, duty, burst)
+	if b.tokens >= interestWalkMinToken {
+		return 0, true
+	}
+	if duty <= 0 {
+		return 0, false
+	}
+	return time.Duration(float64(interestWalkMinToken-b.tokens) / duty), true
+}
+
+// waitInterestWalkPace waits, holding no lock, until the state walk's buckets allow a read. It
+// reports false when the pass must end instead, with how the next pass starts: the pass has run for
+// its wall-clock bound since began (paced), a request ended the wait (the request is queued), the
+// stream stopped, or a bucket never refills. The caller holds the walk's guard.
+func (mset *stream) waitInterestWalkPace(began time.Time) (interestWalkNext, bool) {
+	for {
+		if mset.closed.Load() {
+			return interestWalkNone, false
+		}
+		now := time.Now()
+		left := interestWalkPassWallTime() - now.Sub(began)
+		if left <= 0 {
+			return interestWalkPaced, false
+		}
+		wait, ok := mset.walkPace.wait(now)
+		if !ok {
+			return interestWalkNone, false
+		}
+		if wait == 0 {
+			return interestWalkNone, true
+		}
+		// Wake at least once a second, to see the stream stop.
+		t := time.NewTimer(min(wait, left, time.Second))
+		select {
+		case <-t.C:
+		case <-mset.walkWake:
+			t.Stop()
+			return interestWalkNone, false
+		}
+	}
+}
+
+// wait is how long until both buckets hold enough for a read, and false when one never will.
+func (p *interestWalkPace) wait(now time.Time) (time.Duration, bool) {
+	hold, ok := p.hold.wait(now, interestWalkDutyShare(), interestWalkHoldBurst)
+	if !ok {
+		return 0, false
+	}
+	warm, ok := p.warm.wait(now, interestWalkWarmDutyShare(), 1)
+	if !ok {
+		return 0, false
+	}
+	return max(hold, warm), true
+}
+
+// scheduleInterestWalk requests the next pass of that kind of walk for when the buckets allow a
+// read. The caller holds the walk's guard.
+func (mset *stream) scheduleInterestWalk(kind int) {
+	wait, ok := mset.walkPace.wait(time.Now())
+	if !ok {
+		return
+	}
+	if t := mset.walkPace.timer; t != nil {
+		t.Stop()
+	}
+	mset.walkPace.timer = time.AfterFunc(wait, func() {
+		if !mset.closed.Load() {
+			mset.requestInterestWalkInBackground(kind)
+		}
+	})
+}
 
 // testInterestWalkMaxApplyLag, when a test stores a value in it, replaces interestWalkMaxApplyLag.
 var testInterestWalkMaxApplyLag atomic.Uint64
@@ -9291,6 +9514,14 @@ func (mset *stream) checkInterestState() {
 // between its read of the consumers' check floors and its Compact.
 var testInterestWalkBeforeCompact atomic.Pointer[func(mset *stream)]
 
+// testInterestWalkAfterState, when a test stores a function in it, runs in walkInterestState after
+// it reads the stream's state and before the pass reads the consumers'.
+var testInterestWalkAfterState atomic.Pointer[func(mset *stream)]
+
+// testInterestFloorResetLocked, when a test stores a function in it, runs where a filter update or an
+// install of a consumer's state has reset the consumer's check floor, while it holds the stream's cmpMu.
+var testInterestFloorResetLocked atomic.Pointer[func(o *consumer)]
+
 // walkInterestState is one pass of checkInterestState, made by requestInterestWalk. A consumer's
 // request can arrive for a stream of limits retention, which has nothing to check.
 func (mset *stream) walkInterestState() {
@@ -9300,17 +9531,22 @@ func (mset *stream) walkInterestState() {
 	store := mset.Store()
 	var ss StreamState
 	store.FastState(&ss)
+	if hook := testInterestWalkAfterState.Load(); hook != nil {
+		(*hook)(mset)
+	}
 
 	asflr := uint64(math.MaxUint64)
-	// A pass that ended early, because the apply loop fell behind, a read failed or the stream
-	// stopped, finished no consumer's check floor it had not proven: it compacts nothing. One that
-	// ended for the apply loop leaves its request queued, so a later pass, for the next request or
-	// the periodic check, covers the whole stream; a failed read waits for the periodic check.
-	if _, ended, requeue := mset.checkInterestFloors(&ss, true); ended {
-		if requeue {
-			mset.cisreq[interestWalkState].Store(true)
-		}
-		return
+	// A pass that ended early, because the apply loop fell behind, its budget or its bucket ran out,
+	// a read failed or the stream stopped, finished each consumer's check floor at what it proved,
+	// so it compacts on those floors as a whole pass does. One that ended for the apply loop leaves
+	// its request queued, and one that ended for its budget or bucket schedules the next pass for
+	// when the bucket allows, so the next pass continues from those floors; one that ended on a read
+	// error or a stopped stream waits for the next request or the periodic check.
+	switch _, _, next := mset.checkInterestFloors(&ss, true); next {
+	case interestWalkQueue:
+		mset.cisreq[interestWalkState].Store(true)
+	case interestWalkPaced:
+		mset.scheduleInterestWalk(interestWalkState)
 	}
 	// Each consumer's reset count when its floor was read: a reset since then lowers the floor
 	// (resetLocalStartingSeq), so a Compact to the floor read here would remove messages the reset
@@ -9334,8 +9570,11 @@ func (mset *stream) walkInterestState() {
 	// Only compact up to the current stream state, consumers may be ahead while replaying.
 	// A check floor of 0 means a consumer has not completed a check yet, and Compact(0) purges.
 	if rp == InterestPolicy && asflr != math.MaxUint64 && asflr > 0 {
-		// A consumer reset since its floor was read: compact in a queued pass, on the floors as
-		// they are then, instead of on these.
+		// A consumer reset or filter update since its floor was read: compact in a queued pass,
+		// on the floors as they are then, instead of on these. A filter update holds cmpMu, so it
+		// is either seen here or takes effect after the Compact.
+		mset.cmpMu.Lock()
+		defer mset.cmpMu.Unlock()
 		if interestFloorsReset(gens) {
 			mset.cisreq[interestWalkState].Store(true)
 			return
@@ -9363,23 +9602,43 @@ func interestFloorsReset(gens map[*consumer]uint64) bool {
 // the stored messages for all of them. Each consumer's own walk reads the blocks that hold its
 // messages, and with many consumers a block has left the cache before the next walk reaches it, so
 // the walks read the stream once for each consumer. It returns the consumers whose ack floor is
-// past the stream's last sequence. It reads the store in spans of interestWalkSpan sequences,
-// releasing the store's lock between them. With yield set, it ends early when the stream's apply
-// loop lags (interestWalkApplyLags), checked before each read, and reports requeue. It also ends
-// when the stream stops or a read fails, since a span it could not read proves nothing. An ended
-// pass finishes no check floor it has not proven, and its caller compacts nothing.
-func (mset *stream) checkInterestFloors(ss *StreamState, yield bool) (ahead []*consumer, ended, requeue bool) {
+// past the stream's last sequence.
+//
+// First one probe of the store's subject index (probeInterestFloors) finishes, with no read, the
+// consumers that have been delivered nothing and whose filters match no stored subject. The pass
+// then reads the store in spans of interestWalkSpan sequences, releasing the store's lock between
+// them, with the filters of the consumers that need each read: a consumer from its start, while
+// its walk covers its delivered floor, as its own walk would, and until it has found its first
+// message above its ack floor. So a consumer that has found that message, and whose walk is done,
+// stops costing a read for each message of its own, and one that starts higher costs nothing below.
+//
+// A pass ends early when its budget of blocks or reads runs out, the stream stops, a read fails, it
+// has run for interestWalkPassWall, a request ends its wait for the bucket of hold time (walkPace),
+// or, with yield set, the stream's apply loop lags (interestWalkApplyLags), checked before each
+// read. It reports how the next pass starts: queued, after the apply loop, or paced, after its
+// budget or its wall-clock bound. Every pass is paced: each read reads in at most
+// interestWalkMaxCold blocks from disk, and the pass waits for both buckets before it and pays the
+// read's hold of the store's lock and the time it took to make its block resident from them after.
+// yield marks the state pass, which alone waits for the apply loop and whose request the wake ends.
+// Early or not, the pass finishes each consumer's check floor at what it proved and no higher: the
+// first message above the ack floor that it found, or else the first sequence it did not read for
+// the consumer. After an early end the next pass resumes for each consumer where this one stopped
+// reading (chkread), and leaves alone a floor below that point, whose message it does not read
+// again until a pass reaches the end of the stream and the next starts from the floors.
+func (mset *stream) checkInterestFloors(ss *StreamState, yield bool) (ahead []*consumer, ended bool, then interestWalkNext) {
 	store := mset.Store()
 	var n RaftNode
+	began := time.Now()
 	if yield {
 		n = mset.raftNode()
+		// A request made before this pass read the consumers is served by this pass.
+		select {
+		case <-mset.walkWake:
+		default:
+		}
 	}
 	var floors []*interestFloor
 	byConsumer := make(map[*consumer]*interestFloor)
-	// The pass covers each consumer's walk: from the lowest first sequence to the highest
-	// delivered floor, over the messages any of those walks would load.
-	lo, hi := uint64(math.MaxUint64), uint64(0)
-	union, all := gsl.NewSublist[struct{}](), false
 	for _, o := range mset.getConsumers() {
 		f, err := o.interestFloor(ss)
 		if err == errAckFloorHigherThanLastSeq {
@@ -9391,155 +9650,307 @@ func (mset *stream) checkInterestFloors(ss *StreamState, yield bool) (ahead []*c
 		f.idx = len(floors)
 		floors = append(floors, f)
 		byConsumer[o] = f
-		if !f.walks() {
+	}
+	mset.probeInterestFloors(store, ss, floors, byConsumer)
+
+	var smv StoreMsg
+	var matched []*interestFloor
+	var reads, blocks uint64
+	// A read's batch and its subjects take room reserved here, before any store lock.
+	rb := BoundedRead{
+		MaxCold:  interestWalkMaxCold,
+		MaxBatch: interestWalkBatch,
+		Batch:    make([]SubjectSeq, 0, interestWalkBatch),
+		Subjects: make([]byte, 0, interestWalkBatch*interestWalkSubjectBytes),
+	}
+	// stalled is set when a resident read made no progress: its block was let go between the warm
+	// and the read, or another holder had its lock twice at the same sequence, so the next read
+	// reads it under the store's lock, as before resident reads. A first miss on a busy block is
+	// retried resident: the next read's warm waits for the block's lock holding no store lock.
+	var stalled bool
+	busyAt := uint64(0)
+	// The first sequence the pass did not read, for the consumers it has not resolved.
+	proven := ss.LastSeq + 1
+	seq := uint64(0)
+	sl, lo, next := interestScanUnion(floors, seq)
+	for lo != math.MaxUint64 {
+		if seq < lo || seq >= next {
+			// No consumer needs a read until lo, or one joins or leaves the sublist at seq.
+			seq = max(seq, lo)
+			if sl, lo, next = interestScanUnion(floors, seq); lo != seq {
+				continue
+			}
+		}
+		if seq > ss.LastSeq {
+			break
+		}
+		if mset.closed.Load() {
+			proven, ended = seq, true
+			break
+		}
+		if reads >= interestWalkPassReads || blocks >= interestWalkPassBlocks {
+			proven, ended, then = seq, true, interestWalkPaced
+			break
+		}
+		if next, ok := mset.waitInterestWalkPace(began); !ok {
+			proven, ended, then = seq, true, next
+			break
+		}
+		if yield && mset.interestWalkApplyLags(n) {
+			proven, ended, then = seq, true, interestWalkQueue
+			break
+		}
+		// A read stops before a consumer joins the sublist, and reads in no more blocks than the
+		// budget has left, and no more than interestWalkMaxCold from disk.
+		stop := min(ss.LastSeq, seq+interestWalkSpan()-1, next-1)
+		stop = min(stop, store.SeqAfterBlocks(seq, interestWalkPassBlocks-blocks)-1)
+		// The blocks read in for this read, also by other readers: not by a removal, which takes
+		// the store's write lock, so cannot run during the read.
+		loaded := store.BlocksLoaded()
+		// The read's first block is made resident first, holding no store lock: a block read in
+		// under the store's lock allocates its buffer there, and a weakly held cache revived there
+		// can wait for a garbage collection's mark phase to end (WarmBlockFor). The read then reads
+		// only resident blocks, and ends before any other, which the next read warms. The warm's
+		// time is paid from the warm bucket, at its share of the disk's time, and the read's hold of
+		// the store's lock from the hold bucket.
+		warmed := time.Now()
+		rb.Resident = !stalled && store.WarmBlockFor(seq, &rb) == nil
+		warm := time.Since(warmed)
+		_, nseq, err := store.LoadNextMsgMultiUpTo(sl, seq, stop, &rb, &smv)
+		mset.walkHold.Add(int64(rb.Held))
+		mset.walkLockWait.Add(int64(rb.LockWait))
+		mset.walkPace.hold.tokens -= rb.Held
+		mset.walkPace.warm.tokens -= warm
+		reads++
+		blocks += store.BlocksLoaded() - loaded
+		noProgress := rb.Resident && err == ErrStoreMsgNotFound && len(rb.Batch) == 0 && nseq < seq
+		stalled = noProgress && (!rb.Busy || busyAt == seq)
+		if busyAt = 0; noProgress && rb.Busy {
+			busyAt = seq
+		}
+		// The matches the read found, in sequence order, acted on now the store's lock is released.
+		var resolved bool
+		for _, m := range rb.Batch {
+			if m.Seq > stop {
+				break
+			}
+			seq = m.Seq
+			// The consumers whose filters match, from the consumer sublist that also decides whether
+			// a published message is stored. A consumer with several filters can match more than once.
+			matched = matched[:0]
+			mset.clsMu.RLock()
+			if mset.csl != nil {
+				mset.csl.Match(m.Subject, func(o *consumer) {
+					if f := byConsumer[o]; f != nil && f.seen != seq {
+						f.seen = seq
+						matched = append(matched, f)
+					}
+				})
+			}
+			mset.clsMu.RUnlock()
+			// In the consumers' order, as their walks one after another would reach the message.
+			slices.SortFunc(matched, func(a, b *interestFloor) int { return cmp.Compare(a.idx, b.idx) })
+			var acked, didRemove, gone bool
+			for _, f := range matched {
+				if f.done || seq < f.start() || !f.matches(m.Subject) {
+					continue
+				}
+				open := f.unresolved()
+				if f.wants(seq) {
+					if acked {
+						// Acking it again decides it the same way: whether it can go depends on every
+						// consumer's interest, not on which one acks it.
+						mset.mu.Lock()
+						mset.clearPreAck(f.o, seq)
+						mset.mu.Unlock()
+						f.acked(seq, didRemove)
+					} else {
+						acked, didRemove = true, mset.ackMsg(f.o, seq)
+						f.acked(seq, didRemove)
+						// The walks of the consumers after this one would not find a message it
+						// removed. A replicated stream proposes the removal instead, so the message
+						// stays, unless a follower moved its first sequence past it.
+						if didRemove {
+							var st StreamState
+							store.FastState(&st)
+							gone = !mset.IsClustered() || st.FirstSeq > seq
+						}
+					}
+				}
+				resolved = resolved || (open && !f.unresolved())
+				if gone {
+					break
+				}
+			}
+			seq++
+		}
+		if resolved {
+			// A consumer that needed reads only until it resolved leaves the sublist.
+			next = seq
+		}
+		if err == ErrStoreEOF {
+			// Nothing the sublist matches is stored above the batch.
+			if next == math.MaxUint64 {
+				break
+			}
+			seq = max(seq, next)
+			continue
+		} else if err == ErrStoreMsgNotFound {
+			// Nothing the sublist matches is stored from the batch's end up to nseq, and the pass
+			// takes no answer past stop: a consumer may join the sublist there.
+			seq = min(max(seq, nseq+1), stop+1)
+			continue
+		} else if err != nil {
+			// A span it could not read proves nothing above the batch, a record it could not read
+			// included. A record that stays unreadable ends every pass there: no pass reaches the
+			// end of the stream, so a floor held below it is not read again, and the compaction
+			// stays at the lowest held floor.
+			proven, ended = seq, true
+			break
+		} else if len(rb.Batch) == 0 {
+			// A read of no match and no error would leave the pass where it is.
+			seq = stop + 1
+		}
+	}
+
+	for _, f := range floors {
+		switch {
+		case f.done:
+			// The probe finished it.
+		case f.held:
+			// The pass read for it only from where an earlier pass stopped, above its floor, so
+			// it did not read the message that holds the floor and leaves the floor as it is.
+		case f.retry != 0:
+			f.finish(0)
+		case f.next != 0:
+			f.finish(f.next)
+		default:
+			// The pass read every sequence from this consumer's start up to proven with its
+			// filters in the sublist, and found nothing above its ack floor that they match. It
+			// proved nothing past proven, so the floor goes no higher, though the consumer's ack
+			// floor may be: a message acknowledged above proven is read again by a later pass.
+			f.raise(proven)
+		}
+		switch {
+		case !ended:
+			// The pass read to the end of the stream: the next one starts from the floors.
+			f.readTo(0)
+		case !f.done && f.start() <= proven:
+			f.readTo(proven)
+		}
+	}
+	return ahead, ended, then
+}
+
+// interestWalkNext is how the state walk's next pass starts after a pass that ended early.
+type interestWalkNext int
+
+const (
+	interestWalkNone  interestWalkNext = iota // On the next request or the periodic check.
+	interestWalkQueue                         // Queued, for when the apply loop catches up.
+	interestWalkPaced                         // Scheduled for when the walk's bucket allows a read.
+)
+
+// interestScanUnion returns the sublist, nil for every message, of the consumers that need a pass's
+// read at seq: a consumer needs reads from its start, while its walk covers its delivered floor and
+// until it has found its first message above its ack floor. lo is seq when one does, else the
+// lowest start after seq of a consumer that will, math.MaxUint64 when none will; next is the lowest
+// sequence after seq at which a consumer joins or leaves the sublist.
+func interestScanUnion(floors []*interestFloor, seq uint64) (sl *gsl.SimpleSublist, lo, next uint64) {
+	sl, lo, next = gsl.NewSublist[struct{}](), math.MaxUint64, math.MaxUint64
+	all, members := false, false
+	for _, f := range floors {
+		var end uint64
+		switch {
+		case f.unresolved():
+			end = math.MaxUint64
+		case !f.done && f.walks():
+			end = f.dflr
+		default:
 			continue
 		}
-		lo, hi = min(lo, f.fseq), max(hi, f.dflr)
+		start := f.start()
+		if end < max(start, seq) {
+			continue
+		}
+		if start > seq {
+			lo, next = min(lo, start), min(next, start)
+			continue
+		}
+		members = true
+		if end != math.MaxUint64 {
+			next = min(next, end+1)
+		}
 		if len(f.subjects) == 0 {
 			all = true
 		}
 		for _, subj := range f.subjects {
-			union.Insert(subj, struct{}{})
+			sl.Insert(subj, struct{}{})
 		}
 	}
-
-	// A nil sublist reads every message, for a consumer without filters.
-	sl := union
+	if members {
+		lo = seq
+	}
 	if all {
 		sl = nil
 	}
-	var smv StoreMsg
-	var matched []*interestFloor
-	reachedEnd := false
-	for seq := lo; seq <= hi; seq++ {
-		if mset.closed.Load() {
-			return ahead, true, false
-		}
-		if yield && mset.interestWalkApplyLags(n) {
-			return ahead, true, true
-		}
-		stop := min(hi, seq+interestWalkSpan()-1)
-		sm, nseq, err := store.LoadNextMsgMultiUpTo(sl, seq, stop, &smv)
-		if nseq > seq {
-			seq = nseq
-		}
-		if err == ErrStoreEOF {
-			reachedEnd = true
-			break
-		} else if err == ErrStoreMsgNotFound || seq > hi {
-			continue
-		} else if err != nil {
-			return ahead, true, false
-		}
-		// The consumers whose filters match, from the consumer sublist that also decides whether
-		// a published message is stored. A consumer with several filters can match more than once.
-		matched = matched[:0]
-		mset.clsMu.RLock()
-		if mset.csl != nil {
-			mset.csl.Match(sm.subj, func(o *consumer) {
-				if f := byConsumer[o]; f != nil && f.seen != seq {
-					f.seen = seq
-					matched = append(matched, f)
-				}
-			})
-		}
-		mset.clsMu.RUnlock()
-		// In the consumers' order, as their walks one after another would reach the message.
-		slices.SortFunc(matched, func(a, b *interestFloor) int { return cmp.Compare(a.idx, b.idx) })
-		var acked, didRemove bool
-		for _, f := range matched {
-			if seq < f.fseq || !f.matches(sm.subj) || !f.wants(seq) {
-				continue
-			}
-			if acked {
-				// Acking it again decides it the same way: whether it can go depends on every
-				// consumer's interest, not on which one acks it.
-				mset.mu.Lock()
-				mset.clearPreAck(f.o, seq)
-				mset.mu.Unlock()
-				f.acked(seq, didRemove)
-				continue
-			}
-			acked, didRemove = true, mset.ackMsg(f.o, seq)
-			f.acked(seq, didRemove)
-			// The walks of the consumers after this one would not find a message it removed. A
-			// replicated stream proposes the removal instead, so the message stays, unless a
-			// follower moved its first sequence past it.
-			if didRemove {
-				var st StreamState
-				store.FastState(&st)
-				if !mset.IsClustered() || st.FirstSeq > seq {
-					break
-				}
-			}
-		}
-	}
-	if hi >= ss.LastSeq {
-		reachedEnd = true
-	}
-
-	for _, f := range floors {
-		if mset.closed.Load() {
-			return ahead, true, false
-		}
-		switch {
-		case f.retry != 0:
-			f.finish(0)
-		case f.walks() && f.next != 0:
-			f.finish(f.next)
-		case f.walks() && reachedEnd:
-			f.finish(ss.LastSeq + 1)
-		default:
-			// The pass saw no message above this consumer's ack floor that its filters match up to
-			// hi, or did not cover its messages: look for the first one past what is proven, in
-			// spans, so that no read holds the store's lock for more than a span.
-			start := max(f.asflr+1, f.fseq)
-			if f.walks() {
-				start = max(start, hi+1)
-			}
-			next, err := mset.interestFloorFrom(store, f, start, ss, yield, n)
-			if err == errInterestWalkLags {
-				return ahead, true, true
-			} else if err != nil {
-				return ahead, true, false
-			}
-			f.finish(next)
-		}
-	}
-	return ahead, false, false
+	return sl, lo, next
 }
 
-// errInterestWalkLags ends a pass when the stream's apply loop lags or the stream stops.
-var errInterestWalkLags = errors.New("interest walk ended early")
-
-// interestFloorFrom finds the first stored message at or after start that the consumer's filters
-// match, or the sequence after the stream's last one when there is none: the consumer's check floor.
-// It reads spans of interestWalkSpan sequences, releasing the store's lock between them, and ends
-// with errInterestWalkLags when the stream stops or, with yield set, its apply loop lags.
-func (mset *stream) interestFloorFrom(store StreamStore, f *interestFloor, start uint64, ss *StreamState, yield bool, n RaftNode) (uint64, error) {
-	sl, err := f.sublist()
-	if err != nil {
-		return 0, err
-	}
-	var smv StoreMsg
-	for seq := start; seq <= ss.LastSeq; {
-		if mset.closed.Load() || (yield && mset.interestWalkApplyLags(n)) {
-			return 0, errInterestWalkLags
+// probeInterestFloors asks the store's subject index, in one probe, which stored subjects the
+// filters of the consumers that are not walked match, and finishes at the end of the stream the
+// check floor of each whose filters match none. A walked consumer finds its first message in the
+// pass's reads, and a broad filter, which every subject matches, would make the probe walk the
+// whole index. A consumer without a filter, or filtered on ">", matches every stored message, so
+// it is not probed, and a held floor is not finished by this pass at all. The answers are
+// attributed through the consumer sublist after the store's lock is released, so the probe takes
+// no lock under the store's.
+func (mset *stream) probeInterestFloors(store StreamStore, ss *StreamState, floors []*interestFloor, byConsumer map[*consumer]*interestFloor) {
+	union := gsl.NewSublist[struct{}]()
+	var probe []*interestFloor
+	for _, f := range floors {
+		if f.walks() || f.held || len(f.subjects) == 0 || slices.Contains(f.subjects, fwcs) {
+			continue
 		}
-		stop := min(ss.LastSeq, seq+interestWalkSpan()-1)
-		sm, _, err := store.LoadNextMsgMultiUpTo(sl, seq, stop, &smv)
-		switch err {
-		case nil:
-			return sm.seq, nil
-		case ErrStoreEOF:
-			return ss.LastSeq + 1, nil
-		case ErrStoreMsgNotFound:
-			seq = stop + 1
-		default:
-			return 0, err
+		for _, subj := range f.subjects {
+			union.Insert(subj, struct{}{})
+		}
+		probe = append(probe, f)
+	}
+	if len(probe) == 0 {
+		return
+	}
+	res, ok := store.ProbeFirstSeqs(union, nil)
+	if !ok {
+		return
+	}
+	mset.clsMu.RLock()
+	if mset.csl == nil {
+		mset.clsMu.RUnlock()
+		return
+	}
+	for _, f := range probe {
+		f.probed = true
+	}
+	for _, r := range res {
+		mset.csl.Match(r.Subject, func(o *consumer) {
+			if f := byConsumer[o]; f != nil && f.probed {
+				if !f.hasMatch || r.Seq < f.probeStart {
+					f.probeStart = r.Seq
+				}
+				f.hasMatch = true
+			}
+		})
+	}
+	mset.clsMu.RUnlock()
+	for _, f := range probe {
+		// No stored subject matches its filters, so no stored message does, and one stored after
+		// the probe has a sequence past the state the pass read.
+		if !f.hasMatch {
+			f.done = true
+			f.finish(ss.LastSeq + 1)
 		}
 	}
-	return ss.LastSeq + 1, nil
 }
 
 func (mset *stream) isInterestRetention() bool {
@@ -10214,7 +10625,15 @@ func (mset *stream) walkForOrphanMsgs() {
 	var ss StreamState
 	mset.store.FastState(&ss)
 	mset.mu.RUnlock()
-	ahead, _, _ := mset.checkInterestFloors(&ss, false)
+	// An orphan pass is paced like a state pass, so it too can end early; it then asks for the next
+	// pass the same way, and reports the consumers it read before it ended.
+	ahead, _, next := mset.checkInterestFloors(&ss, false)
+	switch next {
+	case interestWalkQueue:
+		mset.cisreq[interestWalkOrphan].Store(true)
+	case interestWalkPaced:
+		mset.scheduleInterestWalk(interestWalkOrphan)
+	}
 	for _, o := range ahead {
 		o.mu.RLock()
 		s, consumer := o.srv, o.name

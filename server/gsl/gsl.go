@@ -205,6 +205,41 @@ func levelHasWildcards[T comparable](l *level[T]) bool {
 	return false
 }
 
+// LiteralSubjects returns the subjects in the sublist, each once, when none has a wildcard token.
+// It reports false, with no subjects, when one has.
+func (s *GenericSublist[T]) LiteralSubjects() ([]string, bool) {
+	if s == nil {
+		return nil, false
+	}
+	s.RLock()
+	defer s.RUnlock()
+	var subjects []string
+	if !levelLiteralSubjects(s.root, &subjects) {
+		return nil, false
+	}
+	return subjects, true
+}
+
+func levelLiteralSubjects[T comparable](l *level[T], subjects *[]string) bool {
+	if l == nil {
+		return true
+	}
+	if l.pwc != nil || l.fwc != nil {
+		return false
+	}
+	for _, n := range l.nodes {
+		// Every value of a node is stored for the node's subject.
+		for _, subject := range n.subs {
+			*subjects = append(*subjects, subject)
+			break
+		}
+		if !levelLiteralSubjects(n.next, subjects) {
+			return false
+		}
+	}
+	return true
+}
+
 // MatchesSingleFilter returns the filter when the sublist contains exactly one unique subject.
 func (s *GenericSublist[T]) MatchesSingleFilter() (string, bool) {
 	if s == nil {

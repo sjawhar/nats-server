@@ -480,9 +480,7 @@ func (a *Account) RestoreStreamV2(ncfg *StreamConfig, r io.Reader) (retMset *str
 			ephemerals = append(ephemerals, o)
 		}
 		restoredConsumers = append(restoredConsumers, o)
-		o.mu.Lock()
-		err = o.setStoreState(consumer.ConsumerState)
-		o.mu.Unlock()
+		err = o.installState(consumer.ConsumerState)
 		if err != nil {
 			return nil, fmt.Errorf("failed to set consumer %q state: %w", name, err)
 		}
