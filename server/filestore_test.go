@@ -19843,6 +19843,13 @@ func TestFileStoreLogBackedFollowsWriteMode(t *testing.T) {
 // five, none of them in memory.
 func newColdFileStoreForReadAhead(t *testing.T) (*fileStore, []*msgBlock) {
 	t.Helper()
+	return newColdFileStoreOfBlocks(t, 7)
+}
+
+// newColdFileStoreOfBlocks returns a store of n blocks of ten messages each, the last holding five,
+// none of them in memory.
+func newColdFileStoreOfBlocks(t *testing.T, n int) (*fileStore, []*msgBlock) {
+	t.Helper()
 	if !canReadAheadForRemove {
 		t.Skip("A removal reads no block ahead on this platform")
 	}
@@ -19853,14 +19860,14 @@ func newColdFileStoreForReadAhead(t *testing.T) (*fileStore, []*msgBlock) {
 	t.Cleanup(func() { fs.Stop() })
 
 	msg := bytes.Repeat([]byte("Z"), 64)
-	for range 65 {
+	for range n*10 - 5 {
 		_, _, err = fs.StoreMsg("foo.a", nil, msg, 0)
 		require_NoError(t, err)
 	}
 	fs.mu.RLock()
 	blks := append([]*msgBlock(nil), fs.blks...)
 	fs.mu.RUnlock()
-	require_Len(t, len(blks), 7)
+	require_Len(t, len(blks), n)
 	for _, mb := range blks {
 		require_NoError(t, mb.flushPendingMsgs())
 		mb.mu.Lock()
@@ -20077,6 +20084,83 @@ func TestFileStoreRemovalReadAheadWithoutNextBlockOrStore(t *testing.T) {
 		require_Equal(t, fs.rmReadAhead.Load(), 1)
 		require_Len(t, len(reads), 0)
 	})
+}
+
+// readAheadFor calls fs.ReadAheadFor(seqs) when the store has it.
+func readAheadFor(fs *fileStore, seqs []uint64) {
+	if ra, ok := any(fs).(interface{ ReadAheadFor([]uint64) }); ok {
+		ra.ReadAheadFor(seqs)
+	}
+}
+
+// A run of removals reads its blocks in the run's order, and a server far behind reads each from
+// disk. The run's other sequences name the blocks ahead, so several are read ahead at once, and
+// only those, even where the run skips blocks.
+func TestFileStoreRemovalReadAheadCoversTheRunsSequences(t *testing.T) {
+	fs, blks := newColdFileStoreOfBlocks(t, 20)
+	release := make(chan struct{})
+	releaseOnce := sync.OnceFunc(func() { close(release) })
+	defer releaseOnce()
+	reads := reportReadAheads(fs, release)
+
+	// One sequence in every second block.
+	var run []uint64
+	inRun := make(map[string]bool)
+	for i := 0; i < len(blks); i += 2 {
+		run = append(run, uint64(i*10+1))
+		inRun[blks[i].mfn] = true
+	}
+	readAheadFor(fs, run[1:])
+	removed, err := fs.RemoveMsg(run[0])
+	require_NoError(t, err)
+	require_True(t, removed)
+
+	// The read aheads are held until released, so these two are in flight at once.
+	for range 2 {
+		read := require_ChanRead(t, reads, 5*time.Second)
+		require_NoError(t, read.err)
+		if !inRun[read.name] {
+			t.Fatalf("Read ahead of %s, a block the run does not remove from", read.name)
+		}
+	}
+}
+
+// Reading ahead changes no store state: the same removals with and without it leave the same
+// messages.
+func TestFileStoreRemovalReadAheadChangesNothing(t *testing.T) {
+	remove := func(t *testing.T, ahead bool) (StreamState, []string) {
+		fs, blks := newColdFileStoreOfBlocks(t, 20)
+		var run []uint64
+		for seq := uint64(1); seq <= uint64(len(blks)*10-5); seq += 3 {
+			run = append(run, seq)
+		}
+		for i, seq := range run {
+			if ahead {
+				readAheadFor(fs, run[i+1:])
+			}
+			removed, err := fs.RemoveMsg(seq)
+			require_NoError(t, err)
+			require_True(t, removed)
+		}
+		var state StreamState
+		fs.FastState(&state)
+		var msgs []string
+		var smv StoreMsg
+		for seq := uint64(1); seq <= state.LastSeq; seq++ {
+			if sm, err := fs.LoadMsg(seq, &smv); err != nil {
+				msgs = append(msgs, fmt.Sprintf("%d: %v", seq, err))
+			} else {
+				msgs = append(msgs, fmt.Sprintf("%d: %s %s", seq, sm.subj, sm.msg))
+			}
+		}
+		return state, msgs
+	}
+	off, offMsgs := remove(t, false)
+	on, onMsgs := remove(t, true)
+	require_Equal(t, on.Msgs, off.Msgs)
+	require_Equal(t, on.FirstSeq, off.FirstSeq)
+	require_Equal(t, on.LastSeq, off.LastSeq)
+	require_True(t, slices.Equal(onMsgs, offMsgs))
 }
 
 // Removing a message whose block is not in memory reads the block from disk. A store must not wait
