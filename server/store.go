@@ -102,6 +102,11 @@ type StreamStore interface {
 	LoadMsg(seq uint64, sm *StoreMsg) (*StoreMsg, error)
 	LoadNextMsg(filter string, wc bool, start uint64, smp *StoreMsg) (sm *StoreMsg, skip uint64, err error)
 	LoadNextMsgMulti(sl *gsl.SimpleSublist, start uint64, smp *StoreMsg) (sm *StoreMsg, skip uint64, err error)
+	// LoadNextMsgMultiUpTo is LoadNextMsgMulti limited to sequences up to stop, so a caller can read
+	// a long range in spans and release the store's lock between them. A nil sublist matches every
+	// message. When nothing up to stop matches, it returns ErrStoreEOF with the last sequence as the
+	// skip if stop reaches the last sequence, else ErrStoreMsgNotFound with stop as the skip.
+	LoadNextMsgMultiUpTo(sl *gsl.SimpleSublist, start, stop uint64, smp *StoreMsg) (sm *StoreMsg, skip uint64, err error)
 	LoadLastMsg(subject string, sm *StoreMsg) (*StoreMsg, error)
 	LoadLastSeq(subject string) (uint64, error)
 	LoadPrevMsg(filter string, wc bool, start uint64, smp *StoreMsg) (sm *StoreMsg, skip uint64, err error)

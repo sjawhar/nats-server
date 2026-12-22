@@ -9211,7 +9211,7 @@ func (mset *stream) interestWalkRunnable() bool {
 // interestWalkCanRun reports whether a pass of the walk of kind can start now. The state walk waits
 // while the apply loop lags. The orphan walk, requested once when the stream is recovered, does not.
 func (mset *stream) interestWalkCanRun(kind int) bool {
-	return kind != interestWalkState || !mset.interestWalkApplyLags()
+	return kind != interestWalkState || !mset.interestWalkApplyLags(mset.raftNode())
 }
 
 // An interest walk reads the whole stream, from disk when its blocks are cold, under the store's
@@ -9220,26 +9220,41 @@ func (mset *stream) interestWalkCanRun(kind int) bool {
 // applied deletes make, so the state walk waits for it: no pass starts, and a running pass ends
 // without compacting, while more than interestWalkMaxApplyLag entries of the log are not applied.
 // 10,000 is a tenth of pauseQuorumThreshold, the apply backlog at which a raft leader steps down and
-// a follower pauses its quorum. A pass checks again every interestWalkApplyCheckEvery messages.
+// a follower pauses its quorum. A pass reads at most interestWalkReadSpan sequences under one hold
+// of the store's read lock, and checks the apply loop again before each read. 2,048 sequences are
+// a few blocks for messages of a few KiB, so one read loads only a few blocks however far apart the
+// messages the walk needs are.
 const (
-	interestWalkMaxApplyLag     = 10_000
-	interestWalkApplyCheckEvery = 1024
+	interestWalkMaxApplyLag = 10_000
+	interestWalkReadSpan    = 2048
 )
 
 // testInterestWalkMaxApplyLag, when a test stores a value in it, replaces interestWalkMaxApplyLag.
 var testInterestWalkMaxApplyLag atomic.Uint64
 
+// testInterestWalkReadSpan, when a test stores a value in it, replaces interestWalkReadSpan.
+var testInterestWalkReadSpan atomic.Uint64
+
+// interestWalkSpan is the number of sequences one store read of an interest walk covers.
+func interestWalkSpan() uint64 {
+	if v := testInterestWalkReadSpan.Load(); v > 0 {
+		return v
+	}
+	return interestWalkReadSpan
+}
+
 // testInterestWalkApplyLags, when a test stores a function in it, decides interestWalkApplyLags.
 var testInterestWalkApplyLags atomic.Pointer[func(mset *stream) bool]
 
-// interestWalkApplyLags reports whether more than interestWalkMaxApplyLag entries of the stream's
-// log are not applied: its last index against its applied index, which counts a follower's entries
-// held while its applies are paused too. A stream with no raft node applies as it stores.
-func (mset *stream) interestWalkApplyLags() bool {
+// interestWalkApplyLags reports whether more than interestWalkMaxApplyLag entries of the log of n,
+// the stream's raft node, are not applied: its last index against its applied index, which counts a
+// follower's entries held while its applies are paused too. A stream with no raft node applies as
+// it stores. The caller reads n with mset.raftNode(), which waits for the stream's lock, once per
+// pass, not once per read.
+func (mset *stream) interestWalkApplyLags(n RaftNode) bool {
 	if hook := testInterestWalkApplyLags.Load(); hook != nil {
 		return (*hook)(mset)
 	}
-	n := mset.raftNode()
 	if n == nil {
 		return false
 	}
@@ -9345,12 +9360,16 @@ func interestFloorsReset(gens map[*consumer]uint64) bool {
 // the stored messages for all of them. Each consumer's own walk reads the blocks that hold its
 // messages, and with many consumers a block has left the cache before the next walk reaches it, so
 // the walks read the stream once for each consumer. It returns the consumers whose ack floor is
-// past the stream's last sequence. It stops early when the stream stops. With yield set, it ends
-// early when the stream's apply loop lags (interestWalkApplyLags), checked every
-// interestWalkApplyCheckEvery messages it reads, and reports so: an ended pass finishes no check
-// floor.
+// past the stream's last sequence. It stops early when the stream stops. It reads the store in
+// spans of interestWalkSpan sequences, releasing the store's lock between them. With yield set, it
+// ends early when the stream's apply loop lags (interestWalkApplyLags), checked before each read,
+// and reports so: an ended pass finishes no check floor.
 func (mset *stream) checkInterestFloors(ss *StreamState, yield bool) (ahead []*consumer, ended bool) {
 	store := mset.Store()
+	var n RaftNode
+	if yield {
+		n = mset.raftNode()
+	}
 	var floors []*interestFloor
 	byConsumer := make(map[*consumer]*interestFloor)
 	// The pass covers each consumer's walk: from the lowest first sequence to the highest
@@ -9380,24 +9399,23 @@ func (mset *stream) checkInterestFloors(ss *StreamState, yield bool) (ahead []*c
 		}
 	}
 
+	// A nil sublist reads every message, for a consumer without filters.
+	sl := union
+	if all {
+		sl = nil
+	}
 	var smv StoreMsg
 	var matched []*interestFloor
 	reachedEnd := false
-	for seq, read := lo, 0; seq <= hi; seq++ {
+	for seq := lo; seq <= hi; seq++ {
 		if mset.closed.Load() {
 			return ahead, false
 		}
-		if read++; yield && read%interestWalkApplyCheckEvery == 0 && mset.interestWalkApplyLags() {
+		if yield && mset.interestWalkApplyLags(n) {
 			return ahead, true
 		}
-		var sm *StoreMsg
-		var nseq uint64
-		var err error
-		if all {
-			sm, nseq, err = store.LoadNextMsg(fwcs, true, seq, &smv)
-		} else {
-			sm, nseq, err = store.LoadNextMsgMulti(union, seq, &smv)
-		}
+		stop := min(hi, seq+interestWalkSpan()-1)
+		sm, nseq, err := store.LoadNextMsgMultiUpTo(sl, seq, stop, &smv)
 		if nseq > seq {
 			seq = nseq
 		}

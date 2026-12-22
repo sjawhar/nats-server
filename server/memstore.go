@@ -1977,6 +1977,11 @@ func (ms *memStore) loadLastLocked(subject string, smp *StoreMsg) (*StoreMsg, er
 
 // LoadNextMsgMulti will find the next message matching any entry in the sublist.
 func (ms *memStore) LoadNextMsgMulti(sl *gsl.SimpleSublist, start uint64, smp *StoreMsg) (sm *StoreMsg, skip uint64, err error) {
+	return ms.LoadNextMsgMultiUpTo(sl, start, math.MaxUint64, smp)
+}
+
+// LoadNextMsgMultiUpTo is LoadNextMsgMulti limited to sequences up to stop.
+func (ms *memStore) LoadNextMsgMultiUpTo(sl *gsl.SimpleSublist, start, stop uint64, smp *StoreMsg) (sm *StoreMsg, skip uint64, err error) {
 	// TODO(dlc) - for now simple linear walk to get started.
 	ms.mu.RLock()
 	defer ms.mu.RUnlock()
@@ -1991,7 +1996,9 @@ func (ms *memStore) LoadNextMsgMulti(sl *gsl.SimpleSublist, start uint64, smp *S
 	}
 
 	// Initial setup.
-	fseq, lseq := start, ms.state.LastSeq
+	stop = max(stop, start)
+	all := sl == nil || sl.MatchesFullWildcard()
+	fseq, lseq := start, min(stop, ms.state.LastSeq)
 
 	for nseq := fseq; nseq <= lseq; nseq++ {
 		sm := ms.msgs[nseq]
@@ -2004,7 +2011,7 @@ func (ms *memStore) LoadNextMsgMulti(sl *gsl.SimpleSublist, start uint64, smp *S
 			}
 			continue
 		}
-		if sl.HasInterest(sm.subj) {
+		if all || sl.HasInterest(sm.subj) {
 			if smp == nil {
 				smp = new(StoreMsg)
 			}
@@ -2012,7 +2019,10 @@ func (ms *memStore) LoadNextMsgMulti(sl *gsl.SimpleSublist, start uint64, smp *S
 			return smp, nseq, nil
 		}
 	}
-	return nil, ms.state.LastSeq, ErrStoreEOF
+	if stop >= ms.state.LastSeq {
+		return nil, ms.state.LastSeq, ErrStoreEOF
+	}
+	return nil, stop, ErrStoreMsgNotFound
 }
 
 // LoadNextMsg will find the next message matching the filter subject starting at the start sequence.

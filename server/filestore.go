@@ -3914,6 +3914,24 @@ func (fs *fileStore) numFilteredPendingNoLast(filter string, ss *SimpleState) er
 	return fs.numFilteredPendingWithLast(filter, false, ss)
 }
 
+// numFilteredTotalLocked is the number of messages matching a filter subject, from psim alone, as
+// numFilteredPendingWithLast totals them. Unlike that, it finds no first sequence, so it reads no
+// block.
+// Read lock should be held.
+func (fs *fileStore) numFilteredTotalLocked(filter string) (total uint64) {
+	if filter == _EMPTY_ || filter == fwcs {
+		return fs.state.Msgs
+	}
+	if subjectHasWildcard(filter) {
+		fs.psim.Match(stringToBytes(filter), func(_ []byte, psi *psi) {
+			total += psi.total
+		})
+	} else if psi, ok := fs.psim.Find(stringToBytes(filter)); ok {
+		total = psi.total
+	}
+	return total
+}
+
 // Optimized way for getting all num pending matching a filter subject.
 // Optionally look up last sequence. Sometimes do not need last and this avoids cost.
 // Read lock should be held.
@@ -10123,13 +10141,46 @@ func (fs *fileStore) LoadNextMsgMulti(sl *gsl.SimpleSublist, start uint64, smp *
 	}
 	fs.mu.RLock()
 	defer fs.mu.RUnlock()
+	return fs.loadNextMsgMultiLocked(sl, start, math.MaxUint64, smp)
+}
 
+// LoadNextMsgMultiUpTo is LoadNextMsgMulti limited to sequences up to stop.
+func (fs *fileStore) LoadNextMsgMultiUpTo(sl *gsl.SimpleSublist, start, stop uint64, smp *StoreMsg) (sm *StoreMsg, skip uint64, err error) {
+	if fs.isClosed() {
+		return nil, 0, ErrStoreClosed
+	}
+	fs.mu.RLock()
+	defer fs.mu.RUnlock()
+	if sl == nil || sl.MatchesFullWildcard() {
+		return fs.loadNextMsgLocked(_EMPTY_, false, start, stop, smp)
+	}
+	if filter, ok := sl.MatchesSingleFilter(); ok {
+		return fs.loadNextMsgLocked(filter, subjectHasWildcard(filter), start, stop, smp)
+	}
+	return fs.loadNextMsgMultiLocked(sl, start, stop, smp)
+}
+
+// boundedMissLocked is the answer of a read up to stop that found no match: the end of the stream
+// when stop reaches the last sequence, else not found, with stop as the skip.
+// Read lock should be held.
+func (fs *fileStore) boundedMissLocked(stop uint64) (*StoreMsg, uint64, error) {
+	if stop >= fs.state.LastSeq {
+		return nil, fs.state.LastSeq, ErrStoreEOF
+	}
+	return nil, stop, ErrStoreMsgNotFound
+}
+
+// loadNextMsgMultiLocked finds the first message from start up to stop that matches any entry in
+// the sublist. A block whose first sequence is past stop is not read.
+// Read lock should be held.
+func (fs *fileStore) loadNextMsgMultiLocked(sl *gsl.SimpleSublist, start, stop uint64, smp *StoreMsg) (*StoreMsg, uint64, error) {
 	if fs.state.Msgs == 0 || start > fs.state.LastSeq {
 		return nil, fs.state.LastSeq, ErrStoreEOF
 	}
 	if start < fs.state.FirstSeq {
 		start = fs.state.FirstSeq
 	}
+	stop = max(stop, start)
 
 	// If start is less than or equal to beginning of our stream, meaning our first call,
 	// let's check the psim to see if we can skip ahead.
@@ -10156,13 +10207,23 @@ func (fs *fileStore) LoadNextMsgMulti(sl *gsl.SimpleSublist, start uint64, smp *
 			}
 		}
 	}
+	// The psim skip can move start past stop.
+	if start > stop {
+		return fs.boundedMissLocked(stop)
+	}
 
 	if bi, _ := fs.selectMsgBlockWithIndex(start); bi >= 0 {
 		for i := bi; i < len(fs.blks); i++ {
 			mb := fs.blks[i]
+			if atomic.LoadUint64(&mb.first.seq) > stop {
+				break
+			}
 			if sm, expireOk, err := mb.firstMatchingMulti(sl, start, smp); err == nil {
 				if expireOk {
 					mb.tryForceExpireCache()
+				}
+				if sm.seq > stop {
+					break
 				}
 				return sm, sm.seq, nil
 			} else if err != ErrStoreMsgNotFound {
@@ -10194,8 +10255,7 @@ func (fs *fileStore) LoadNextMsgMulti(sl *gsl.SimpleSublist, start uint64, smp *
 		}
 	}
 
-	return nil, fs.state.LastSeq, ErrStoreEOF
-
+	return fs.boundedMissLocked(stop)
 }
 
 func (fs *fileStore) LoadNextMsg(filter string, wc bool, start uint64, sm *StoreMsg) (*StoreMsg, uint64, error) {
@@ -10205,37 +10265,57 @@ func (fs *fileStore) LoadNextMsg(filter string, wc bool, start uint64, sm *Store
 
 	fs.mu.RLock()
 	defer fs.mu.RUnlock()
+	return fs.loadNextMsgLocked(filter, wc, start, math.MaxUint64, sm)
+}
 
+// loadNextMsgLocked finds the first message from start up to stop that matches the filter. A block
+// whose first sequence is past stop is not read.
+// Read lock should be held.
+func (fs *fileStore) loadNextMsgLocked(filter string, wc bool, start, stop uint64, sm *StoreMsg) (*StoreMsg, uint64, error) {
 	if fs.state.Msgs == 0 || start > fs.state.LastSeq {
 		return nil, fs.state.LastSeq, ErrStoreEOF
 	}
 	if start < fs.state.FirstSeq {
 		start = fs.state.FirstSeq
 	}
+	stop = max(stop, start)
 
 	// If start is less than or equal to beginning of our stream, meaning our first call,
 	// let's check the psim to see if we can skip ahead.
 	if start <= fs.state.FirstSeq {
-		var ss SimpleState
-		if err := fs.numFilteredPendingNoLast(filter, &ss); err != nil {
-			return nil, 0, err
-		}
-		// Nothing available.
-		if ss.Msgs == 0 {
+		if stop >= fs.state.LastSeq {
+			var ss SimpleState
+			if err := fs.numFilteredPendingNoLast(filter, &ss); err != nil {
+				return nil, 0, err
+			}
+			// Nothing available.
+			if ss.Msgs == 0 {
+				return nil, fs.state.LastSeq, ErrStoreEOF
+			}
+			// We can skip ahead.
+			if ss.First > start {
+				start = ss.First
+			}
+		} else if fs.numFilteredTotalLocked(filter) == 0 {
+			// A read up to stop only tests whether anything matches. Finding the first match can
+			// read every block up to it when psim's first block for the filter is stale, which
+			// removals leave it.
 			return nil, fs.state.LastSeq, ErrStoreEOF
-		}
-		// We can skip ahead.
-		if ss.First > start {
-			start = ss.First
 		}
 	}
 
 	if bi, _ := fs.selectMsgBlockWithIndex(start); bi >= 0 {
 		for i := bi; i < len(fs.blks); i++ {
 			mb := fs.blks[i]
+			if atomic.LoadUint64(&mb.first.seq) > stop {
+				break
+			}
 			if sm, expireOk, err := mb.firstMatching(filter, wc, start, sm); err == nil {
 				if expireOk {
 					mb.tryForceExpireCache()
+				}
+				if sm.seq > stop {
+					break
 				}
 				return sm, sm.seq, nil
 			} else if err != ErrStoreMsgNotFound {
@@ -10269,7 +10349,7 @@ func (fs *fileStore) LoadNextMsg(filter string, wc bool, start uint64, sm *Store
 		}
 	}
 
-	return nil, fs.state.LastSeq, ErrStoreEOF
+	return fs.boundedMissLocked(stop)
 }
 
 // Find the previous matching message.

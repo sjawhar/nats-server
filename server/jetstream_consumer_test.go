@@ -15805,7 +15805,7 @@ func walkInterestOnce(t *testing.T, mset *stream) {
 // An interest walk that a backlog in the stream's apply loop ends partway checked only part of the
 // stream: it raises no consumer's check floor, compacts nothing, and leaves its request queued.
 func TestJetStreamInterestWalkEndedByApplyBacklogDoesNotCompact(t *testing.T) {
-	const numMsgs = 5 * interestWalkApplyCheckEvery
+	const numMsgs = 5 * interestWalkReadSpan
 	for _, storage := range []StorageType{FileStorage, MemoryStorage} {
 		t.Run(storage.String(), func(t *testing.T) {
 			s := RunBasicJetStreamServer(t)
@@ -15846,7 +15846,7 @@ func TestJetStreamInterestWalkEndedByApplyBacklogDoesNotCompact(t *testing.T) {
 // The pass made for the request that an ended pass left queued checks the whole stream: it removes
 // every message that lost its interest and none that a consumer still needs.
 func TestJetStreamInterestWalkAfterAnEndedPassRemovesEveryMessageWithoutInterest(t *testing.T) {
-	const numMsgs, bAcked = 5 * interestWalkApplyCheckEvery, 5 * interestWalkApplyCheckEvery / 2
+	const numMsgs, bAcked = 5 * interestWalkReadSpan, 5 * interestWalkReadSpan / 2
 	for _, storage := range []StorageType{FileStorage, MemoryStorage} {
 		t.Run(storage.String(), func(t *testing.T) {
 			s := RunBasicJetStreamServer(t)
