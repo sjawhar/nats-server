@@ -11256,6 +11256,88 @@ func (fs *fileStore) compact(seq uint64) (uint64, error) {
 	return purged, nil
 }
 
+// Overwrites the record of message seq, which fails to read, with an erased record of the same length,
+// in the block's file and cache, so that a rebuild of the block reads past it. The erased record takes
+// its sequence from its slot in the cache, not from the damaged record. Returns the record's length.
+// On an error the file and the cache are left as they were.
+// Lock should be held.
+func (mb *msgBlock) eraseRecord(seq uint64, allowCompress bool) (uint64, error) {
+	if mb.cache == nil {
+		return 0, errNoCache
+	}
+	var le = binary.LittleEndian
+	ri, srl, _, err := mb.slotInfo(int(seq - mb.cache.fseq))
+	if err != nil {
+		return 0, err
+	}
+	rl := le.Uint32(mb.cache.buf[ri:]) &^ hbit
+	if rl < emptyRecordLen || rl > srl {
+		return 0, fmt.Errorf("length %d of message %d's record doesn't fit its slot of %d", rl, seq, srl)
+	}
+	rec := mb.cache.buf[ri : ri+rl]
+	orig := bytes.Clone(rec)
+	clear(rec)
+	le.PutUint32(rec[0:], rl)
+	le.PutUint64(rec[4:], seq|ebit)
+	mb.hh.Reset()
+	mb.hh.Write(rec[4:20])
+	mb.hh.Write(rec[msgHdrSize : rl-checksumSize])
+	var hb [highwayhash.Size64]byte
+	copy(rec[rl-checksumSize:], mb.hh.Sum(hb[:0]))
+
+	// Writing the file encrypts the buffer in place, so pass a copy of the cache.
+	nbuf := append(getMsgBlockBuf(len(mb.cache.buf)), mb.cache.buf...)
+	defer recycleMsgBlockBuf(nbuf)
+	bek := mb.bek
+	if err := mb.atomicOverwriteFile(nbuf, allowCompress); err != nil {
+		mb.bek = bek
+		copy(rec, orig)
+		return 0, err
+	}
+	// The file now holds everything in the cache, including what was still pending.
+	mb.cache.wp = len(mb.cache.buf)
+	if last := len(mb.cache.buf); last >= checksumSize {
+		copy(mb.lchk[0:], mb.cache.buf[last-checksumSize:])
+	}
+	return uint64(rl), nil
+}
+
+// Rebuilds the per-subject totals from the blocks' records, checking that each one reads, so that
+// no subject is taken from a damaged record. If a block fails to load or a record fails to read,
+// the old totals are kept and the error is returned.
+// Lock should be held.
+func (fs *fileStore) rebuildPerSubjectTotalsFromReadableRecords() error {
+	psim, tsl := fs.psim, fs.tsl
+	fs.psim, fs.tsl = stree.NewSubjectTree[psi](), 0
+	for _, mb := range fs.blks {
+		mb.mu.Lock()
+		err := mb.generateReadablePerSubjectInfo()
+		mb.mu.Unlock()
+		if err == nil {
+			err = fs.populateGlobalPerSubjectInfo(mb)
+		}
+		if err != nil {
+			fs.psim, fs.tsl = psim, tsl
+			return err
+		}
+	}
+	return nil
+}
+
+// Rebuilds the block's per-subject state from records that read. Loading the block takes the
+// subjects without checking the records, so the state is built again from lookups, which do.
+// Lock should be held.
+func (mb *msgBlock) generateReadablePerSubjectInfo() error {
+	if mb.cacheNotLoaded() {
+		if err := mb.loadMsgsWithLock(); err != nil {
+			return err
+		}
+		defer mb.finishedWithCache()
+	}
+	mb.fss = nil
+	return mb.generatePerSubjectInfo()
+}
+
 // Lock must be held.
 func (fs *fileStore) compactLocked(seq uint64) (purged, bytes uint64, err error) {
 	// Always return previous write errors.
@@ -11303,6 +11385,9 @@ func (fs *fileStore) compactLocked(seq uint64) (purged, bytes uint64, err error)
 	var smv StoreMsg
 	var tombs []msgId
 	var isEmpty bool
+	// Messages removed whose records failed to read, and their total length.
+	var lost []uint64
+	var lsz uint64
 
 	smb.mu.Lock()
 	if atomic.LoadUint64(&smb.first.seq) == seq {
@@ -11349,7 +11434,32 @@ func (fs *fileStore) compactLocked(seq uint64) (purged, bytes uint64, err error)
 			}
 			fs.removePerSubject(sm.subj, 1)
 			tombs = append(tombs, msgId{sm.seq, sm.ts})
+		} else if err != nil && err != errPartialCache && err != errNoCache && smb.cache != nil {
+			// The record fails to read. The message is removed only once its record is erased in
+			// the block's file, so that a rebuild of the block reads past it, and without using its
+			// subject, headers or timestamp. If it can't be erased, compact only up to it.
+			sz, err := smb.eraseRecord(mseq, smb != fs.lmb)
+			if err != nil {
+				fs.warn("Could not erase message %d that failed to read in %q, compacting up to it: %v", mseq, smb.mfn, err)
+				seq = mseq
+				break
+			}
+			if smb.msgs > 0 {
+				smb.msgs--
+				sz = min(sz, smb.bytes)
+				smb.bytes -= sz
+				bytes += sz
+				purged++
+			}
+			lost = append(lost, mseq)
+			lsz += sz
 		}
+	}
+	if len(lost) > 0 {
+		fs.warn("Removed messages %v that failed to read from %q", lost, smb.mfn)
+		fs.addLostData(&LostStreamData{Msgs: lost, Bytes: lsz})
+		// The block's per-subject state may count them under a damaged subject.
+		smb.fss = nil
 	}
 
 	// Check if empty after processing, could happen if tail of messages are all deleted.
@@ -11485,6 +11595,14 @@ SKIP:
 	if isEmpty {
 		if err = fs.selectNextFirst(); err != nil {
 			return purged, bytes, err
+		}
+	}
+
+	// The subjects of removed messages that failed to read are unknown, so rebuild the subject
+	// totals from the records left that read. Keep the old ones if that fails.
+	if len(lost) > 0 && !fs.noTrackSubjects() {
+		if err := fs.rebuildPerSubjectTotalsFromReadableRecords(); err != nil {
+			fs.warn("Could not rebuild subject totals after removing messages that failed to read: %v", err)
 		}
 	}
 
