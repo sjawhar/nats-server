@@ -36,6 +36,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"runtime/debug"
 	"slices"
 	"strconv"
 	"strings"
@@ -12610,15 +12611,15 @@ func TestFileStoreFirstMatchingMultiExpiry(t *testing.T) {
 		sl := gsl.NewSublist[struct{}]()
 		sl.Insert("foo.foo", struct{}{})
 
-		_, didLoad, err := mb.firstMatchingMulti(sl, 1, math.MaxUint64, nil)
+		_, didLoad, err := mb.firstMatchingMulti(sl, 1, math.MaxUint64, nil, nil)
 		require_NoError(t, err)
 		require_False(t, didLoad)
 
-		_, didLoad, err = mb.firstMatchingMulti(sl, 2, math.MaxUint64, nil)
+		_, didLoad, err = mb.firstMatchingMulti(sl, 2, math.MaxUint64, nil, nil)
 		require_NoError(t, err)
 		require_False(t, didLoad)
 
-		_, didLoad, err = mb.firstMatchingMulti(sl, 3, math.MaxUint64, nil)
+		_, didLoad, err = mb.firstMatchingMulti(sl, 3, math.MaxUint64, nil, nil)
 		require_NoError(t, err)
 		require_True(t, didLoad) // last message, should expire
 	})
@@ -16414,7 +16415,7 @@ func TestFileStoreLoadNextMsgMultiUpToSkipLoadsNoBlock(t *testing.T) {
 	require_NoError(t, sl.Insert("rare", struct{}{}))
 	var smv StoreMsg
 	before := fs.cacheLoads()
-	_, seq, err := fs.LoadNextMsgMultiUpTo(sl, 2, 71, &smv)
+	_, seq, err := fs.LoadNextMsgMultiUpTo(sl, 2, 71, nil, &smv)
 	loads, bound := fs.cacheLoads()-before, fileStoreBlocksTo(fs, 71)
 	if loads > bound {
 		t.Errorf("the read up to 71 loaded %d blocks, want at most %d", loads, bound)
@@ -16422,10 +16423,612 @@ func TestFileStoreLoadNextMsgMultiUpToSkipLoadsNoBlock(t *testing.T) {
 	require_Error(t, err, ErrStoreMsgNotFound)
 	require_Equal(t, seq, 71)
 
-	sm, seq, err := fs.LoadNextMsgMultiUpTo(sl, 2, 7002, &smv)
+	sm, seq, err := fs.LoadNextMsgMultiUpTo(sl, 2, 7002, nil, &smv)
 	require_NoError(t, err)
 	require_Equal(t, seq, 7002)
 	require_Equal(t, sm.subj, "rare")
+}
+
+// A probe of the subject index reports the stored subjects a sublist matches, each with the first
+// sequence of the first block holding it, and loads no block. A sublist with a wildcard visits every
+// subject under the wildcard, matching or not, so the probe does not run when the index is too large;
+// a literal sublist is looked up whatever the index's size; and every subject matches a nil or a
+// full-wildcard sublist, so the probe does not run for one.
+func TestFileStoreProbeFirstSeqs(t *testing.T) {
+	fs, err := newFileStore(
+		FileStoreConfig{StoreDir: t.TempDir(), BlockSize: 1024},
+		StreamConfig{Name: "zzz", Subjects: []string{"a.*.*"}, Storage: FileStorage})
+	require_NoError(t, err)
+	defer fs.Stop()
+
+	// 2,000 subjects the sublist does not match, and after each 200 of them one that it does.
+	want := make(map[string]uint64)
+	for i := range 2000 {
+		_, _, err = fs.StoreMsg(fmt.Sprintf("a.%d.c", i), nil, nil, 0)
+		require_NoError(t, err)
+		if i%200 == 199 {
+			subj := fmt.Sprintf("a.%d.b", i/200)
+			seq, _, err := fs.StoreMsg(subj, nil, nil, 0)
+			require_NoError(t, err)
+			fs.mu.RLock()
+			want[subj] = atomic.LoadUint64(&fs.selectMsgBlock(seq).first.seq)
+			fs.mu.RUnlock()
+		}
+	}
+	fileStoreDropCaches(fs)
+	sublist := func(subjects ...string) *gsl.SimpleSublist {
+		sl := gsl.NewSublist[struct{}]()
+		for _, subj := range subjects {
+			require_NoError(t, sl.Insert(subj, struct{}{}))
+		}
+		return sl
+	}
+
+	before := fs.cacheLoads()
+	res, ok := fs.ProbeFirstSeqs(sublist("a.*.b"), nil)
+	require_True(t, ok)
+	require_Equal(t, fs.cacheLoads(), before)
+	require_Len(t, len(res), len(want))
+	for _, r := range res {
+		seq, found := want[r.Subject]
+		require_True(t, found)
+		require_Equal(t, r.Seq, seq)
+	}
+	// The index is small enough to walk, so only the sublist keeps the probe from running.
+	for _, sl := range []*gsl.SimpleSublist{nil, sublist(">")} {
+		res, ok = fs.ProbeFirstSeqs(sl, nil)
+		require_False(t, ok)
+		require_Len(t, len(res), 0)
+	}
+
+	hundred := 100
+	testInterestProbeMaxSubjects.Store(&hundred)
+	defer testInterestProbeMaxSubjects.Store(nil)
+	res, ok = fs.ProbeFirstSeqs(sublist("a.*.b"), nil)
+	require_False(t, ok)
+	require_Len(t, len(res), 0)
+	res, ok = fs.ProbeFirstSeqs(sublist("a.0.b", "a.0.x"), nil)
+	require_True(t, ok)
+	require_Len(t, len(res), 1)
+	require_Equal(t, res[0].Subject, "a.0.b")
+	require_Equal(t, res[0].Seq, want["a.0.b"])
+}
+
+// A read that may return a batch of N matches returns them in sequence order under one hold, and a
+// full batch proves only up to its last match: it examined nothing above it, so it answers that
+// sequence, not its span stop. A batch that ends short of N proves what a read of one match proves,
+// its span stop. The same holds for both stores.
+func TestStoreLoadNextMsgMultiUpToBatch(t *testing.T) {
+	const batch = 4
+	testAllStoreAllPermutations(
+		t, false,
+		StreamConfig{Name: "zzz", Subjects: []string{"a.*", "b.*"}},
+		func(t *testing.T, fs StreamStore) {
+			// 20 messages the sublist matches, every other sequence, then 20 it does not.
+			var want []uint64
+			for i := range 20 {
+				_, _, err := fs.StoreMsg(fmt.Sprintf("b.%d", i), nil, nil, 0)
+				require_NoError(t, err)
+				seq, _, err := fs.StoreMsg(fmt.Sprintf("a.%d", i), nil, nil, 0)
+				require_NoError(t, err)
+				want = append(want, seq)
+			}
+			for i := range 20 {
+				_, _, err := fs.StoreMsg(fmt.Sprintf("b.x%d", i), nil, nil, 0)
+				require_NoError(t, err)
+			}
+			var state StreamState
+			fs.FastState(&state)
+			sl := gsl.NewSublist[struct{}]()
+			require_NoError(t, sl.Insert("a.*", struct{}{}))
+			var smv StoreMsg
+
+			// A full batch: four matches, and the proof stops at the fourth.
+			rb := BoundedRead{MaxBatch: batch}
+			sm, seq, err := fs.LoadNextMsgMultiUpTo(sl, 1, state.LastSeq, &rb, &smv)
+			require_NoError(t, err)
+			require_Len(t, len(rb.Batch), batch)
+			for i, m := range rb.Batch {
+				require_Equal(t, m.Seq, want[i])
+				require_Equal(t, m.Subject, fmt.Sprintf("a.%d", i))
+			}
+			require_Equal(t, seq, want[batch-1])
+			require_Equal(t, sm.seq, want[batch-1])
+
+			// Reading on from the last match returns the next four.
+			rb = BoundedRead{MaxBatch: batch, Batch: rb.Batch}
+			_, seq, err = fs.LoadNextMsgMultiUpTo(sl, want[batch-1]+1, state.LastSeq, &rb, &smv)
+			require_NoError(t, err)
+			require_Len(t, len(rb.Batch), batch)
+			require_Equal(t, rb.Batch[0].Seq, want[batch])
+			require_Equal(t, seq, want[2*batch-1])
+
+			// A short batch: three matches up to a stop below the fourth, and the proof is the stop.
+			rb = BoundedRead{MaxBatch: batch, Batch: rb.Batch}
+			_, seq, err = fs.LoadNextMsgMultiUpTo(sl, 1, want[3]-1, &rb, &smv)
+			require_Error(t, err, ErrStoreMsgNotFound)
+			require_Len(t, len(rb.Batch), 3)
+			require_Equal(t, seq, want[3]-1)
+
+			// A short batch to the end of the stream answers the end, with the matches it found.
+			rb = BoundedRead{MaxBatch: batch, Batch: rb.Batch}
+			_, seq, err = fs.LoadNextMsgMultiUpTo(sl, want[len(want)-2], state.LastSeq, &rb, &smv)
+			require_Error(t, err, ErrStoreEOF)
+			require_Len(t, len(rb.Batch), 2)
+			require_Equal(t, seq, state.LastSeq)
+
+			// Without a batch the read returns one match, as before.
+			rb = BoundedRead{Batch: rb.Batch}
+			sm, seq, err = fs.LoadNextMsgMultiUpTo(sl, 1, state.LastSeq, &rb, &smv)
+			require_NoError(t, err)
+			require_Len(t, len(rb.Batch), 0)
+			require_Equal(t, seq, want[0])
+			require_Equal(t, sm.seq, want[0])
+		},
+	)
+}
+
+// A resident read revives no weakly held cache and reads no block in under the store's lock: a
+// revival can wait for a garbage collection's mark phase to end. A block whose cache is held only
+// weakly, though alive, ends the read before it, as a spent cold-block budget does. WarmBlockFor
+// revives it holding no store lock, and the read then reads the block, with nothing read in.
+func TestFileStoreLoadNextMsgMultiUpToResidentRevivesNoCache(t *testing.T) {
+	fs, err := newFileStore(
+		FileStoreConfig{StoreDir: t.TempDir(), BlockSize: 1024},
+		StreamConfig{Name: "zzz", Subjects: []string{"a.*", "b.*"}, Storage: FileStorage})
+	require_NoError(t, err)
+	defer fs.Stop()
+	payload := make([]byte, 100)
+	for i := range 40 {
+		_, _, err = fs.StoreMsg(fmt.Sprintf("a.%d", i), nil, payload, 0)
+		require_NoError(t, err)
+	}
+	require_NoError(t, fs.FlushAllPending())
+	fs.mu.RLock()
+	require_True(t, len(fs.blks) > 3)
+	mb := fs.blks[1]
+	fs.mu.RUnlock()
+	// The block's messages and subject index are in memory, its cache held only weakly: a reader let
+	// it go, and the test keeps it alive.
+	mb.mu.Lock()
+	require_NoError(t, mb.loadMsgsWithLock())
+	require_NoError(t, mb.ensurePerSubjectInfoLoaded())
+	keep := mb.cache
+	mb.finishedWithCache()
+	require_True(t, mb.cache == nil)
+	first := atomic.LoadUint64(&mb.first.seq)
+	mb.mu.Unlock()
+
+	sl := gsl.NewSublist[struct{}]()
+	require_NoError(t, sl.Insert("a.*", struct{}{}))
+	var smv StoreMsg
+	before := fs.cacheLoads()
+	rb := BoundedRead{MaxCold: 1, Resident: true}
+	_, seq, err := fs.LoadNextMsgMultiUpTo(sl, first, first+100, &rb, &smv)
+	require_Error(t, err, ErrStoreMsgNotFound)
+	require_Equal(t, seq, first-1)
+	require_Equal(t, fs.cacheLoads(), before)
+
+	require_NoError(t, fs.WarmBlockFor(first, &rb))
+	sm, seq, err := fs.LoadNextMsgMultiUpTo(sl, first, first+100, &rb, &smv)
+	require_NoError(t, err)
+	require_Equal(t, seq, first)
+	require_Equal(t, sm.seq, first)
+	require_Equal(t, fs.cacheLoads(), before)
+	runtime.KeepAlive(keep)
+}
+
+// A resident read waits for no block's lock while it holds the store's lock: a block another holder
+// has locked ends the read before it, as a spent cold-block budget does. The skip is the block's
+// first sequence less one, never below the read's start, and the answer is a miss, never the end of
+// the stream, so the read proves nothing at or past the busy block. Here the test holds the lock of
+// the block the read starts in, then the lock of the stream's last block, which holds the only
+// messages the read matches (the F1 case: a busy block at the end of the stream).
+func TestFileStoreLoadNextMsgMultiUpToResidentWaitsForNoBlockLock(t *testing.T) {
+	fs, err := newFileStore(
+		FileStoreConfig{StoreDir: t.TempDir(), BlockSize: 1024},
+		StreamConfig{Name: "zzz", Subjects: []string{"a.*", "b.*"}, Storage: FileStorage})
+	require_NoError(t, err)
+	defer fs.Stop()
+	payload := make([]byte, 100)
+	for i := range 40 {
+		_, _, err = fs.StoreMsg(fmt.Sprintf("a.%d", i), nil, payload, 0)
+		require_NoError(t, err)
+	}
+	_, _, err = fs.StoreMsg("b.1", nil, payload, 0)
+	require_NoError(t, err)
+	require_NoError(t, fs.FlushAllPending())
+	var state StreamState
+	fs.FastState(&state)
+	fs.mu.RLock()
+	require_True(t, len(fs.blks) > 3)
+	mid, last := fs.blks[1], fs.blks[len(fs.blks)-1]
+	before := fs.blks[len(fs.blks)-2]
+	fs.mu.RUnlock()
+	midFirst := atomic.LoadUint64(&mid.first.seq)
+	lastFirst := atomic.LoadUint64(&last.first.seq)
+	beforeFirst := atomic.LoadUint64(&before.first.seq)
+	require_True(t, lastFirst > beforeFirst)
+
+	// read reads resident while the test holds busy's lock, and fails if the read waits for it.
+	read := func(sl *gsl.SimpleSublist, busy *msgBlock, start, stop uint64) (*StoreMsg, uint64, *BoundedRead, error) {
+		t.Helper()
+		rb := &BoundedRead{MaxCold: 1, Resident: true}
+		require_NoError(t, fs.WarmBlockFor(start, rb))
+		busy.mu.Lock()
+		release := sync.OnceFunc(busy.mu.Unlock)
+		defer release()
+		type result struct {
+			sm   *StoreMsg
+			skip uint64
+			err  error
+		}
+		done := make(chan result, 1)
+		go func() {
+			var smv StoreMsg
+			sm, skip, err := fs.LoadNextMsgMultiUpTo(sl, start, stop, rb, &smv)
+			done <- result{sm, skip, err}
+		}()
+		select {
+		case r := <-done:
+			return r.sm, r.skip, rb, r.err
+		case <-time.After(time.Second):
+			release()
+			<-done
+			t.Fatalf("the read waited for the lock of the block from %d", atomic.LoadUint64(&busy.first.seq))
+		}
+		return nil, 0, nil, nil
+	}
+	all := gsl.NewSublist[struct{}]()
+	require_NoError(t, all.Insert("a.*", struct{}{}))
+	bs := gsl.NewSublist[struct{}]()
+	require_NoError(t, bs.Insert("b.*", struct{}{}))
+
+	// The block the read starts in, from its first sequence and from inside it.
+	_, skip, rb, err := read(all, mid, midFirst, midFirst+100)
+	require_Error(t, err, ErrStoreMsgNotFound)
+	require_Equal(t, skip, midFirst-1)
+	require_True(t, rb.Busy)
+	_, skip, rb, err = read(all, mid, midFirst+1, midFirst+100)
+	require_Error(t, err, ErrStoreMsgNotFound)
+	require_Equal(t, skip, midFirst)
+	require_True(t, rb.Busy)
+
+	// F1: the busy block is the stream's last, holding the only match; the read reads the block
+	// before it, then misses before the last block, with no answer of the end of the stream.
+	_, skip, rb, err = read(bs, last, beforeFirst, state.LastSeq)
+	require_Error(t, err, ErrStoreMsgNotFound)
+	require_Equal(t, skip, lastFirst-1)
+	require_True(t, rb.Busy)
+
+	// The block's lock free, the next read reads it.
+	rb = &BoundedRead{MaxCold: 1, Resident: true}
+	require_NoError(t, fs.WarmBlockFor(lastFirst, rb))
+	var smv StoreMsg
+	sm, skip, err := fs.LoadNextMsgMultiUpTo(bs, lastFirst, state.LastSeq, rb, &smv)
+	require_NoError(t, err)
+	require_Equal(t, sm.subj, "b.1")
+	require_Equal(t, skip, state.LastSeq)
+	require_False(t, rb.Busy)
+}
+
+// A batch read of resident blocks allocates nothing under the store's lock when its batch and its
+// subjects' room are reserved before it: it copies each match's subject into the reserved room, not
+// its body, and clones nothing. The same holds for both stores. The reads start past the stream's
+// first sequence, as all of a pass's reads but its first do: a read from the head first walks the
+// subject index to skip ahead, and that walk (stree.IntersectGSL, stock code) allocates its prefix
+// buffer once a read.
+func TestStoreLoadNextMsgMultiUpToBatchAllocatesNothing(t *testing.T) {
+	const batch = 64
+	testAllStoreAllPermutations(
+		t, false,
+		StreamConfig{Name: "zzz", Subjects: []string{"a.*"}},
+		func(t *testing.T, fs StreamStore) {
+			payload := make([]byte, 100)
+			for i := range batch * 2 {
+				_, _, err := fs.StoreMsg(fmt.Sprintf("a.%d", i), nil, payload, 0)
+				require_NoError(t, err)
+			}
+			sl := gsl.NewSublist[struct{}]()
+			require_NoError(t, sl.Insert("a.*", struct{}{}))
+			var smv StoreMsg
+			rb := BoundedRead{
+				MaxCold:  1,
+				Resident: true,
+				MaxBatch: batch,
+				Batch:    make([]SubjectSeq, 0, batch),
+				Subjects: make([]byte, 0, batch*256),
+			}
+			require_NoError(t, fs.WarmBlockFor(2, &rb))
+			var seq uint64
+			read := func() {
+				var err error
+				_, seq, err = fs.LoadNextMsgMultiUpTo(sl, 2, math.MaxUint64, &rb, &smv)
+				require_NoError(t, err)
+			}
+			read()
+			require_True(t, len(rb.Batch) > 1)
+			require_Equal(t, rb.Batch[0].Subject, "a.1")
+			require_Equal(t, seq, rb.Batch[len(rb.Batch)-1].Seq)
+			if allocs := testing.AllocsPerRun(20, read); allocs != 0 {
+				t.Fatalf("a batch read of %d matches allocated %.0f times, want 0", len(rb.Batch), allocs)
+			}
+		},
+	)
+}
+
+// A read up to a stop with a cold-block budget of 1 reads in one block from disk and stops before the
+// next block it would read in, with a miss whose skip is the last sequence before that block: it
+// examined everything up to there and nothing past it, so the answer is neither the read's stop nor
+// the end of the stream, also when the stop is the stream's last sequence. A cache revived from its
+// weak reference reads nothing from disk and costs no budget.
+func TestFileStoreLoadNextMsgMultiUpToStopsAfterOneColdBlock(t *testing.T) {
+	fs, err := newFileStore(
+		FileStoreConfig{StoreDir: t.TempDir(), BlockSize: 1024},
+		StreamConfig{Name: "zzz", Subjects: []string{"a.*", "b.*"}, Storage: FileStorage})
+	require_NoError(t, err)
+	defer fs.Stop()
+	for i := 0; fs.numMsgBlocks() < 21; i++ {
+		_, _, err = fs.StoreMsg(fmt.Sprintf("a.%d", i), nil, make([]byte, 100), 0)
+		require_NoError(t, err)
+	}
+	// The only message the sublist matches is the last one.
+	_, _, err = fs.StoreMsg("b.1", nil, nil, 0)
+	require_NoError(t, err)
+	require_NoError(t, fs.FlushAllPending())
+	var state StreamState
+	fs.FastState(&state)
+	fs.mu.RLock()
+	second := atomic.LoadUint64(&fs.blks[1].first.seq)
+	last := atomic.LoadUint64(&fs.blks[len(fs.blks)-1].first.seq)
+	fs.mu.RUnlock()
+	sl := gsl.NewSublist[struct{}]()
+	require_NoError(t, sl.Insert("b.*", struct{}{}))
+	var smv StoreMsg
+
+	// Up to the last sequence, from past the first so the read starts in the first block, the
+	// subject index sends the read from there to the last block, which it would read in second: a
+	// miss before it, not the end of the stream at the stop.
+	fileStoreDropCaches(fs)
+	before := fs.cacheLoads()
+	rb := BoundedRead{MaxCold: 1}
+	_, seq, err := fs.LoadNextMsgMultiUpTo(sl, 2, state.LastSeq, &rb, &smv)
+	require_Error(t, err, ErrStoreMsgNotFound)
+	require_Equal(t, seq, last-1)
+	require_Equal(t, fs.cacheLoads()-before, 1)
+	require_Equal(t, rb.Cold, 1)
+	require_True(t, rb.Held > 0)
+
+	// Short of the last sequence the read scans the blocks in turn: a miss before the second.
+	fileStoreDropCaches(fs)
+	before = fs.cacheLoads()
+	rb = BoundedRead{MaxCold: 1}
+	_, seq, err = fs.LoadNextMsgMultiUpTo(sl, 1, state.LastSeq-1, &rb, &smv)
+	require_Error(t, err, ErrStoreMsgNotFound)
+	require_Equal(t, seq, second-1)
+	require_Equal(t, fs.cacheLoads()-before, 1)
+	require_Equal(t, rb.Cold, 1)
+
+	// Control: without a budget the read reaches the match. The collector is off from here, so the
+	// caches the read leaves stay weakly held.
+	defer debug.SetGCPercent(debug.SetGCPercent(-1))
+	fileStoreDropCaches(fs)
+	sm, seq, err := fs.LoadNextMsgMultiUpTo(sl, 1, state.LastSeq, nil, &smv)
+	require_NoError(t, err)
+	require_Equal(t, seq, state.LastSeq)
+	require_Equal(t, sm.subj, "b.1")
+
+	// The budgeted read revives them, reads nothing from disk and reaches the match.
+	before = fs.cacheLoads()
+	rb = BoundedRead{MaxCold: 1}
+	sm, seq, err = fs.LoadNextMsgMultiUpTo(sl, 1, state.LastSeq, &rb, &smv)
+	require_NoError(t, err)
+	require_Equal(t, seq, state.LastSeq)
+	require_Equal(t, sm.subj, "b.1")
+	require_Equal(t, fs.cacheLoads()-before, 0)
+	require_Equal(t, rb.Cold, 0)
+
+	// The block holding the start is read in twice, for its per-subject state and for its
+	// messages, as when its cache goes between the two: it counts once, and the read is not refused
+	// in it, so it finds the message at its start rather than a miss below it.
+	fileStoreDropCaches(fs)
+	fs.mu.RLock()
+	first := fs.blks[0]
+	fs.mu.RUnlock()
+	var dropped atomic.Bool
+	drop := func(mb *msgBlock) {
+		if mb == first && dropped.CompareAndSwap(false, true) {
+			mb.clearCache()
+		}
+	}
+	testColdLoadHook.Store(&drop)
+	defer testColdLoadHook.Store(nil)
+	all := gsl.NewSublist[struct{}]()
+	require_NoError(t, all.Insert("a.*", struct{}{}))
+	before = fs.cacheLoads()
+	rb = BoundedRead{MaxCold: 1}
+	sm, seq, err = fs.LoadNextMsgMultiUpTo(all, 2, state.LastSeq-1, &rb, &smv)
+	require_NoError(t, err)
+	require_Equal(t, seq, 2)
+	require_Equal(t, sm.seq, 2)
+	require_True(t, dropped.Load())
+	require_Equal(t, fs.cacheLoads()-before, 2)
+	require_Equal(t, rb.Cold, 1)
+}
+
+// A budgeted read of one filter up to the stream's last sequence keeps its budget when the subject
+// index's first block for the filter is stale, a removal having left it behind: from the stream's
+// first sequence as from inside the first block, it reads in one block, not every block up to the
+// filter's message to repair the index.
+func TestFileStoreLoadNextMsgMultiUpToKeepsItsBudgetWithAStaleFirstBlock(t *testing.T) {
+	for _, start := range []uint64{1, 3} {
+		t.Run(fmt.Sprintf("start=%d", start), func(t *testing.T) {
+			fs, err := newFileStore(
+				FileStoreConfig{StoreDir: t.TempDir(), BlockSize: 1024},
+				StreamConfig{Name: "zzz", Subjects: []string{"other", "target.1"}, Storage: FileStorage})
+			require_NoError(t, err)
+			defer fs.Stop()
+			_, _, err = fs.StoreMsg("other", nil, make([]byte, 80), 0)
+			require_NoError(t, err)
+			early, _, err := fs.StoreMsg("target.1", nil, make([]byte, 80), 0)
+			require_NoError(t, err)
+			for fs.numMsgBlocks() < 24 {
+				_, _, err = fs.StoreMsg("other", nil, make([]byte, 320), 0)
+				require_NoError(t, err)
+			}
+			last, _, err := fs.StoreMsg("target.1", nil, nil, 0)
+			require_NoError(t, err)
+			removed, err := fs.RemoveMsg(early)
+			require_NoError(t, err)
+			require_True(t, removed)
+			require_NoError(t, fs.FlushAllPending())
+			fileStoreDropCaches(fs)
+
+			sl := gsl.NewSublist[struct{}]()
+			require_NoError(t, sl.Insert("target.*", struct{}{}))
+			before := fs.cacheLoads()
+			rb := BoundedRead{MaxCold: 1}
+			var smv StoreMsg
+			_, _, err = fs.LoadNextMsgMultiUpTo(sl, start, last, &rb, &smv)
+			require_Error(t, err, ErrStoreMsgNotFound)
+			require_Equal(t, fs.cacheLoads()-before, 1)
+			require_Equal(t, rb.Cold, 1)
+		})
+	}
+}
+
+// A budgeted read that meets a block whose per-subject state is in memory but stale, and whose
+// messages are not, reads the messages in to repair the state only within its budget: once the
+// budget is spent it stops before that block.
+func TestFileStoreLoadNextMsgMultiUpToRepairsSubjectStateWithinItsBudget(t *testing.T) {
+	fs, err := newFileStore(
+		FileStoreConfig{StoreDir: t.TempDir(), BlockSize: 1024},
+		StreamConfig{Name: "zzz", Subjects: []string{"a.*", "b.*"}, Storage: FileStorage})
+	require_NoError(t, err)
+	defer fs.Stop()
+	payload := make([]byte, 100)
+	for i := 0; fs.numMsgBlocks() < 2; i++ {
+		_, _, err = fs.StoreMsg(fmt.Sprintf("a.%d", i), nil, payload, 0)
+		require_NoError(t, err)
+	}
+	// The second block holds b.1 messages, the first of which goes, which leaves b.1's state there
+	// to repair.
+	var first uint64
+	for i := range 4 {
+		seq, _, err := fs.StoreMsg("b.1", nil, payload, 0)
+		require_NoError(t, err)
+		if i == 0 {
+			first = seq
+		}
+	}
+	for i := 0; fs.numMsgBlocks() < 4; i++ {
+		_, _, err = fs.StoreMsg(fmt.Sprintf("a.x%d", i), nil, payload, 0)
+		require_NoError(t, err)
+	}
+	removed, err := fs.RemoveMsg(first)
+	require_NoError(t, err)
+	require_True(t, removed)
+	require_NoError(t, fs.FlushAllPending())
+	var state StreamState
+	fs.FastState(&state)
+
+	// The second block keeps its per-subject state and loses its messages; every other block loses
+	// both.
+	fs.mu.RLock()
+	second := fs.blks[1]
+	for _, mb := range fs.blks {
+		mb.mu.Lock()
+		if mb != second {
+			mb.fss, mb.lsts = nil, 0
+		}
+		mb.clearCache()
+		mb.mu.Unlock()
+	}
+	fs.mu.RUnlock()
+	second.mu.Lock()
+	ss, ok := second.fss.Find([]byte("b.1"))
+	require_True(t, ok && ss.firstNeedsUpdate)
+	secondFirst := atomic.LoadUint64(&second.first.seq)
+	second.mu.Unlock()
+
+	sl := gsl.NewSublist[struct{}]()
+	require_NoError(t, sl.Insert("b.*", struct{}{}))
+	before := fs.cacheLoads()
+	rb := BoundedRead{MaxCold: 1}
+	var smv StoreMsg
+	_, seq, err := fs.LoadNextMsgMultiUpTo(sl, 1, state.LastSeq-1, &rb, &smv)
+	require_Error(t, err, ErrStoreMsgNotFound)
+	require_Equal(t, seq, secondFirst-1)
+	require_Equal(t, fs.cacheLoads()-before, 1)
+	require_Equal(t, rb.Cold, 1)
+}
+
+// A memory store reads no blocks in, so the cold-block budget changes nothing.
+func TestMemStoreLoadNextMsgMultiUpToIgnoresTheColdBudget(t *testing.T) {
+	ms, err := newMemStore(&StreamConfig{Name: "zzz", Subjects: []string{"a.*", "b.*"}, Storage: MemoryStorage})
+	require_NoError(t, err)
+	defer ms.Stop()
+	for i := range 200 {
+		_, _, err = ms.StoreMsg(fmt.Sprintf("a.%d", i), nil, nil, 0)
+		require_NoError(t, err)
+	}
+	sl := gsl.NewSublist[struct{}]()
+	require_NoError(t, sl.Insert("b.*", struct{}{}))
+	var smv StoreMsg
+	rb := BoundedRead{MaxCold: 1}
+	_, seq, err := ms.LoadNextMsgMultiUpTo(sl, 1, 150, &rb, &smv)
+	require_Error(t, err, ErrStoreMsgNotFound)
+	require_Equal(t, seq, 150)
+	require_Equal(t, rb.Cold, 0)
+}
+
+// A read up to a stop that meets a record it cannot read, here one whose checksum fails, returns the
+// error instead of reading past it: the interest walk takes a span with no match in it as proof that
+// no consumer needs anything there, and compacts on that proof.
+func TestFileStoreLoadNextMsgUpToStopsAtABadRecord(t *testing.T) {
+	for _, filters := range [][]string{{"a"}, {"a", "b"}} {
+		t.Run(strings.Join(filters, ","), func(t *testing.T) {
+			fs, err := newFileStore(
+				FileStoreConfig{StoreDir: t.TempDir()},
+				StreamConfig{Name: "zzz", Subjects: []string{"a", "b", "x"}, Storage: FileStorage})
+			require_NoError(t, err)
+			defer fs.Stop()
+			for _, subj := range []string{"x", "x", "a", "x", "x", "x"} {
+				_, _, err = fs.StoreMsg(subj, nil, []byte("payload"), 0)
+				require_NoError(t, err)
+			}
+			require_NoError(t, fs.FlushAllPending())
+
+			// The block is read in again, so no record's checksum has been checked, and message 3's
+			// checksum is damaged.
+			fileStoreDropCaches(fs)
+			fs.mu.RLock()
+			mb := fs.blks[0]
+			fs.mu.RUnlock()
+			mb.mu.Lock()
+			err = mb.loadMsgsWithLock()
+			if err == nil {
+				var ri, rl uint32
+				ri, rl, _, err = mb.slotInfo(int(3 - mb.cache.fseq))
+				if err == nil {
+					mb.cache.buf[ri+rl-1] ^= 0xff
+				}
+			}
+			mb.mu.Unlock()
+			require_NoError(t, err)
+
+			sl := gsl.NewSublist[struct{}]()
+			for _, filter := range filters {
+				require_NoError(t, sl.Insert(filter, struct{}{}))
+			}
+			var smv StoreMsg
+			_, _, err = fs.LoadNextMsgMultiUpTo(sl, 1, 5, nil, &smv)
+			require_Error(t, err)
+			if err == ErrStoreMsgNotFound || err == ErrStoreEOF {
+				t.Fatalf("the read up to 5 passed over the bad record 3: %v", err)
+			}
+		})
+	}
 }
 
 // A read up to stop does no work beyond its span: it walks the store's whole subject index neither on
@@ -16474,7 +17077,7 @@ func TestFileStoreLoadNextMsgUpToWorksOnlyItsSpan(t *testing.T) {
 			walks.Store(0)
 			records.Store(0)
 			before := fs.cacheLoads()
-			_, seq, err := fs.LoadNextMsgMultiUpTo(test.sl, test.start, 71, &smv)
+			_, seq, err := fs.LoadNextMsgMultiUpTo(test.sl, test.start, 71, nil, &smv)
 			require_Error(t, err, ErrStoreMsgNotFound)
 			require_Equal(t, seq, 71)
 			require_Equal(t, walks.Load(), 0)
@@ -16494,7 +17097,7 @@ func TestFileStoreLoadNextMsgUpToWorksOnlyItsSpan(t *testing.T) {
 	}
 
 	// A match at stop is still found.
-	sm, seq, err := fs.LoadNextMsgMultiUpTo(multi, 150, 201, &smv)
+	sm, seq, err := fs.LoadNextMsgMultiUpTo(multi, 150, 201, nil, &smv)
 	require_NoError(t, err)
 	require_Equal(t, seq, 201)
 	require_Equal(t, sm.subj, "a.0")
@@ -16531,7 +17134,7 @@ func TestFileStoreLoadNextMsgUpToScansNoRecordPastStop(t *testing.T) {
 	}{{"Multi", multi}, {"SingleWildcard", single}} {
 		t.Run(test.title, func(t *testing.T) {
 			records.Store(0)
-			_, seq, err := fs.LoadNextMsgMultiUpTo(test.sl, 1, 100, &smv)
+			_, seq, err := fs.LoadNextMsgMultiUpTo(test.sl, 1, 100, nil, &smv)
 			require_Error(t, err, ErrStoreMsgNotFound)
 			require_Equal(t, seq, 100)
 			if n := records.Load(); n > 100 {
@@ -16539,7 +17142,7 @@ func TestFileStoreLoadNextMsgUpToScansNoRecordPastStop(t *testing.T) {
 			}
 			// Control: a read up to 500 examines the records up to 500.
 			records.Store(0)
-			_, _, err = fs.LoadNextMsgMultiUpTo(test.sl, 1, 500, &smv)
+			_, _, err = fs.LoadNextMsgMultiUpTo(test.sl, 1, 500, nil, &smv)
 			require_Error(t, err, ErrStoreMsgNotFound)
 			if n := records.Load(); n < 400 {
 				t.Errorf("the read up to 500 examined no record past %d: the counter is not live", n)
@@ -16591,7 +17194,7 @@ func TestFileStoreLoadNextMsgMultiUpToLiteralUsesIndex(t *testing.T) {
 		t.Run(test.title, func(t *testing.T) {
 			fileStoreDropCaches(fs)
 			before := fs.cacheLoads()
-			_, _, err := fs.LoadNextMsgMultiUpTo(test.sl, test.start, 71, &smv)
+			_, _, err := fs.LoadNextMsgMultiUpTo(test.sl, test.start, 71, nil, &smv)
 			require_Error(t, err, test.err)
 			if loads := fs.cacheLoads() - before; loads > test.maxLoads {
 				t.Errorf("the read up to 71 loaded %d blocks, want at most %d", loads, test.maxLoads)
@@ -16599,7 +17202,7 @@ func TestFileStoreLoadNextMsgMultiUpToLiteralUsesIndex(t *testing.T) {
 		})
 	}
 	// Control: the match ahead is found by a read that reaches it.
-	sm, seq, err := fs.LoadNextMsgMultiUpTo(ahead, 1, 250, &smv)
+	sm, seq, err := fs.LoadNextMsgMultiUpTo(ahead, 1, 250, nil, &smv)
 	require_NoError(t, err)
 	require_Equal(t, seq, 201)
 	require_Equal(t, sm.subj, "a.1")
@@ -16652,10 +17255,10 @@ func TestFileStoreLoadNextMsgUpToPartialFirstBlockIsNotEnd(t *testing.T) {
 		sl    *gsl.SimpleSublist
 	}{{"SingleLiteral", single}, {"MultiLiteral", multi}} {
 		t.Run(test.title, func(t *testing.T) {
-			_, seq, err := fs.LoadNextMsgMultiUpTo(test.sl, first, match-1, &smv)
+			_, seq, err := fs.LoadNextMsgMultiUpTo(test.sl, first, match-1, nil, &smv)
 			require_Error(t, err, ErrStoreMsgNotFound)
 			require_Equal(t, seq, match-1)
-			sm, seq, err := fs.LoadNextMsgMultiUpTo(test.sl, first, match, &smv)
+			sm, seq, err := fs.LoadNextMsgMultiUpTo(test.sl, first, match, nil, &smv)
 			require_NoError(t, err)
 			require_Equal(t, seq, match)
 			require_Equal(t, sm.subj, "a.2")

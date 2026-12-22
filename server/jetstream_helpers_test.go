@@ -2593,6 +2593,15 @@ func requireFileStoreStopped(t *testing.T, l *captureDebugLogger, name string) {
 	}
 }
 
+// unpacedInterestWalks runs the state walk at a 100% duty for the rest of the test, which is no
+// pacing: a pass never waits for its bucket and reads as far as its budget allows. For tests of what
+// a pass proves, not of its pacing.
+func unpacedInterestWalks(t testing.TB) {
+	duty := 1.0
+	testInterestWalkDuty.Store(&duty)
+	t.Cleanup(func() { testInterestWalkDuty.Store(nil) })
+}
+
 // fileStoreDropCaches drops every block's cache and per-subject state, so a later read of any block
 // counts in cacheLoads, whichever path reads it.
 func fileStoreDropCaches(fs *fileStore) {

@@ -154,11 +154,11 @@ func TestStoreLoadNextMsgMultiUpTo(t *testing.T) {
 				{"MultiNoMatchUpToStop", sublist("rare", "other"), 2, 100, 100, ErrStoreMsgNotFound},
 				{"NoMatchToEnd", sublist("first"), 2, 9000, 7002, ErrStoreEOF},
 				{"StartPastEnd", sublist("rare"), 7003, 8000, 7002, ErrStoreEOF},
-				// A stop below the start reads only the start.
-				{"StopBelowStart", sublist("rare"), 50, 40, 50, ErrStoreMsgNotFound},
+				// A stop below the start reads nothing and reports no sequence past the stop.
+				{"StopBelowStart", sublist("rare"), 50, 40, 40, ErrStoreMsgNotFound},
 			} {
 				t.Run(test.name, func(t *testing.T) {
-					sm, seq, err := fs.LoadNextMsgMultiUpTo(test.sl, test.start, test.stop, &smv)
+					sm, seq, err := fs.LoadNextMsgMultiUpTo(test.sl, test.start, test.stop, nil, &smv)
 					if test.err == nil {
 						require_NoError(t, err)
 						require_Equal(t, sm.seq, test.seq)
@@ -173,13 +173,102 @@ func TestStoreLoadNextMsgMultiUpTo(t *testing.T) {
 				_, err = fs.RemoveMsg(seq)
 				require_NoError(t, err)
 			}
-			_, seq, err := fs.LoadNextMsgMultiUpTo(nil, 2, 100, &smv)
+			_, seq, err := fs.LoadNextMsgMultiUpTo(nil, 2, 100, nil, &smv)
 			require_Error(t, err, ErrStoreMsgNotFound)
 			require_Equal(t, seq, 100)
-			sm, seq, err := fs.LoadNextMsgMultiUpTo(nil, 2, 300, &smv)
+			sm, seq, err := fs.LoadNextMsgMultiUpTo(nil, 2, 300, nil, &smv)
 			require_NoError(t, err)
 			require_Equal(t, seq, 201)
 			require_Equal(t, sm.subj, "big")
+		},
+	)
+}
+
+// A read up to a stop that the stream's first sequence has passed reports a miss no further than the
+// stop, not the first stored sequence past it, for one filter and for several.
+func TestStoreLoadNextMsgMultiUpToStopBelowFirstSeq(t *testing.T) {
+	testAllStoreAllPermutations(
+		t, false,
+		StreamConfig{Name: "zzz", Subjects: []string{"other", "wanted", "absent.*", "missing"}},
+		func(t *testing.T, fs StreamStore) {
+			for _, subj := range []string{"other", "wanted", "other"} {
+				_, _, err := fs.StoreMsg(subj, nil, nil, 0)
+				require_NoError(t, err)
+			}
+			_, err := fs.RemoveMsg(1)
+			require_NoError(t, err)
+			for _, filters := range [][]string{{"absent.*"}, {"absent.*", "missing"}} {
+				sl := gsl.NewSublist[struct{}]()
+				for _, filter := range filters {
+					require_NoError(t, sl.Insert(filter, struct{}{}))
+				}
+				var smv StoreMsg
+				_, nseq, err := fs.LoadNextMsgMultiUpTo(sl, 1, 1, nil, &smv)
+				require_Error(t, err, ErrStoreMsgNotFound)
+				require_True(t, nseq <= 1)
+			}
+		},
+	)
+}
+
+// A probe of the subject index reports each stored subject a sublist matches with a sequence at or
+// below its first message, also after that message is removed. It does not run for a nil or a
+// full-wildcard sublist, nor for one with a wildcard when the index is too large to walk; a literal
+// sublist is looked up whatever the index's size.
+func TestStoreProbeFirstSeqs(t *testing.T) {
+	testAllStoreAllPermutations(
+		t, false,
+		StreamConfig{Name: "zzz", Subjects: []string{"a.*.*"}},
+		func(t *testing.T, fs StreamStore) {
+			seqs := make(map[string][]uint64)
+			for i := range 200 {
+				for _, subj := range []string{fmt.Sprintf("a.%d.c", i), fmt.Sprintf("a.%d.b", i%10)} {
+					seq, _, err := fs.StoreMsg(subj, nil, nil, 0)
+					require_NoError(t, err)
+					seqs[subj] = append(seqs[subj], seq)
+				}
+			}
+			_, err := fs.RemoveMsg(seqs["a.0.b"][0])
+			require_NoError(t, err)
+			seqs["a.0.b"] = seqs["a.0.b"][1:]
+
+			sublist := func(subjects ...string) *gsl.SimpleSublist {
+				sl := gsl.NewSublist[struct{}]()
+				for _, subj := range subjects {
+					require_NoError(t, sl.Insert(subj, struct{}{}))
+				}
+				return sl
+			}
+			probe := func(sl *gsl.SimpleSublist, want ...string) {
+				t.Helper()
+				res, ok := fs.ProbeFirstSeqs(sl, nil)
+				require_True(t, ok)
+				require_Len(t, len(res), len(want))
+				for _, r := range res {
+					require_True(t, slices.Contains(want, r.Subject))
+					require_True(t, r.Seq <= seqs[r.Subject][0])
+				}
+			}
+			var bs []string
+			for i := range 10 {
+				bs = append(bs, fmt.Sprintf("a.%d.b", i))
+			}
+			probe(sublist("a.*.b"), bs...)
+			probe(sublist("a.3.b", "a.3.x"), "a.3.b")
+			// The index is small enough to walk, so only the sublist keeps the probe from running.
+			for _, sl := range []*gsl.SimpleSublist{nil, sublist(">")} {
+				res, ok := fs.ProbeFirstSeqs(sl, nil)
+				require_False(t, ok)
+				require_Len(t, len(res), 0)
+			}
+
+			hundred := 100
+			testInterestProbeMaxSubjects.Store(&hundred)
+			defer testInterestProbeMaxSubjects.Store(nil)
+			res, ok := fs.ProbeFirstSeqs(sublist("a.*.b"), nil)
+			require_False(t, ok)
+			require_Len(t, len(res), 0)
+			probe(sublist("a.3.b", "a.3.x"), "a.3.b")
 		},
 	)
 }

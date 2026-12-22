@@ -35,6 +35,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"weak"
 
 	crand "crypto/rand"
 
@@ -2728,6 +2729,8 @@ func TestNoRaceFileStoreMsgLimitsAndOldRecoverState(t *testing.T) {
 }
 
 func TestNoRaceJetStreamClusterCheckInterestStatePerformanceWQ(t *testing.T) {
+	// This checks the floors one walk proves, so the walk runs unpaced.
+	unpacedInterestWalks(t)
 	c := createJetStreamClusterExplicit(t, "R3F", 3)
 	defer c.shutdown()
 
@@ -2837,6 +2840,8 @@ func TestNoRaceJetStreamClusterCheckInterestStatePerformanceWQ(t *testing.T) {
 }
 
 func TestNoRaceJetStreamClusterCheckInterestStatePerformanceInterest(t *testing.T) {
+	// This checks the floors one walk proves, so the walk runs unpaced.
+	unpacedInterestWalks(t)
 	c := createJetStreamClusterExplicit(t, "R3F", 3)
 	defer c.shutdown()
 
@@ -4787,4 +4792,158 @@ func TestNoRaceJetStreamClusterInterestDrainDoesNotStallPublishes(t *testing.T) 
 	t.Run("InterestPaced", func(t *testing.T) { test(t, nats.InterestPolicy, nats.AckExplicitPolicy, 100*time.Millisecond, false) })
 	t.Run("LimitsCold", func(t *testing.T) { test(t, nats.LimitsPolicy, nats.AckExplicitPolicy, 0, true) })
 	t.Run("InterestCold", func(t *testing.T) { test(t, nats.InterestPolicy, nats.AckExplicitPolicy, 0, true) })
+}
+
+// gcMarkNode is a node of gcMarkStress's heap, which is all pointers so its marks run long.
+type gcMarkNode struct {
+	next *gcMarkNode
+	_    [3]uint64
+}
+
+// gcMarkStress builds a heap of n linked nodes and forces garbage collections over it until stop is
+// closed, while it keeps revising the heap so a mark's first attempt to end finds more work. It
+// records in longest the longest wait of a weak pointer's revival meanwhile: once a mark phase has
+// tried to end, a revival waits until the phase ends (runtime gcMarkDone), so a long wait here is a
+// mark that a revival under a lock would hold the lock through. It runs at GOMAXPROCS 2, so marks
+// take long enough to see, and returns what waits for its goroutines and restores GOMAXPROCS.
+func gcMarkStress(n int, stop <-chan struct{}, longest *atomic.Int64) func() {
+	procs := runtime.GOMAXPROCS(2)
+	var head *gcMarkNode
+	for range n {
+		head = &gcMarkNode{next: head}
+	}
+	target := new([1 << 10]byte)
+	wp := weak.Make(target)
+	var wg sync.WaitGroup
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			for range 1000 {
+				head = &gcMarkNode{next: head.next}
+			}
+			time.Sleep(time.Microsecond)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				runtime.GC()
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-stop:
+				runtime.KeepAlive(target)
+				return
+			default:
+			}
+			began := time.Now()
+			_ = wp.Value()
+			if took := int64(time.Since(began)); took > longest.Load() {
+				longest.Store(took)
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}()
+	return func() {
+		wg.Wait()
+		runtime.KeepAlive(head)
+		runtime.GOMAXPROCS(procs)
+	}
+}
+
+// The walk holds the store's lock through no garbage collection's mark phase. Once a mark phase has
+// tried to end, a revival of a weakly held block cache waits until the phase ends, and a walk that
+// revived caches under the store's lock held it that long, while a writer of the store waited. Here
+// the walk reads a stream pass after pass, letting each block's cache go after its read, while
+// collections run over a heap of many pointers: a writer of the store waits far less than the
+// longest revival the control saw. The test cannot judge a machine whose marks are too short.
+func TestNoRaceJetStreamInterestWalkHoldsNoStoreLockThroughAMark(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+	cfg := &StreamConfig{Name: "TEST", Subjects: []string{"keep", "nomatch.*"}, Retention: InterestPolicy, Storage: FileStorage}
+	mset, err := s.globalAccount().addStreamWithStore(cfg, &FileStoreConfig{BlockSize: 8 * 1024})
+	require_NoError(t, err)
+	probe := walkProbe(t, mset)
+	_, err = mset.addConsumer(&ConsumerConfig{Durable: "A", FilterSubject: "keep", AckPolicy: AckExplicit})
+	require_NoError(t, err)
+	empty, err := mset.addConsumer(&ConsumerConfig{Durable: "EMPTY", FilterSubject: "nomatch.*", AckPolicy: AckExplicit})
+	require_NoError(t, err)
+	payload := make([]byte, 900)
+	for range 2000 {
+		_, _, err = probe.StoreMsg("keep", nil, payload, 0)
+		require_NoError(t, err)
+	}
+	// The subject index is not walked, so every pass reads the stream for EMPTY.
+	zero := 0
+	testInterestProbeMaxSubjects.Store(&zero)
+	defer testInterestProbeMaxSubjects.Store(nil)
+	fs := probe.StreamStore.(*fileStore)
+	require_NoError(t, fs.FlushAllPending())
+
+	stop := make(chan struct{})
+	var revival, writer atomic.Int64
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			empty.mu.Lock()
+			empty.chkflr, empty.chkread = 0, 0
+			empty.mu.Unlock()
+			var ss StreamState
+			probe.FastState(&ss)
+			mset.checkInterestFloors(&ss, false)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			began := time.Now()
+			fs.mu.Lock()
+			waited := int64(time.Since(began))
+			fs.mu.Unlock()
+			if waited > writer.Load() {
+				writer.Store(waited)
+			}
+			time.Sleep(100 * time.Microsecond)
+		}
+	}()
+	done := gcMarkStress(8_000_000, stop, &revival)
+	time.Sleep(4 * time.Second)
+	close(stop)
+	wg.Wait()
+	done()
+
+	longest, waited := time.Duration(revival.Load()), time.Duration(writer.Load())
+	t.Logf("the longest revival waited %v; the longest wait of a writer of the store %v", longest, waited)
+	if longest < 100*time.Millisecond {
+		t.Skipf("the longest revival waited %v: this machine's marks are too short to judge", longest)
+	}
+	if waited > longest/2 {
+		t.Fatalf("a writer of the store waited %v, as long as a mark (a revival waited %v)", waited, longest)
+	}
 }

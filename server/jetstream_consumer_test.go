@@ -20,6 +20,7 @@ import (
 	"context"
 	crand "crypto/rand"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15565,9 +15566,9 @@ func (s *blockedInterestWalk) LoadNextMsgMulti(filters *gsl.SimpleSublist, start
 	return s.StreamStore.LoadNextMsgMulti(filters, start, sm)
 }
 
-func (s *blockedInterestWalk) LoadNextMsgMultiUpTo(filters *gsl.SimpleSublist, start, stop uint64, sm *StoreMsg) (*StoreMsg, uint64, error) {
+func (s *blockedInterestWalk) LoadNextMsgMultiUpTo(filters *gsl.SimpleSublist, start, stop uint64, rb *BoundedRead, sm *StoreMsg) (*StoreMsg, uint64, error) {
 	s.wait()
-	return s.StreamStore.LoadNextMsgMultiUpTo(filters, start, stop, sm)
+	return s.StreamStore.LoadNextMsgMultiUpTo(filters, start, stop, rb, sm)
 }
 
 type countedInterestState struct {
@@ -15583,6 +15584,8 @@ func (s *countedInterestState) State() (*ConsumerState, error) {
 // A consumer reset to an earlier sequence needs the messages from there again, so an interest
 // check must not remove them on the strength of the check floor the consumer had before its reset.
 func TestJetStreamInterestCheckAfterBackwardResetKeepsMessages(t *testing.T) {
+	// This checks the floors whole passes prove, so the walk runs unpaced.
+	unpacedInterestWalks(t)
 	const numMsgs = 100
 	for _, storage := range []StorageType{FileStorage, MemoryStorage} {
 		t.Run(storage.String(), func(t *testing.T) {
@@ -15757,6 +15760,7 @@ func TestJetStreamInterestWalkKeepsMessagesForAResetBeforeItsCompact(t *testing.
 // that no walk the stream's creation started reads this state; the caller releases it.
 func interestWalkStream(t *testing.T, s *Server, storage StorageType, numMsgs, bAcked uint64) (*stream, *consumer, *consumer) {
 	t.Helper()
+	unpacedInterestWalks(t)
 	nc, js := jsClientConnect(t, s)
 	defer nc.Close()
 	mset, err := s.globalAccount().addStream(&StreamConfig{Name: "TEST", Subjects: []string{"foo"}, Retention: InterestPolicy, Storage: storage})
@@ -15802,19 +15806,36 @@ func walkInterestOnce(t *testing.T, mset *stream) {
 	})
 }
 
-// An interest walk that a backlog in the stream's apply loop ends partway checked only part of the
-// stream: it raises no consumer's check floor, compacts nothing, and leaves its request queued.
-func TestJetStreamInterestWalkEndedByApplyBacklogDoesNotCompact(t *testing.T) {
-	const numMsgs = 5 * interestWalkReadSpan
+// An interest walk that a backlog in the stream's apply loop ends partway finishes each consumer's
+// check floor at what it read, compacts on those floors, and leaves its request queued. A floor does
+// not pass the first sequence the pass did not read, though the consumer's ack floor is past it, so a
+// later pass reads the acknowledged messages again; and a message a consumer has pending stays.
+func TestJetStreamInterestWalkEndedByApplyBacklogCompactsWhatItProved(t *testing.T) {
+	const numMsgs, bAcked = 5 * interestWalkReadSpan, 5 * interestWalkReadSpan / 2
 	for _, storage := range []StorageType{FileStorage, MemoryStorage} {
 		t.Run(storage.String(), func(t *testing.T) {
 			s := RunBasicJetStreamServer(t)
 			defer s.Shutdown()
-			mset, a, b := interestWalkStream(t, s, storage, numMsgs, numMsgs)
+			mset, a, b := interestWalkStream(t, s, storage, numMsgs, bAcked)
+			// B was also delivered the five messages after its ack floor, which are pending.
+			pending := make(map[uint64]*Pending)
+			for seq := uint64(bAcked + 1); seq <= bAcked+5; seq++ {
+				pending[seq] = &Pending{Sequence: seq, Timestamp: time.Now().UnixNano()}
+			}
+			b.mu.Lock()
+			err := b.store.Update(&ConsumerState{
+				Delivered: SequencePair{Consumer: bAcked + 5, Stream: bAcked + 5},
+				AckFloor:  SequencePair{Consumer: bAcked, Stream: bAcked},
+				Pending:   pending,
+			})
+			b.mu.Unlock()
+			require_NoError(t, err)
 
-			// The apply loop is current when the pass starts, and behind at its next check.
+			// The apply loop is current when the walk starts and for the pass's first two reads, and
+			// behind at its next check. Each read takes a batch, so the pass proves two batches.
+			const proved = 2 * interestWalkBatch
 			var checks atomic.Int32
-			lags := func(walked *stream) bool { return walked == mset && checks.Add(1) > 1 }
+			lags := func(walked *stream) bool { return walked == mset && checks.Add(1) > 3 }
 			testInterestWalkApplyLags.Store(&lags)
 			defer testInterestWalkApplyLags.Store(nil)
 			var compacts atomic.Int32
@@ -15827,18 +15848,22 @@ func TestJetStreamInterestWalkEndedByApplyBacklogDoesNotCompact(t *testing.T) {
 			defer testInterestWalkBeforeCompact.Store(nil)
 			walkInterestOnce(t, mset)
 
-			require_Equal(t, compacts.Load(), 0)
-			require_True(t, checks.Load() >= 2)
+			require_Equal(t, compacts.Load(), 1)
+			require_True(t, checks.Load() >= 4)
 			require_True(t, mset.cisreq[interestWalkState].Load())
-			for _, o := range []*consumer{a, b} {
-				o.mu.RLock()
-				chkflr := o.chkflr
-				o.mu.RUnlock()
-				require_Equal(t, chkflr, 1)
-			}
+			// Both consumers acknowledged the messages the pass read, which removed them, so each
+			// floor stops at the first sequence the pass did not read, though A's ack floor is past it.
+			require_Equal(t, checkFloorOf(a), proved+1)
+			require_Equal(t, checkFloorOf(b), proved+1)
 			var ss StreamState
 			mset.store.FastState(&ss)
-			require_True(t, ss.Msgs > 0)
+			require_Equal(t, ss.FirstSeq, proved+1)
+			require_Equal(t, ss.Msgs, numMsgs-proved)
+			var smv StoreMsg
+			for seq := uint64(bAcked + 1); seq <= bAcked+5; seq++ {
+				_, err = mset.store.LoadMsg(seq, &smv)
+				require_NoError(t, err)
+			}
 		})
 	}
 }
@@ -15945,6 +15970,8 @@ func TestJetStreamInterestWalkStoreReadIsBounded(t *testing.T) {
 // A walk over literal filters whose messages are all gone loads no block for them: the subject index
 // shows nothing matches. TestNoRaceJetStreamClusterCheckInterestStatePerformanceWQ times this case.
 func TestJetStreamInterestWalkLiteralFiltersLoadNoEmptyBlock(t *testing.T) {
+	// This counts the blocks one pass loads, so the walk runs unpaced.
+	unpacedInterestWalks(t)
 	s := RunBasicJetStreamServer(t)
 	defer s.Shutdown()
 	nc, js := jsClientConnect(t, s)
@@ -16018,13 +16045,29 @@ func TestJetStreamInterestWalkLiteralFiltersLoadNoEmptyBlock(t *testing.T) {
 	}
 }
 
-// walkProbeStore counts the next-message reads that have no upper sequence, and fails the reads up to
-// a sequence that cover failSeq when failSeq is set.
+// walkProbeStore counts the next-message reads that have no upper sequence and the reads up to a
+// sequence, and fails the reads up to a sequence that cover failSeq when failSeq is set. With
+// loadsOf set it counts the blocks the file store read in during the reads up to a sequence. It
+// records the longest hold of the store's lock of a read up to a sequence, and runs afterWarm, when
+// set, after each warm of a read's block.
 type walkProbeStore struct {
 	StreamStore
 	unbounded atomic.Int32
+	reads     atomic.Int32
 	failSeq   uint64
 	failed    atomic.Int32
+	loadsOf   *fileStore
+	readLoads atomic.Uint64
+	heldMax   atomic.Int64
+	afterWarm func(seq uint64)
+}
+
+func (s *walkProbeStore) WarmBlockFor(seq uint64, rb *BoundedRead) error {
+	err := s.StreamStore.WarmBlockFor(seq, rb)
+	if s.afterWarm != nil {
+		s.afterWarm(seq)
+	}
+	return err
 }
 
 var errWalkProbeRead = errors.New("injected read failure")
@@ -16039,17 +16082,31 @@ func (s *walkProbeStore) LoadNextMsgMulti(filters *gsl.SimpleSublist, start uint
 	return s.StreamStore.LoadNextMsgMulti(filters, start, sm)
 }
 
-func (s *walkProbeStore) LoadNextMsgMultiUpTo(filters *gsl.SimpleSublist, start, stop uint64, sm *StoreMsg) (*StoreMsg, uint64, error) {
+func (s *walkProbeStore) LoadNextMsgMultiUpTo(filters *gsl.SimpleSublist, start, stop uint64, rb *BoundedRead, sm *StoreMsg) (*StoreMsg, uint64, error) {
+	s.reads.Add(1)
 	if s.failSeq != 0 && start <= s.failSeq && s.failSeq <= stop {
 		s.failed.Add(1)
 		return nil, 0, errWalkProbeRead
 	}
-	return s.StreamStore.LoadNextMsgMultiUpTo(filters, start, stop, sm)
+	var before uint64
+	if s.loadsOf != nil {
+		before = s.loadsOf.cacheLoads()
+	}
+	sm, seq, err := s.StreamStore.LoadNextMsgMultiUpTo(filters, start, stop, rb, sm)
+	if s.loadsOf != nil {
+		s.readLoads.Add(s.loadsOf.cacheLoads() - before)
+	}
+	if rb != nil && int64(rb.Held) > s.heldMax.Load() {
+		s.heldMax.Store(int64(rb.Held))
+	}
+	return sm, seq, err
 }
 
-// walkProbe holds the stream's walk guard and puts a walkProbeStore in front of its store.
+// walkProbe holds the stream's walk guard and puts a walkProbeStore in front of its store. The walk
+// runs unpaced.
 func walkProbe(t *testing.T, mset *stream) *walkProbeStore {
 	t.Helper()
+	unpacedInterestWalks(t)
 	checkFor(t, 5*time.Second, 10*time.Millisecond, func() error {
 		if !mset.cisrun.CompareAndSwap(false, true) {
 			return errors.New("an interest walk is running")
@@ -16117,7 +16174,7 @@ func TestJetStreamInterestWalkFindsFloorsInSpans(t *testing.T) {
 }
 
 // A pass that cannot read part of the stream proves nothing about that part: it moves no check floor
-// past it and compacts nothing, so a message a consumer still needs stays.
+// past the first sequence it could not read, so a message a consumer still needs stays.
 func TestJetStreamInterestWalkReadFailureKeepsFloors(t *testing.T) {
 	for _, fail := range []bool{false, true} {
 		t.Run(fmt.Sprintf("fail=%v", fail), func(t *testing.T) {
@@ -16151,7 +16208,7 @@ func TestJetStreamInterestWalkReadFailureKeepsFloors(t *testing.T) {
 			o.mu.RUnlock()
 			if fail {
 				require_True(t, probe.failed.Load() > 0)
-				require_Equal(t, chkflr, 0)
+				require_Equal(t, chkflr, 1)
 			} else {
 				require_Equal(t, chkflr, 3)
 			}
@@ -16191,6 +16248,1580 @@ func TestJetStreamInterestWalkRemovesOrphansAfterLargeDelete(t *testing.T) {
 			probe.FastState(&ss)
 			require_Equal(t, ss.FirstSeq, n+1)
 			require_Equal(t, ss.Msgs, 1)
+		})
+	}
+}
+
+// checkFloorOf reads the consumer's check floor.
+func checkFloorOf(o *consumer) uint64 {
+	o.mu.RLock()
+	defer o.mu.RUnlock()
+	return o.chkflr
+}
+
+// Consumers that have been delivered nothing and whose wildcard filters match no stored subject, as
+// a hub's session consumers are, cost an interest walk no read: one probe of the subject index
+// finishes their check floors at the end of the stream. A consumer without a filter is not probed,
+// so its undelivered messages stay, as do those of a consumer whose filter matches them.
+func TestJetStreamInterestWalkWithEmptyWildcardConsumersReadsFewSpans(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+
+	cfg := &StreamConfig{Name: "TEST", Subjects: []string{"notifications.>"}, Retention: InterestPolicy, Storage: FileStorage}
+	mset, err := s.globalAccount().addStreamWithStore(cfg, &FileStoreConfig{BlockSize: 1024})
+	require_NoError(t, err)
+	holder, err := mset.addConsumer(&ConsumerConfig{Durable: "HOLDER", FilterSubject: "notifications.other.1", AckPolicy: AckExplicit})
+	require_NoError(t, err)
+	var sessions []*consumer
+	for i := range 50 {
+		o, err := mset.addConsumer(&ConsumerConfig{
+			Durable:        fmt.Sprintf("SESSION%d", i),
+			FilterSubjects: []string{fmt.Sprintf("notifications.agent.%d", i), fmt.Sprintf("notifications.agent.*.%d", i)},
+			AckPolicy:      AckExplicit,
+		})
+		require_NoError(t, err)
+		sessions = append(sessions, o)
+	}
+	all, err := mset.addConsumer(&ConsumerConfig{Durable: "ALL", AckPolicy: AckExplicit})
+	require_NoError(t, err)
+	probe := walkProbe(t, mset)
+	for range 4000 {
+		_, _, err = probe.StoreMsg("notifications.other.1", nil, nil, 0)
+		require_NoError(t, err)
+	}
+	testInterestWalkReadSpan.Store(64)
+	defer testInterestWalkReadSpan.Store(0)
+
+	var ss StreamState
+	probe.FastState(&ss)
+	mset.checkInterestFloors(&ss, false)
+	// One scan of the stream's 63 spans would also show that the sessions match nothing.
+	if reads := probe.reads.Load(); reads > 10 {
+		t.Fatalf("the walk made %d reads, want at most 10", reads)
+	}
+	for _, o := range sessions {
+		require_Equal(t, checkFloorOf(o), ss.LastSeq+1)
+	}
+	require_Equal(t, checkFloorOf(holder), 1)
+	require_Equal(t, checkFloorOf(all), 1)
+	mset.walkInterestState()
+	probe.FastState(&ss)
+	require_Equal(t, ss.Msgs, 4000)
+}
+
+// pacedReadStore makes each of the walk's reads up to a sequence take delay, as a read of a cold block
+// does, and each warm of a read's block take warmDelay, as a read in of a block does, and counts them.
+type pacedReadStore struct {
+	StreamStore
+	delay     time.Duration
+	warmDelay atomic.Int64 // a time.Duration
+	reads     atomic.Int64
+	warms     atomic.Int64
+}
+
+// WarmBlockFor counts the warm and takes warmDelay, as a block read in holding no store lock would.
+func (s *pacedReadStore) WarmBlockFor(seq uint64, rb *BoundedRead) error {
+	s.warms.Add(1)
+	time.Sleep(time.Duration(s.warmDelay.Load()))
+	return s.StreamStore.WarmBlockFor(seq, rb)
+}
+
+// LoadNextMsgMultiUpTo counts the read and reports delay more of hold, as a read of a cold block
+// that holds the store's lock that long would.
+func (s *pacedReadStore) LoadNextMsgMultiUpTo(sl *gsl.SimpleSublist, start, stop uint64, rb *BoundedRead, sm *StoreMsg) (*StoreMsg, uint64, error) {
+	s.reads.Add(1)
+	time.Sleep(s.delay)
+	sm, seq, err := s.StreamStore.LoadNextMsgMultiUpTo(sl, start, stop, rb, sm)
+	if rb != nil {
+		rb.Held += s.delay
+	}
+	return sm, seq, err
+}
+
+// pacedWalkStream makes an interest stream of n messages whose state walk reads every span: EMPTY's
+// wildcard filter matches nothing and the subject index is not probed, while HOLDER wants every
+// message. Each read of its store takes delay. No walk runs while it is set up, and the first
+// walk the test requests starts with a new bucket; then the walk runs on its own, as in production.
+func pacedWalkStream(t *testing.T, s *Server, n int, delay time.Duration) (*stream, *consumer, *pacedReadStore) {
+	t.Helper()
+	zero := 0
+	testInterestProbeMaxSubjects.Store(&zero)
+	t.Cleanup(func() { testInterestProbeMaxSubjects.Store(nil) })
+	testInterestWalkReadSpan.Store(64)
+	t.Cleanup(func() { testInterestWalkReadSpan.Store(0) })
+	mset, err := s.globalAccount().addStream(&StreamConfig{Name: "TEST", Subjects: []string{"keep.1", "nomatch.*"}, Retention: InterestPolicy, Storage: MemoryStorage})
+	require_NoError(t, err)
+	checkFor(t, 5*time.Second, 10*time.Millisecond, func() error {
+		if !mset.cisrun.CompareAndSwap(false, true) {
+			return errors.New("an interest walk is running")
+		}
+		return nil
+	})
+	mset.mu.Lock()
+	store := &pacedReadStore{StreamStore: mset.store, delay: delay}
+	mset.store = store
+	mset.mu.Unlock()
+	_, err = mset.addConsumer(&ConsumerConfig{Durable: "HOLDER", FilterSubject: "keep.1", AckPolicy: AckExplicit})
+	require_NoError(t, err)
+	empty, err := mset.addConsumer(&ConsumerConfig{Durable: "EMPTY", FilterSubject: "nomatch.*", AckPolicy: AckExplicit})
+	require_NoError(t, err)
+	for range n {
+		_, _, err = store.StoreMsg("keep.1", nil, nil, 0)
+		require_NoError(t, err)
+	}
+	mset.walkPace = interestWalkPace{}
+	for k := range mset.cisreq {
+		mset.cisreq[k].Store(false)
+	}
+	mset.cisrun.Store(false)
+	return mset, empty, store
+}
+
+// A pass reads a batch of matches under one hold where the consumers it walks match most of the
+// stream, so a read proves many sequences, not one: here 2,000 messages, every one of them wanted
+// by a consumer the pass walks, cost fewer than 100 reads, where one match a read costs 2,000.
+func TestJetStreamInterestWalkReadsABatchOfMatches(t *testing.T) {
+	const numMsgs = 2000
+	for _, storage := range []StorageType{FileStorage, MemoryStorage} {
+		t.Run(storage.String(), func(t *testing.T) {
+			s := RunBasicJetStreamServer(t)
+			defer s.Shutdown()
+			mset, err := s.globalAccount().addStream(&StreamConfig{Name: "TEST", Subjects: []string{"a.*"}, Retention: InterestPolicy, Storage: storage})
+			require_NoError(t, err)
+			probe := walkProbe(t, mset)
+			o, err := mset.addConsumer(&ConsumerConfig{Durable: "A", FilterSubject: "a.*", AckPolicy: AckExplicit})
+			require_NoError(t, err)
+			for i := range numMsgs {
+				_, _, err = probe.StoreMsg(fmt.Sprintf("a.%d", i), nil, nil, 0)
+				require_NoError(t, err)
+			}
+			// A has been delivered every message and acknowledged none, so the pass walks it over
+			// the whole stream and every message matches it.
+			o.mu.Lock()
+			pending := make(map[uint64]*Pending, numMsgs)
+			for seq := uint64(1); seq <= numMsgs; seq++ {
+				pending[seq] = &Pending{Sequence: seq, Timestamp: time.Now().UnixNano()}
+			}
+			err = o.setStoreState(&ConsumerState{Delivered: SequencePair{Consumer: numMsgs, Stream: numMsgs}, Pending: pending})
+			o.mu.Unlock()
+			require_NoError(t, err)
+			// The subject index is not walked, so the pass reads for A.
+			zero := 0
+			testInterestProbeMaxSubjects.Store(&zero)
+			defer testInterestProbeMaxSubjects.Store(nil)
+
+			var ss StreamState
+			probe.FastState(&ss)
+			mset.checkInterestFloors(&ss, false)
+			if reads := probe.reads.Load(); reads > numMsgs/interestWalkBatch+interestWalkBatch {
+				t.Fatalf("the pass made %d reads over %d messages, want about %d", reads, numMsgs, numMsgs/interestWalkBatch)
+			}
+			// Every message is still wanted, so the floor stays at the first.
+			require_Equal(t, checkFloorOf(o), 1)
+			probe.FastState(&ss)
+			require_Equal(t, ss.Msgs, numMsgs)
+		})
+	}
+}
+
+// An orphan pass is paced like a state pass: it holds the store no more than the duty allows, waits
+// for its bucket, and no read of it loads more than one cold block. The bucket starts full, so the
+// share is judged over a second window, once the pass has spent that first 1 s of hold time.
+func TestJetStreamInterestWalkPacesTheOrphanPass(t *testing.T) {
+	const delay, share = 20 * time.Millisecond, 0.1
+	duty := share
+	testInterestWalkDuty.Store(&duty)
+	defer testInterestWalkDuty.Store(nil)
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+	// 200 spans, four seconds of reads unpaced.
+	mset, _, store := pacedWalkStream(t, s, 64*200, delay)
+
+	reads := store.reads.Load()
+	mset.requestInterestWalkInBackground(interestWalkOrphan)
+	// The first window spends the new bucket's capacity; the second is paced throughout.
+	time.Sleep(2 * time.Second)
+	held, began := mset.walkHold.Load(), time.Now()
+	time.Sleep(2 * time.Second)
+	hold, elapsed := time.Duration(mset.walkHold.Load()-held), time.Since(began)
+	require_True(t, store.reads.Load() > reads)
+	if limit := time.Duration(float64(elapsed)*share) + interestWalkMinToken + 2*delay; hold > limit {
+		t.Fatalf("the orphan pass held the store for %v in %v, want at most %v", hold, elapsed, limit)
+	}
+}
+
+// A new bucket starts full, so a short orphan pass finishes in its first pass, as the start-up check
+// needs: here five reads of 20 ms remove every message the consumer acknowledged, where a bucket
+// holding one read's worth would wait 200 ms before each read after the first.
+func TestJetStreamInterestWalkOrphanPassFinishesAShortStreamAtOnce(t *testing.T) {
+	const delay, share = 20 * time.Millisecond, 0.1
+	const numMsgs, kept = 64 * 5, 10
+	duty := share
+	testInterestWalkDuty.Store(&duty)
+	defer testInterestWalkDuty.Store(nil)
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+	mset, _, store := pacedWalkStream(t, s, numMsgs, delay)
+	// HOLDER acknowledged every message but the last ten, as a consumer recovered with a dangling
+	// ack floor has, so the pass removes them.
+	o := mset.lookupConsumer("HOLDER")
+	require_True(t, o != nil)
+	o.mu.Lock()
+	err := o.setStoreState(&ConsumerState{
+		Delivered: SequencePair{Consumer: numMsgs - kept, Stream: numMsgs - kept},
+		AckFloor:  SequencePair{Consumer: numMsgs - kept, Stream: numMsgs - kept},
+	})
+	o.mu.Unlock()
+	require_NoError(t, err)
+
+	began := time.Now()
+	mset.walkForOrphanMsgs()
+	took := time.Since(began)
+	var ss StreamState
+	store.FastState(&ss)
+	require_Equal(t, ss.Msgs, kept)
+	require_Equal(t, ss.FirstSeq, numMsgs-kept+1)
+	// The reads of one pass cost numMsgs/span x delay of hold; a pass that waited for its bucket
+	// would pay delay/share more for each read after the first.
+	if bound := time.Duration(numMsgs/64)*delay + time.Duration(float64(delay)/share); took > bound {
+		t.Fatalf("the orphan pass took %v, want at most %v", took, bound)
+	}
+}
+
+// No read of an orphan pass loads more than one block from disk, as no read of a state pass does.
+func TestJetStreamInterestWalkOrphanPassLoadsOneColdBlockAtATime(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+	cfg := &StreamConfig{Name: "TEST", Subjects: []string{"keep"}, Retention: InterestPolicy, Storage: FileStorage}
+	mset, err := s.globalAccount().addStreamWithStore(cfg, &FileStoreConfig{BlockSize: 1024})
+	require_NoError(t, err)
+	probe := walkProbe(t, mset)
+	o, err := mset.addConsumer(&ConsumerConfig{Durable: "A", FilterSubject: "keep", AckPolicy: AckExplicit})
+	require_NoError(t, err)
+	// One message to a block, and every block cold.
+	const numMsgs = 50
+	payload := make([]byte, 900)
+	for range numMsgs {
+		_, _, err = probe.StoreMsg("keep", nil, payload, 0)
+		require_NoError(t, err)
+	}
+	// A was delivered every message and acknowledged none, so the pass walks it over the whole
+	// stream and reads every block for it.
+	o.mu.Lock()
+	pending := make(map[uint64]*Pending, numMsgs)
+	for seq := uint64(1); seq <= numMsgs; seq++ {
+		pending[seq] = &Pending{Sequence: seq, Timestamp: time.Now().UnixNano()}
+	}
+	err = o.setStoreState(&ConsumerState{Delivered: SequencePair{Consumer: numMsgs, Stream: numMsgs}, Pending: pending})
+	o.mu.Unlock()
+	require_NoError(t, err)
+	fs := probe.StreamStore.(*fileStore)
+	require_NoError(t, fs.FlushAllPending())
+	fileStoreDropCaches(fs)
+
+	var ss StreamState
+	probe.FastState(&ss)
+	before, reads := fs.cacheLoads(), probe.reads.Load()
+	mset.checkInterestFloors(&ss, false)
+	loads, took := fs.cacheLoads()-before, probe.reads.Load()-reads
+	require_True(t, took > 0)
+	require_True(t, loads > 0)
+	if loads > uint64(took) {
+		t.Fatalf("the orphan pass loaded %d blocks in %d reads, want at most one a read", loads, took)
+	}
+}
+
+// The walk reads no block in under the store's lock: each read's block is made resident before the
+// read, holding no store lock (WarmBlockFor), so a pass over a stream whose blocks are all cold
+// reads every block it needs outside its reads, and still finishes the floors.
+func TestJetStreamInterestWalkLoadsNoBlockUnderTheStoreLock(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+	cfg := &StreamConfig{Name: "TEST", Subjects: []string{"keep", "nomatch.*"}, Retention: InterestPolicy, Storage: FileStorage}
+	mset, err := s.globalAccount().addStreamWithStore(cfg, &FileStoreConfig{BlockSize: 1024})
+	require_NoError(t, err)
+	probe := walkProbe(t, mset)
+	o, err := mset.addConsumer(&ConsumerConfig{Durable: "A", FilterSubject: "keep", AckPolicy: AckExplicit})
+	require_NoError(t, err)
+	empty, err := mset.addConsumer(&ConsumerConfig{Durable: "EMPTY", FilterSubject: "nomatch.*", AckPolicy: AckExplicit})
+	require_NoError(t, err)
+	const numMsgs = 50
+	payload := make([]byte, 900)
+	for range numMsgs {
+		_, _, err = probe.StoreMsg("keep", nil, payload, 0)
+		require_NoError(t, err)
+	}
+	// A was delivered every message and acknowledged none, so the pass reads every block for it.
+	o.mu.Lock()
+	pending := make(map[uint64]*Pending, numMsgs)
+	for seq := uint64(1); seq <= numMsgs; seq++ {
+		pending[seq] = &Pending{Sequence: seq, Timestamp: time.Now().UnixNano()}
+	}
+	err = o.setStoreState(&ConsumerState{Delivered: SequencePair{Consumer: numMsgs, Stream: numMsgs}, Pending: pending})
+	o.mu.Unlock()
+	require_NoError(t, err)
+	// The subject index is not walked, so EMPTY's floor comes from reads.
+	zero := 0
+	testInterestProbeMaxSubjects.Store(&zero)
+	defer testInterestProbeMaxSubjects.Store(nil)
+	fs := probe.StreamStore.(*fileStore)
+	require_NoError(t, fs.FlushAllPending())
+	fileStoreDropCaches(fs)
+	probe.loadsOf = fs
+
+	var ss StreamState
+	probe.FastState(&ss)
+	before := fs.cacheLoads()
+	mset.checkInterestFloors(&ss, false)
+	require_True(t, fs.cacheLoads()-before >= numMsgs)
+	if n := probe.readLoads.Load(); n != 0 {
+		t.Fatalf("the walk's reads read %d blocks in under the store's lock, want 0", n)
+	}
+	require_Equal(t, checkFloorOf(empty), ss.LastSeq+1)
+	require_Equal(t, checkFloorOf(o), 1)
+}
+
+// The walk holds the store's lock through no wait for a block's lock: a read whose block another
+// holder has locked ends before it, and the next read waits for the block's lock holding no store
+// lock, then reads it. Here the test takes the lock of a block in the middle of the stream right
+// after the walk made it resident, and holds it for 300 ms: no read holds the store's lock for
+// anything near that, and the pass still finishes the floors.
+func TestJetStreamInterestWalkWaitsForNoBlockLockUnderTheStoreLock(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+	cfg := &StreamConfig{Name: "TEST", Subjects: []string{"keep", "nomatch.*"}, Retention: InterestPolicy, Storage: FileStorage}
+	mset, err := s.globalAccount().addStreamWithStore(cfg, &FileStoreConfig{BlockSize: 1024})
+	require_NoError(t, err)
+	probe := walkProbe(t, mset)
+	o, err := mset.addConsumer(&ConsumerConfig{Durable: "A", FilterSubject: "keep", AckPolicy: AckExplicit})
+	require_NoError(t, err)
+	empty, err := mset.addConsumer(&ConsumerConfig{Durable: "EMPTY", FilterSubject: "nomatch.*", AckPolicy: AckExplicit})
+	require_NoError(t, err)
+	const numMsgs = 50
+	payload := make([]byte, 900)
+	for range numMsgs {
+		_, _, err = probe.StoreMsg("keep", nil, payload, 0)
+		require_NoError(t, err)
+	}
+	// A was delivered every message and acknowledged none, so the pass reads every block for it.
+	o.mu.Lock()
+	pending := make(map[uint64]*Pending, numMsgs)
+	for seq := uint64(1); seq <= numMsgs; seq++ {
+		pending[seq] = &Pending{Sequence: seq, Timestamp: time.Now().UnixNano()}
+	}
+	err = o.setStoreState(&ConsumerState{Delivered: SequencePair{Consumer: numMsgs, Stream: numMsgs}, Pending: pending})
+	o.mu.Unlock()
+	require_NoError(t, err)
+	// The subject index is not walked, so EMPTY's floor comes from reads.
+	zero := 0
+	testInterestProbeMaxSubjects.Store(&zero)
+	defer testInterestProbeMaxSubjects.Store(nil)
+	fs := probe.StreamStore.(*fileStore)
+	require_NoError(t, fs.FlushAllPending())
+	fs.mu.RLock()
+	target := fs.blks[len(fs.blks)/2]
+	fs.mu.RUnlock()
+	const busy = 300 * time.Millisecond
+	var once sync.Once
+	var released sync.WaitGroup
+	probe.afterWarm = func(seq uint64) {
+		fs.mu.RLock()
+		_, mb := fs.selectMsgBlockWithIndex(seq)
+		fs.mu.RUnlock()
+		if mb != target {
+			return
+		}
+		once.Do(func() {
+			target.mu.Lock()
+			released.Add(1)
+			go func() {
+				defer released.Done()
+				time.Sleep(busy)
+				target.mu.Unlock()
+			}()
+		})
+	}
+
+	var ss StreamState
+	probe.FastState(&ss)
+	mset.checkInterestFloors(&ss, false)
+	released.Wait()
+	var took bool
+	once.Do(func() { took = true })
+	require_False(t, took)
+	if held := time.Duration(probe.heldMax.Load()); held >= busy/3 {
+		t.Fatalf("a read held the store's lock for %v while a block's lock was busy for %v", held, busy)
+	}
+	require_Equal(t, checkFloorOf(empty), ss.LastSeq+1)
+	require_Equal(t, checkFloorOf(o), 1)
+}
+
+// The state walk holds the store for at most 15% of any window of interestWalkDutyWindow, W4.2's
+// bound, also the first, which starts with a full bucket: the bucket holds 0.4 of a window's
+// earning, so a window holds at most 1.4 times the 10% duty plus the read that ends in it. A bucket
+// that held a whole window's earning let that first window hold 20%.
+func TestJetStreamInterestWalkHoldsAtMostItsShareOfAWindow(t *testing.T) {
+	const delay, share = 20 * time.Millisecond, 0.1
+	duty := share
+	testInterestWalkDuty.Store(&duty)
+	defer testInterestWalkDuty.Store(nil)
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+	// 400 spans, eight seconds of reads unpaced.
+	mset, _, store := pacedWalkStream(t, s, 64*400, delay)
+
+	mset.requestInterestWalkInBackground(interestWalkState)
+	time.Sleep(interestWalkDutyWindow)
+	hold := time.Duration(mset.walkHold.Load())
+	require_True(t, store.reads.Load() > 0)
+	if limit := time.Duration(0.15 * float64(interestWalkDutyWindow)); hold > limit {
+		t.Fatalf("the walk held the store for %v in its first %v, want at most %v", hold, interestWalkDutyWindow, limit)
+	}
+}
+
+// The state walk holds the store for at most its duty share of the time, plus one read: with reads
+// of 20 ms and a 10% duty, two seconds of walking hold the store for about 200 ms, where an unpaced
+// walk holds it throughout. It is paced, not stopped: it reads. The bucket starts full, so the
+// share is judged over a second window, once the walk has spent that first 1 s of hold time.
+func TestJetStreamInterestWalkPacesItsStoreHolds(t *testing.T) {
+	const delay, share = 20 * time.Millisecond, 0.1
+	duty := share
+	testInterestWalkDuty.Store(&duty)
+	defer testInterestWalkDuty.Store(nil)
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+	// 200 spans, four seconds of reads unpaced.
+	mset, _, store := pacedWalkStream(t, s, 64*200, delay)
+
+	reads := store.reads.Load()
+	mset.requestInterestWalkInBackground(interestWalkState)
+	// The first window spends the new bucket's capacity; the second is paced throughout.
+	time.Sleep(2 * time.Second)
+	held, began := mset.walkHold.Load(), time.Now()
+	time.Sleep(2 * time.Second)
+	hold, elapsed := time.Duration(mset.walkHold.Load()-held), time.Since(began)
+	require_True(t, store.reads.Load() > reads)
+	if limit := time.Duration(float64(elapsed)*share) + interestWalkMinToken + 2*delay; hold > limit {
+		t.Fatalf("the walk held the store for %v in %v, want at most %v", hold, elapsed, limit)
+	}
+}
+
+// The walk's reads in of blocks, which hold no store lock, are paced by a bucket of their own at
+// interestWalkWarmDuty of the time, not by the store-lock bucket's 10%: a pass over a stream whose
+// every block is cold proves its sequences at the warm duty's rate, and no faster. Here making each
+// read's block resident takes 20 ms and the read nothing, so once the new buckets are spent the
+// walk reads about interestWalkWarmDuty/20 ms spans of 64 sequences a second. It must read for at
+// least 30% of the time: a sweep of the hub's 6.5 M-sequence stream, at 25 ms for each cold block
+// of about 750 sequences, needs 26% to end within rule 13's 13.9 minutes.
+func TestJetStreamInterestWalkPacesAColdStreamAtItsWarmDuty(t *testing.T) {
+	const warm = 20 * time.Millisecond
+	duty := 0.1
+	testInterestWalkDuty.Store(&duty)
+	defer testInterestWalkDuty.Store(nil)
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+	mset, _, store := pacedWalkStream(t, s, 64*1000, 0)
+	store.warmDelay.Store(int64(warm))
+
+	mset.requestInterestWalkInBackground(interestWalkState)
+	// The new buckets start full: the warm bucket's 3.5 s lasts about 5.4 s of reads in.
+	time.Sleep(6 * time.Second)
+	reads, began := store.reads.Load(), time.Now()
+	time.Sleep(2 * time.Second)
+	n, elapsed := store.reads.Load()-reads, time.Since(began)
+	span := float64(interestWalkSpan())
+	if rate, least := float64(n)*span/elapsed.Seconds(), 0.3/warm.Seconds()*span; rate < least {
+		t.Fatalf("the walk proved %.0f sequences a second of a cold stream, want at least %.0f", rate, least)
+	}
+	if most := int64(float64(elapsed)*interestWalkWarmDuty/float64(warm)) + 3; n > most {
+		t.Fatalf("the walk read %d cold blocks in %v, want at most %d", n, elapsed, most)
+	}
+}
+
+// checkReadOf reads how far the walk has read for the consumer (chkread).
+func checkReadOf(o *consumer) uint64 {
+	o.mu.RLock()
+	defer o.mu.RUnlock()
+	return o.chkread
+}
+
+// A paced pass that waits for its bucket, here for about 10 s, ends its wait for a request from a
+// consumer's reset, local or replicated, or a leader change (requestInterestWalkNow), and the
+// requested pass starts at once. After a request the pass ends at what it proved, leaving the cursor
+// where it reached; a reset instead puts the consumer's floor and cursor back. A pass also ends when
+// it has run for its wall-clock bound, within the bound and one read.
+func TestJetStreamInterestWalkRequestDoesNotWaitForAPacedPass(t *testing.T) {
+	for _, end := range []string{"request", "reset", "replicated-reset", "wall"} {
+		t.Run(end, func(t *testing.T) {
+			// A full bucket is 20 ms here, one read, and the next read waits 10 s for it.
+			duty := 0.002
+			testInterestWalkDuty.Store(&duty)
+			defer testInterestWalkDuty.Store(nil)
+			if end == "wall" {
+				wall := 300 * time.Millisecond
+				testInterestWalkPassWall.Store(&wall)
+				defer testInterestWalkPassWall.Store(nil)
+			}
+			s := RunBasicJetStreamServer(t)
+			defer s.Shutdown()
+			mset, empty, store := pacedWalkStream(t, s, 64*40, 20*time.Millisecond)
+
+			var mu sync.Mutex
+			var starts, ends []time.Time
+			started := func(walked *stream) {
+				if walked == mset {
+					mu.Lock()
+					starts = append(starts, time.Now())
+					mu.Unlock()
+				}
+			}
+			testInterestWalkAfterState.Store(&started)
+			defer testInterestWalkAfterState.Store(nil)
+			ended := func(walked *stream) {
+				if walked == mset {
+					mu.Lock()
+					ends = append(ends, time.Now())
+					mu.Unlock()
+				}
+			}
+			testInterestWalkBeforeCompact.Store(&ended)
+			defer testInterestWalkBeforeCompact.Store(nil)
+			count := func(times *[]time.Time) int {
+				mu.Lock()
+				defer mu.Unlock()
+				return len(*times)
+			}
+
+			mset.requestInterestWalkInBackground(interestWalkState)
+			checkFor(t, 5*time.Second, 10*time.Millisecond, func() error {
+				if store.reads.Load() < 1 {
+					return errors.New("the walk has not read")
+				}
+				return nil
+			})
+			// The pass is waiting for its bucket now.
+			time.Sleep(100 * time.Millisecond)
+			require_Equal(t, store.reads.Load(), 1)
+			require_Equal(t, count(&ends), 0)
+
+			// The passes are counted from here: the requested pass is the next one to start.
+			asked, before := time.Now(), count(&starts)
+			switch end {
+			case "request":
+				mset.requestInterestWalkNow(interestWalkState)
+			case "reset":
+				_, _, err := empty.resetStartingSeq(1, _EMPTY_, false, false)
+				require_NoError(t, err)
+			case "replicated-reset":
+				var buf [9]byte
+				buf[0] = byte(resetSeqOp)
+				binary.LittleEndian.PutUint64(buf[1:], 1)
+				require_NoError(t, s.getJetStream().applyConsumerMsgOp(empty, buf[:]))
+			}
+			checkFor(t, 2*time.Second, 5*time.Millisecond, func() error {
+				if count(&ends) < 1 {
+					return errors.New("the waiting pass has not ended")
+				}
+				return nil
+			})
+			switch end {
+			case "request", "wall":
+				// It ended at what it proved, past the message it read, and the cursor stays there.
+				floor := checkFloorOf(empty)
+				require_True(t, floor > 1)
+				require_Equal(t, checkReadOf(empty), floor)
+			default:
+				// The reset put EMPTY back to its start, and the ended pass did not raise it again.
+				require_Equal(t, checkFloorOf(empty), 1)
+				require_Equal(t, checkReadOf(empty), 0)
+			}
+			if end != "wall" {
+				// The requested pass started at once.
+				checkFor(t, 500*time.Millisecond, 5*time.Millisecond, func() error {
+					if count(&starts) <= before {
+						return fmt.Errorf("the requested pass has not started %v after the request", time.Since(asked))
+					}
+					return nil
+				})
+			} else {
+				// The bound is checked before each read and in each wait, so the pass ran for at least
+				// its 300 ms and at most that and one 20 ms read, here with no wait for the lock.
+				mu.Lock()
+				took := ends[0].Sub(starts[0])
+				mu.Unlock()
+				if took < 300*time.Millisecond || took > 300*time.Millisecond+20*time.Millisecond+200*time.Millisecond {
+					t.Fatalf("the pass ran for %v, want its 300 ms bound plus at most one 20 ms read", took)
+				}
+			}
+		})
+	}
+}
+
+// The wall-clock bound is checked before each read, not only in the waits for the bucket: a read
+// that waits for the store's lock past the bound is the pass's last, so the pass ends within its
+// bound, one read and that read's wait for the lock. A wait for a mutex cannot be ended early.
+func TestJetStreamInterestWalkWallBoundsAPassBeyondALockWait(t *testing.T) {
+	for _, held := range []bool{true, false} {
+		t.Run(fmt.Sprintf("lock-held=%v", held), func(t *testing.T) {
+			s := RunBasicJetStreamServer(t)
+			defer s.Shutdown()
+			mset, err := s.globalAccount().addStream(&StreamConfig{Name: "TEST", Subjects: []string{"x", "nomatch.*"}, Retention: InterestPolicy, Storage: FileStorage})
+			require_NoError(t, err)
+			probe := walkProbe(t, mset)
+			o, err := mset.addConsumer(&ConsumerConfig{Durable: "EMPTY", FilterSubject: "nomatch.*", AckPolicy: AckExplicit})
+			require_NoError(t, err)
+			for range 500 {
+				_, _, err = probe.StoreMsg("x", nil, nil, 0)
+				require_NoError(t, err)
+			}
+			// EMPTY has message 500 pending, so the pass walks it up to there, does not probe the
+			// subject index for it and takes the store's lock first in its first read; nothing it
+			// was delivered matches, so the pass reads all eight spans for it.
+			o.mu.Lock()
+			err = o.setStoreState(&ConsumerState{
+				Delivered: SequencePair{Consumer: 1, Stream: 500},
+				Pending:   map[uint64]*Pending{500: {Sequence: 1, Timestamp: time.Now().UnixNano()}},
+			})
+			o.mu.Unlock()
+			require_NoError(t, err)
+			zero := 0
+			testInterestProbeMaxSubjects.Store(&zero)
+			defer testInterestProbeMaxSubjects.Store(nil)
+			testInterestWalkReadSpan.Store(64)
+			defer testInterestWalkReadSpan.Store(0)
+			wall := 50 * time.Millisecond
+			testInterestWalkPassWall.Store(&wall)
+			defer testInterestWalkPassWall.Store(nil)
+			var ss StreamState
+			probe.FastState(&ss)
+
+			const lockHeld = 250 * time.Millisecond
+			fs := probe.StreamStore.(*fileStore)
+			if held {
+				fs.mu.Lock()
+				go func() {
+					time.Sleep(lockHeld)
+					fs.mu.Unlock()
+				}()
+			}
+			began := time.Now()
+			_, ended, _ := mset.checkInterestFloors(&ss, true)
+			took := time.Since(began)
+			if !held {
+				// Control: with the lock free the pass reads every span well within its bound.
+				require_False(t, ended)
+				require_True(t, probe.reads.Load() > 1)
+				return
+			}
+			require_True(t, ended)
+			require_Equal(t, probe.reads.Load(), 1)
+			if took > lockHeld+wall+200*time.Millisecond {
+				t.Fatalf("the pass ran for %v, want at most the %v lock wait, its %v bound and one read", took, lockHeld, wall)
+			}
+		})
+	}
+}
+
+// Paced, the state walk still finishes its sweep: every pass that reads raises EMPTY's check floor,
+// until it reaches the end of the stream. Each pass ends at a 200 ms wall-clock bound, so the sweep
+// takes several, each resuming where the last stopped. A pass that reads nothing is not judged.
+func TestJetStreamInterestWalkStillConvergesWhenPaced(t *testing.T) {
+	duty := 0.1
+	testInterestWalkDuty.Store(&duty)
+	defer testInterestWalkDuty.Store(nil)
+	wall := 200 * time.Millisecond
+	testInterestWalkPassWall.Store(&wall)
+	defer testInterestWalkPassWall.Store(nil)
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+	// 60 spans of 20 ms reads: 1.2 s of reads, more than the full bucket's 1 s, so the last of
+	// them wait for it, and more than one 200 ms pass holds.
+	mset, empty, store := pacedWalkStream(t, s, 64*60, 20*time.Millisecond)
+	var ss StreamState
+	mset.store.FastState(&ss)
+
+	type pass struct {
+		reads int64
+		floor uint64
+	}
+	var mu sync.Mutex
+	passes := []pass{{store.reads.Load(), checkFloorOf(empty)}}
+	record := func(walked *stream) {
+		if walked == mset {
+			mu.Lock()
+			passes = append(passes, pass{store.reads.Load(), checkFloorOf(empty)})
+			mu.Unlock()
+		}
+	}
+	testInterestWalkBeforeCompact.Store(&record)
+	defer testInterestWalkBeforeCompact.Store(nil)
+	mset.requestInterestWalkInBackground(interestWalkState)
+	checkFor(t, 20*time.Second, 50*time.Millisecond, func() error {
+		if floor := checkFloorOf(empty); floor < ss.LastSeq+1 {
+			return fmt.Errorf("EMPTY's check floor is %d, want %d", floor, ss.LastSeq+1)
+		}
+		return nil
+	})
+	mu.Lock()
+	defer mu.Unlock()
+	var judged int
+	for i := 1; i < len(passes) && passes[i-1].floor < ss.LastSeq+1; i++ {
+		if passes[i].reads == passes[i-1].reads {
+			continue
+		}
+		judged++
+		if passes[i].floor <= passes[i-1].floor {
+			t.Fatalf("pass %d read %d spans and left EMPTY's check floor at %d: %v", i, passes[i].reads-passes[i-1].reads, passes[i].floor, passes)
+		}
+	}
+	// Paced: the sweep took more than one pass that read.
+	require_True(t, judged > 1)
+}
+
+// A pass that the apply loop ends early still finishes each check floor at the first sequence it
+// did not read, so a consumer whose filter matches nothing, and which the subject index does not
+// answer, reaches the end of the stream over passes, while a consumer that wants every message
+// keeps its floor at the first.
+func TestJetStreamInterestWalkEndedPassStillAdvancesAFloor(t *testing.T) {
+	const span = 64
+	for _, storage := range []StorageType{FileStorage, MemoryStorage} {
+		t.Run(storage.String(), func(t *testing.T) {
+			s := RunBasicJetStreamServer(t)
+			defer s.Shutdown()
+			mset, err := s.globalAccount().addStream(&StreamConfig{Name: "TEST", Subjects: []string{"keep.1", "nomatch.*"}, Retention: InterestPolicy, Storage: storage})
+			require_NoError(t, err)
+			holder, err := mset.addConsumer(&ConsumerConfig{Durable: "HOLDER", FilterSubject: "keep.1", AckPolicy: AckExplicit})
+			require_NoError(t, err)
+			empty, err := mset.addConsumer(&ConsumerConfig{Durable: "EMPTY", FilterSubject: "nomatch.*", AckPolicy: AckExplicit})
+			require_NoError(t, err)
+			probe := walkProbe(t, mset)
+			for range 4000 {
+				_, _, err = probe.StoreMsg("keep.1", nil, nil, 0)
+				require_NoError(t, err)
+			}
+			// The subject index is too large to walk, so EMPTY's floor comes from reads.
+			zero := 0
+			testInterestProbeMaxSubjects.Store(&zero)
+			defer testInterestProbeMaxSubjects.Store(nil)
+			testInterestWalkReadSpan.Store(span)
+			defer testInterestWalkReadSpan.Store(0)
+			// Each pass reads four times, and then the apply loop lags.
+			var checks atomic.Int32
+			lags := func(walked *stream) bool { return walked == mset && checks.Add(1) > 4 }
+			testInterestWalkApplyLags.Store(&lags)
+			defer testInterestWalkApplyLags.Store(nil)
+
+			var ss StreamState
+			probe.FastState(&ss)
+			floor := checkFloorOf(empty)
+			for pass := 1; floor < ss.LastSeq+1; pass++ {
+				if pass > 50 {
+					t.Fatalf("EMPTY's check floor is %d after 50 passes, want %d", floor, ss.LastSeq+1)
+				}
+				checks.Store(0)
+				mset.walkInterestState()
+				next := checkFloorOf(empty)
+				if next < min(floor+2*span, ss.LastSeq+1) {
+					t.Fatalf("pass %d moved EMPTY's check floor from %d to %d, want at least %d", pass, floor, next, floor+2*span)
+				}
+				require_Equal(t, checkFloorOf(holder), 1)
+				floor = next
+			}
+			require_Equal(t, floor, ss.LastSeq+1)
+			probe.FastState(&ss)
+			require_Equal(t, ss.Msgs, 4000)
+		})
+	}
+}
+
+// A consumer's check floor never passes a stored message its filter matches that it has not been
+// delivered, when a pass ends before the message or reaches it, so the walk's compaction keeps it.
+func TestJetStreamInterestWalkKeepsAnUndeliveredMatch(t *testing.T) {
+	for _, storage := range []StorageType{FileStorage, MemoryStorage} {
+		t.Run(storage.String(), func(t *testing.T) {
+			s := RunBasicJetStreamServer(t)
+			defer s.Shutdown()
+			mset, err := s.globalAccount().addStream(&StreamConfig{Name: "TEST", Subjects: []string{"a.*", "x"}, Retention: InterestPolicy, Storage: storage})
+			require_NoError(t, err)
+			o, err := mset.addConsumer(&ConsumerConfig{Durable: "A", FilterSubject: "a.*", AckPolicy: AckExplicit})
+			require_NoError(t, err)
+			probe := walkProbe(t, mset)
+			for range 1000 {
+				_, _, err = probe.StoreMsg("x", nil, nil, 0)
+				require_NoError(t, err)
+			}
+			seq, _, err := probe.StoreMsg("a.1", nil, nil, 0)
+			require_NoError(t, err)
+			// The subject index is not walked, so the passes read toward the message.
+			zero := 0
+			testInterestProbeMaxSubjects.Store(&zero)
+			defer testInterestProbeMaxSubjects.Store(nil)
+			testInterestWalkReadSpan.Store(64)
+			defer testInterestWalkReadSpan.Store(0)
+			var smv StoreMsg
+
+			// The first pass reads two spans, and then the apply loop lags.
+			var checks atomic.Int32
+			lags := func(walked *stream) bool { return walked == mset && checks.Add(1) > 2 }
+			testInterestWalkApplyLags.Store(&lags)
+			defer testInterestWalkApplyLags.Store(nil)
+			mset.walkInterestState()
+			require_True(t, checks.Load() > 2)
+			require_True(t, checkFloorOf(o) <= seq)
+			_, err = probe.LoadMsg(seq, &smv)
+			require_NoError(t, err)
+
+			current := func(walked *stream) bool { return false }
+			testInterestWalkApplyLags.Store(&current)
+			mset.walkInterestState()
+			require_Equal(t, checkFloorOf(o), seq)
+			_, err = probe.LoadMsg(seq, &smv)
+			require_NoError(t, err)
+		})
+	}
+}
+
+// A pass that ends before it reads a message a consumer acknowledged leaves that consumer's check
+// floor at or below the message, so a later pass reads it again and removes it when its removal was
+// lost. Here B wants every "b" message and holds the compaction at 1, so only A's walk removes the
+// message it acknowledged, which sits past the first batch the pass reads.
+func TestJetStreamInterestWalkEndedPassRereadsAnAcknowledgedMessage(t *testing.T) {
+	const acked = 2 * interestWalkBatch
+	for _, storage := range []StorageType{FileStorage, MemoryStorage} {
+		t.Run(storage.String(), func(t *testing.T) {
+			s := RunBasicJetStreamServer(t)
+			defer s.Shutdown()
+			mset, err := s.globalAccount().addStream(&StreamConfig{Name: "TEST", Subjects: []string{"a", "b"}, Retention: InterestPolicy, Storage: storage})
+			require_NoError(t, err)
+			a, err := mset.addConsumer(&ConsumerConfig{Durable: "A", FilterSubject: "a", AckPolicy: AckExplicit})
+			require_NoError(t, err)
+			b, err := mset.addConsumer(&ConsumerConfig{Durable: "B", FilterSubject: "b", AckPolicy: AckExplicit})
+			require_NoError(t, err)
+			probe := walkProbe(t, mset)
+			for seq := 1; seq <= acked; seq++ {
+				subj := "b"
+				if seq == acked {
+					subj = "a"
+				}
+				_, _, err = probe.StoreMsg(subj, nil, nil, 0)
+				require_NoError(t, err)
+			}
+			// A has acknowledged the "a" message, and the removal its acknowledgement made was lost.
+			a.mu.Lock()
+			err = a.setStoreState(&ConsumerState{
+				Delivered: SequencePair{Consumer: 1, Stream: acked},
+				AckFloor:  SequencePair{Consumer: 1, Stream: acked},
+			})
+			a.chkflr = 0
+			a.mu.Unlock()
+			require_NoError(t, err)
+
+			// The first pass reads one batch, which stops short of the acknowledged message, and
+			// then the apply loop lags.
+			var checks atomic.Int32
+			lags := func(walked *stream) bool { return walked == mset && checks.Add(1) > 1 }
+			testInterestWalkApplyLags.Store(&lags)
+			defer testInterestWalkApplyLags.Store(nil)
+			mset.walkInterestState()
+			require_True(t, checks.Load() > 1)
+			require_True(t, checkFloorOf(a) <= acked)
+
+			current := func(walked *stream) bool { return false }
+			testInterestWalkApplyLags.Store(&current)
+			mset.walkInterestState()
+			var ss StreamState
+			probe.FastState(&ss)
+			require_Equal(t, ss.Msgs, acked-1)
+			var smv StoreMsg
+			_, err = probe.LoadMsg(1, &smv)
+			require_NoError(t, err)
+			require_Equal(t, checkFloorOf(b), 1)
+		})
+	}
+}
+
+// A message a consumer has pending stays when its record cannot be read: the pass that meets the bad
+// record ends there and proves nothing past it, so no floor and no compaction passes the message.
+func TestJetStreamInterestWalkKeepsAPendingMessageWithABadRecord(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+	mset, err := s.globalAccount().addStream(&StreamConfig{Name: "TEST", Subjects: []string{"a", "x"}, Retention: InterestPolicy, Storage: FileStorage})
+	require_NoError(t, err)
+	o, err := mset.addConsumer(&ConsumerConfig{Durable: "A", FilterSubject: "a", AckPolicy: AckExplicit})
+	require_NoError(t, err)
+	probe := walkProbe(t, mset)
+	for _, subj := range []string{"x", "a", "x"} {
+		_, _, err = probe.StoreMsg(subj, nil, []byte("payload"), 0)
+		require_NoError(t, err)
+	}
+	// A was delivered message 2 and has not acknowledged it.
+	o.mu.Lock()
+	err = o.setStoreState(&ConsumerState{
+		Delivered: SequencePair{Consumer: 1, Stream: 2},
+		Pending:   map[uint64]*Pending{2: {Sequence: 1, Timestamp: time.Now().UnixNano()}},
+	})
+	o.chkflr = 0
+	o.mu.Unlock()
+	require_NoError(t, err)
+	// Message 2's checksum is damaged, and not checked yet.
+	fs := probe.StreamStore.(*fileStore)
+	require_NoError(t, fs.FlushAllPending())
+	fs.mu.RLock()
+	mb := fs.blks[0]
+	fs.mu.RUnlock()
+	mb.mu.Lock()
+	if mb.cacheNotLoaded() {
+		err = mb.loadMsgsWithLock()
+	}
+	if err == nil {
+		var ri, rl uint32
+		if ri, rl, _, err = mb.slotInfo(int(2 - mb.cache.fseq)); err == nil {
+			mb.cache.buf[ri+rl-1] ^= 0xff
+			mb.cache.idx[2-mb.cache.fseq] &^= cbit
+		}
+	}
+	mb.mu.Unlock()
+	require_NoError(t, err)
+
+	mset.walkInterestState()
+	var ss StreamState
+	probe.FastState(&ss)
+	require_True(t, ss.FirstSeq <= 2)
+	require_True(t, checkFloorOf(o) <= 2)
+}
+
+// One read of a pass reads in no more blocks than the pass's budget has left: a read whose span holds
+// more blocks than that stops at the last block the budget allows.
+func TestJetStreamInterestWalkPassLoadsNoMoreBlocksThanItsBudget(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+	cfg := &StreamConfig{Name: "TEST", Subjects: []string{"keep", "nomatch.*"}, Retention: InterestPolicy, Storage: FileStorage}
+	mset, err := s.globalAccount().addStreamWithStore(cfg, &FileStoreConfig{BlockSize: 1024})
+	require_NoError(t, err)
+	empty, err := mset.addConsumer(&ConsumerConfig{Durable: "EMPTY", FilterSubject: "nomatch.*", AckPolicy: AckExplicit})
+	require_NoError(t, err)
+	probe := walkProbe(t, mset)
+	// One message to a block: a span of the walk covers interestWalkReadSpan blocks.
+	payload := make([]byte, 900)
+	for range interestWalkReadSpan + 52 {
+		_, _, err = probe.StoreMsg("keep", nil, payload, 0)
+		require_NoError(t, err)
+	}
+	fs := probe.StreamStore.(*fileStore)
+	require_NoError(t, fs.FlushAllPending())
+	fileStoreDropCaches(fs)
+	// The subject index is not walked, so EMPTY's floor comes from reads.
+	zero := 0
+	testInterestProbeMaxSubjects.Store(&zero)
+	defer testInterestProbeMaxSubjects.Store(nil)
+
+	before := fs.cacheLoads()
+	var ss StreamState
+	probe.FastState(&ss)
+	_, ended, _ := mset.checkInterestFloors(&ss, false)
+	if loads := fs.cacheLoads() - before; loads > interestWalkPassBlocks {
+		t.Fatalf("the pass loaded %d blocks, want at most %d", loads, interestWalkPassBlocks)
+	}
+	require_True(t, ended)
+	floor := checkFloorOf(empty)
+	require_True(t, floor > 1 && floor <= interestWalkPassBlocks+1)
+}
+
+// A message still in the consumer's redelivered set below its ack floor reached its maximum
+// deliveries without an ack, and stays (needAck), holding the check floor, through an ended pass and
+// whole ones; a message the consumer acknowledged goes, and its pending message stays.
+func TestJetStreamInterestWalkKeepsRedeliveredMessagesBelowTheAckFloor(t *testing.T) {
+	for _, storage := range []StorageType{FileStorage, MemoryStorage} {
+		t.Run(storage.String(), func(t *testing.T) {
+			s := RunBasicJetStreamServer(t)
+			defer s.Shutdown()
+			mset, err := s.globalAccount().addStream(&StreamConfig{Name: "TEST", Subjects: []string{"a"}, Retention: InterestPolicy, Storage: storage})
+			require_NoError(t, err)
+			o, err := mset.addConsumer(&ConsumerConfig{Durable: "A", FilterSubject: "a", AckPolicy: AckExplicit})
+			require_NoError(t, err)
+			probe := walkProbe(t, mset)
+			for range 4 {
+				_, _, err = probe.StoreMsg("a", nil, nil, 0)
+				require_NoError(t, err)
+			}
+			// Message 1 reached its maximum deliveries, A acknowledged 2, and has 3 pending, also
+			// redelivered.
+			now := time.Now().UnixNano()
+			o.mu.Lock()
+			err = o.setStoreState(&ConsumerState{
+				Delivered:   SequencePair{Consumer: 5, Stream: 3},
+				AckFloor:    SequencePair{Consumer: 4, Stream: 2},
+				Pending:     map[uint64]*Pending{3: {Sequence: 5, Timestamp: now}},
+				Redelivered: map[uint64]uint64{1: 1, 3: 1},
+			})
+			o.chkflr = 0
+			o.mu.Unlock()
+			require_NoError(t, err)
+			var smv StoreMsg
+
+			// A pass ended after its first read.
+			var checks atomic.Int32
+			lags := func(walked *stream) bool { return walked == mset && checks.Add(1) > 2 }
+			testInterestWalkApplyLags.Store(&lags)
+			defer testInterestWalkApplyLags.Store(nil)
+			mset.walkInterestState()
+			require_Equal(t, checkFloorOf(o), 1)
+
+			current := func(walked *stream) bool { return false }
+			testInterestWalkApplyLags.Store(&current)
+			for range 2 {
+				mset.walkInterestState()
+			}
+			require_Equal(t, checkFloorOf(o), 1)
+			for _, seq := range []uint64{1, 3, 4} {
+				_, err = probe.LoadMsg(seq, &smv)
+				require_NoError(t, err)
+			}
+			_, err = probe.LoadMsg(2, &smv)
+			require_Error(t, err)
+		})
+	}
+}
+
+// A message that reached its maximum deliveries stays after a later message's ack moves the ack floor
+// past it, as it does without a walk.
+func TestJetStreamInterestWalkKeepsAMaxDeliveredMessage(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+	nc, js := jsClientConnect(t, s)
+	defer nc.Close()
+	mset, err := s.globalAccount().addStream(&StreamConfig{Name: "TEST", Subjects: []string{"one", "two"}, Retention: InterestPolicy, Storage: MemoryStorage})
+	require_NoError(t, err)
+	o, err := mset.addConsumer(&ConsumerConfig{Durable: "A", AckPolicy: AckExplicit, MaxDeliver: 1, AckWait: time.Minute})
+	require_NoError(t, err)
+	sub, err := js.PullSubscribe(_EMPTY_, "A", nats.Bind("TEST", "A"))
+	require_NoError(t, err)
+	for _, subj := range []string{"one", "two"} {
+		_, err = js.Publish(subj, nil)
+		require_NoError(t, err)
+	}
+	msgs, err := sub.Fetch(2, nats.MaxWait(time.Second))
+	require_NoError(t, err)
+	require_Len(t, len(msgs), 2)
+	o.mu.Lock()
+	maxed := o.hasMaxDeliveries(1)
+	o.mu.Unlock()
+	require_True(t, maxed)
+	require_NoError(t, msgs[1].AckSync())
+	state, err := o.store.State()
+	require_NoError(t, err)
+	require_Equal(t, state.AckFloor.Stream, 2)
+
+	mset.walkInterestState()
+	var smv StoreMsg
+	_, err = mset.store.LoadMsg(1, &smv)
+	require_NoError(t, err)
+	require_Equal(t, checkFloorOf(o), 1)
+}
+
+// interleaveStore runs a function once, at the walk's next call of the store method it is set for,
+// so that the stream changes at that point of a pass. Only the walk reads up to a sequence and probes
+// the subject index.
+type interleaveStore struct {
+	StreamStore
+	beforeRead, afterProbe, beforeCompact atomic.Pointer[func()]
+}
+
+// interleave holds the stream's walk guard, so that only the test's own passes run, and puts an
+// interleaveStore in front of the stream's store. It is called before the test adds consumers, which
+// read the store without the stream's lock.
+func interleave(t *testing.T, mset *stream) *interleaveStore {
+	t.Helper()
+	unpacedInterestWalks(t)
+	checkFor(t, 5*time.Second, 10*time.Millisecond, func() error {
+		if !mset.cisrun.CompareAndSwap(false, true) {
+			return errors.New("an interest walk is running")
+		}
+		return nil
+	})
+	t.Cleanup(func() { mset.cisrun.Store(false) })
+	mset.mu.Lock()
+	defer mset.mu.Unlock()
+	s := &interleaveStore{StreamStore: mset.store}
+	mset.store = s
+	return s
+}
+
+func runOnce(f *atomic.Pointer[func()]) {
+	if fn := f.Swap(nil); fn != nil {
+		(*fn)()
+	}
+}
+
+func (s *interleaveStore) LoadNextMsgMultiUpTo(sl *gsl.SimpleSublist, start, stop uint64, rb *BoundedRead, sm *StoreMsg) (*StoreMsg, uint64, error) {
+	runOnce(&s.beforeRead)
+	return s.StreamStore.LoadNextMsgMultiUpTo(sl, start, stop, rb, sm)
+}
+
+func (s *interleaveStore) ProbeFirstSeqs(sl *gsl.SimpleSublist, out []SubjectSeq) ([]SubjectSeq, bool) {
+	res, ok := s.StreamStore.ProbeFirstSeqs(sl, out)
+	runOnce(&s.afterProbe)
+	return res, ok
+}
+
+func (s *interleaveStore) Compact(seq uint64) (uint64, error) {
+	runOnce(&s.beforeCompact)
+	return s.StreamStore.Compact(seq)
+}
+
+// A removal at the head of the stream during a read up to the sequence before a consumer joins the
+// pass does not let the read's answer pass that sequence, so the joining consumer's message stays.
+func TestJetStreamInterestWalkKeepsAJoiningConsumersMessageWhenTheHeadMoves(t *testing.T) {
+	for _, storage := range []StorageType{FileStorage, MemoryStorage} {
+		t.Run(storage.String(), func(t *testing.T) {
+			s := RunBasicJetStreamServer(t)
+			defer s.Shutdown()
+			mset, err := s.globalAccount().addStream(&StreamConfig{Name: "TEST", Subjects: []string{"other", "wanted", "absent.*"}, Retention: InterestPolicy, Storage: storage})
+			require_NoError(t, err)
+			store := interleave(t, mset)
+			_, err = mset.addConsumer(&ConsumerConfig{Durable: "A", FilterSubject: "absent.*", AckPolicy: AckExplicit})
+			require_NoError(t, err)
+			b, err := mset.addConsumer(&ConsumerConfig{Durable: "B", FilterSubject: "wanted", DeliverPolicy: DeliverByStartSequence, OptStartSeq: 2, AckPolicy: AckExplicit})
+			require_NoError(t, err)
+			for _, subj := range []string{"other", "wanted", "other"} {
+				_, _, err = store.StoreMsg(subj, nil, nil, 0)
+				require_NoError(t, err)
+			}
+			// The subject index is not walked, so A's floor comes from reads, the first of them up
+			// to 1, B's start, and message 1 goes before it.
+			zero := 0
+			testInterestProbeMaxSubjects.Store(&zero)
+			defer testInterestProbeMaxSubjects.Store(nil)
+			removeFirst := func() {
+				_, err := store.RemoveMsg(1)
+				require_NoError(t, err)
+			}
+			store.beforeRead.Store(&removeFirst)
+
+			mset.walkInterestState()
+			var smv StoreMsg
+			_, err = store.LoadMsg(2, &smv)
+			require_NoError(t, err)
+			require_Equal(t, checkFloorOf(b), 2)
+		})
+	}
+}
+
+// A filter update during a pass makes the pass leave the consumer's check floor alone, and puts the
+// floor back to the ack floor, so a message only the new filter matches stays.
+func TestJetStreamInterestWalkFilterUpdateDuringAPass(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+	mset, err := s.globalAccount().addStream(&StreamConfig{Name: "TEST", Subjects: []string{"old", "new"}, Retention: InterestPolicy, Storage: MemoryStorage})
+	require_NoError(t, err)
+	store := interleave(t, mset)
+	a, err := mset.addConsumer(&ConsumerConfig{Durable: "A", FilterSubject: "old", AckPolicy: AckExplicit})
+	require_NoError(t, err)
+	b, err := mset.addConsumer(&ConsumerConfig{Durable: "B", FilterSubject: "new", AckPolicy: AckExplicit})
+	require_NoError(t, err)
+	_, _, err = store.StoreMsg("new", nil, nil, 0)
+	require_NoError(t, err)
+	b.mu.Lock()
+	err = b.setStoreState(&ConsumerState{Delivered: SequencePair{Consumer: 1, Stream: 1}, AckFloor: SequencePair{Consumer: 1, Stream: 1}})
+	b.mu.Unlock()
+	require_NoError(t, err)
+	update := func() {
+		cfg := a.config()
+		cfg.FilterSubject = "new"
+		require_NoError(t, a.updateConfig(&cfg))
+	}
+	store.afterProbe.Store(&update)
+
+	mset.walkInterestState()
+	var smv StoreMsg
+	_, err = store.LoadMsg(1, &smv)
+	require_NoError(t, err)
+	require_Equal(t, checkFloorOf(a), 1)
+}
+
+// A pass's Compact and a filter update's change of the filters and the check floor each hold the
+// stream's cmpMu, so the Compact never runs on a floor the update has lowered: the update is either
+// seen by the pass's last check of the consumers' resets, or takes effect after the Compact.
+func TestJetStreamInterestWalkFilterUpdateWaitsForTheCompact(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+	mset, err := s.globalAccount().addStream(&StreamConfig{Name: "TEST", Subjects: []string{"old", "new"}, Retention: InterestPolicy, Storage: MemoryStorage})
+	require_NoError(t, err)
+	store := interleave(t, mset)
+	a, err := mset.addConsumer(&ConsumerConfig{Durable: "A", FilterSubject: "old", AckPolicy: AckExplicit})
+	require_NoError(t, err)
+	_, _, err = store.StoreMsg("new", nil, nil, 0)
+	require_NoError(t, err)
+	held := func() bool {
+		if mset.cmpMu.TryLock() {
+			mset.cmpMu.Unlock()
+			return false
+		}
+		return true
+	}
+	var compactHolds, updateHolds atomic.Bool
+	checkCompact := func() { compactHolds.Store(held()) }
+	store.beforeCompact.Store(&checkCompact)
+	checkUpdate := func(o *consumer) {
+		if o == a {
+			updateHolds.Store(held())
+		}
+	}
+	testInterestFloorResetLocked.Store(&checkUpdate)
+	defer testInterestFloorResetLocked.Store(nil)
+
+	mset.walkInterestState()
+	cfg := a.config()
+	cfg.FilterSubject = "new"
+	require_NoError(t, a.updateConfig(&cfg))
+	require_True(t, compactHolds.Load())
+	require_True(t, updateHolds.Load())
+}
+
+// A state a consumer installs, from a snapshot a follower applies or from a meta assignment or a
+// restore, can want a message again that the walk found unwanted, here one delivered as often as it
+// may below the state's ack floor: the install puts the consumer's check floor back while it holds
+// the stream's cmpMu, so the walk keeps the message.
+func TestJetStreamInterestWalkStateInstallResetsTheFloor(t *testing.T) {
+	for _, install := range []string{"snapshot", "state"} {
+		t.Run(install, func(t *testing.T) {
+			s := RunBasicJetStreamServer(t)
+			defer s.Shutdown()
+			nc, js := jsClientConnect(t, s)
+			defer nc.Close()
+			mset, err := s.globalAccount().addStream(&StreamConfig{Name: "TEST", Subjects: []string{"one", "two"}, Retention: InterestPolicy, Storage: MemoryStorage})
+			require_NoError(t, err)
+			store := interleave(t, mset)
+			a, err := mset.addConsumer(&ConsumerConfig{Durable: "A", AckPolicy: AckExplicit, MaxDeliver: 1, AckWait: time.Minute})
+			require_NoError(t, err)
+			_, err = mset.addConsumer(&ConsumerConfig{Durable: "B", FilterSubject: "one", AckPolicy: AckExplicit})
+			require_NoError(t, err)
+			subA, err := js.PullSubscribe(_EMPTY_, "A", nats.Bind("TEST", "A"))
+			require_NoError(t, err)
+			subB, err := js.PullSubscribe("one", "B", nats.Bind("TEST", "B"))
+			require_NoError(t, err)
+			_, err = js.Publish("one", nil)
+			require_NoError(t, err)
+			fetch := func(sub *nats.Subscription) *nats.Msg {
+				t.Helper()
+				msgs, err := sub.Fetch(1, nats.MaxWait(time.Second))
+				require_NoError(t, err)
+				require_Len(t, len(msgs), 1)
+				return msgs[0]
+			}
+			// A acknowledges message 1, which B still wants, and a pass moves A's floor past it.
+			require_NoError(t, fetch(subA).AckSync())
+			mset.walkInterestState()
+			require_Equal(t, checkFloorOf(a), 2)
+
+			// A installs a state in which message 1 was delivered as often as it may and message 2
+			// acknowledged.
+			var resets, held atomic.Int32
+			checkReset := func(o *consumer) {
+				if o != a {
+					return
+				}
+				resets.Add(1)
+				if mset.cmpMu.TryLock() {
+					mset.cmpMu.Unlock()
+				} else {
+					held.Add(1)
+				}
+			}
+			testInterestFloorResetLocked.Store(&checkReset)
+			defer testInterestFloorResetLocked.Store(nil)
+			_, _, err = store.StoreMsg("two", nil, nil, 0)
+			require_NoError(t, err)
+			state := &ConsumerState{
+				Delivered:   SequencePair{Consumer: 2, Stream: 2},
+				AckFloor:    SequencePair{Consumer: 2, Stream: 2},
+				Redelivered: map[uint64]uint64{1: 1},
+			}
+			if install == "snapshot" {
+				require_NoError(t, a.setLeader(false, 0))
+				entry := &CommittedEntry{Entries: []*Entry{{Type: EntrySnapshot, Data: encodeConsumerState(state)}}}
+				require_NoError(t, s.getJetStream().applyConsumerEntries(a, entry))
+			} else {
+				require_NoError(t, a.installState(state))
+			}
+			require_Equal(t, checkFloorOf(a), 1)
+			require_Equal(t, resets.Load(), 1)
+			require_Equal(t, held.Load(), 1)
+
+			// B acknowledges message 1, and a pass compacts on the floors.
+			require_NoError(t, fetch(subB).AckSync())
+			mset.walkInterestState()
+			var smv StoreMsg
+			_, err = store.LoadMsg(1, &smv)
+			require_NoError(t, err)
+		})
+	}
+}
+
+// A consumer that switches its filter away from a message it was delivered as often as it may, and
+// back, wants the message again (needAck), so its check floor goes back to it, and the walk keeps it
+// once the other consumer that held it acknowledges it.
+func TestJetStreamInterestWalkFilterSwitchBackKeepsAMaxDeliveredMessage(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+	nc, js := jsClientConnect(t, s)
+	defer nc.Close()
+	mset, err := s.globalAccount().addStream(&StreamConfig{Name: "TEST", Subjects: []string{"a.*", "b"}, Retention: InterestPolicy, Storage: MemoryStorage})
+	require_NoError(t, err)
+	store := interleave(t, mset)
+	a, err := mset.addConsumer(&ConsumerConfig{Durable: "A", FilterSubject: "a.*", AckPolicy: AckExplicit, MaxDeliver: 1, AckWait: time.Minute})
+	require_NoError(t, err)
+	_, err = mset.addConsumer(&ConsumerConfig{Durable: "B", FilterSubject: "a.1", AckPolicy: AckExplicit})
+	require_NoError(t, err)
+	subA, err := js.PullSubscribe("a.*", "A", nats.Bind("TEST", "A"))
+	require_NoError(t, err)
+	subB, err := js.PullSubscribe("a.1", "B", nats.Bind("TEST", "B"))
+	require_NoError(t, err)
+	for _, subj := range []string{"a.1", "a.2"} {
+		_, err = js.Publish(subj, nil)
+		require_NoError(t, err)
+	}
+	fetch := func(sub *nats.Subscription) *nats.Msg {
+		t.Helper()
+		msgs, err := sub.Fetch(1, nats.MaxWait(time.Second))
+		require_NoError(t, err)
+		require_Len(t, len(msgs), 1)
+		return msgs[0]
+	}
+	// A is delivered message 1 as often as it may, and acknowledges message 2.
+	fetch(subA)
+	a.mu.Lock()
+	maxed := a.hasMaxDeliveries(1)
+	a.mu.Unlock()
+	require_True(t, maxed)
+	require_NoError(t, fetch(subA).AckSync())
+	setFilter := func(filter string) {
+		t.Helper()
+		cfg := a.config()
+		cfg.FilterSubject = filter
+		require_NoError(t, a.updateConfig(&cfg))
+	}
+
+	// A switches its filter away, a pass moves its floor past message 1, and A switches back.
+	setFilter("b")
+	mset.walkInterestState()
+	require_True(t, checkFloorOf(a) > 1)
+	setFilter("a.*")
+	require_Equal(t, checkFloorOf(a), 1)
+
+	// B acknowledges message 1, and a pass compacts on the floors.
+	require_NoError(t, fetch(subB).AckSync())
+	mset.walkInterestState()
+	var smv StoreMsg
+	_, err = store.LoadMsg(1, &smv)
+	require_NoError(t, err)
+	require_Equal(t, checkFloorOf(a), 1)
+}
+
+// A message that reached its maximum deliveries stays when the consumer acknowledges a later message
+// after a pass read the stream's state, so that its ack floor is past the pass's last sequence.
+func TestJetStreamInterestWalkKeepsAMaxDeliveredMessageWhenTheAckFloorPassesThePass(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+	nc, js := jsClientConnect(t, s)
+	defer nc.Close()
+	mset, err := s.globalAccount().addStream(&StreamConfig{Name: "TEST", Subjects: []string{"one", "two"}, Retention: InterestPolicy, Storage: MemoryStorage})
+	require_NoError(t, err)
+	store := interleave(t, mset)
+	o, err := mset.addConsumer(&ConsumerConfig{Durable: "A", AckPolicy: AckExplicit, MaxDeliver: 1, AckWait: time.Minute})
+	require_NoError(t, err)
+	sub, err := js.PullSubscribe(_EMPTY_, "A", nats.Bind("TEST", "A"))
+	require_NoError(t, err)
+	_, err = js.Publish("one", nil)
+	require_NoError(t, err)
+	msgs, err := sub.Fetch(1, nats.MaxWait(time.Second))
+	require_NoError(t, err)
+	require_Len(t, len(msgs), 1)
+	o.mu.Lock()
+	maxed := o.hasMaxDeliveries(1)
+	o.mu.Unlock()
+	require_True(t, maxed)
+
+	// After the pass reads the stream's state, a second message is stored and acknowledged.
+	var once atomic.Bool
+	ackLater := func(walked *stream) {
+		if walked != mset || !once.CompareAndSwap(false, true) {
+			return
+		}
+		_, err := js.Publish("two", nil)
+		require_NoError(t, err)
+		msgs, err := sub.Fetch(1, nats.MaxWait(time.Second))
+		require_NoError(t, err)
+		require_Len(t, len(msgs), 1)
+		require_NoError(t, msgs[0].AckSync())
+		state, err := o.store.State()
+		require_NoError(t, err)
+		require_Equal(t, state.AckFloor.Stream, 2)
+	}
+	testInterestWalkAfterState.Store(&ackLater)
+	defer testInterestWalkAfterState.Store(nil)
+
+	mset.walkInterestState()
+	require_True(t, once.Load())
+	var smv StoreMsg
+	_, err = store.LoadMsg(1, &smv)
+	require_NoError(t, err)
+	require_Equal(t, checkFloorOf(o), 1)
+}
+
+// A consumer whose floor is held at a pending message, with more delivered messages after it than one
+// pass reads, does not make every pass start again at that message: the next pass resumes where the
+// last one stopped, so the floors of the consumers past it still rise, here U's to the stream's end.
+func TestJetStreamInterestWalkResumesPastAHeldFloor(t *testing.T) {
+	const numMsgs = 8 * interestWalkReadSpan
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+	mset, err := s.globalAccount().addStream(&StreamConfig{Name: "TEST", Subjects: []string{"keep.1", "nomatch.*"}, Retention: InterestPolicy, Storage: MemoryStorage})
+	require_NoError(t, err)
+	w, err := mset.addConsumer(&ConsumerConfig{Durable: "W", FilterSubject: "keep.1", AckPolicy: AckExplicit})
+	require_NoError(t, err)
+	_, err = mset.addConsumer(&ConsumerConfig{Durable: "V", FilterSubject: "keep.1", AckPolicy: AckExplicit})
+	require_NoError(t, err)
+	u, err := mset.addConsumer(&ConsumerConfig{Durable: "U", FilterSubject: "nomatch.*", AckPolicy: AckExplicit})
+	require_NoError(t, err)
+	probe := walkProbe(t, mset)
+	for range numMsgs {
+		_, _, err = probe.StoreMsg("keep.1", nil, nil, 0)
+		require_NoError(t, err)
+	}
+	// W was delivered all but the last 10 messages and holds the first one pending.
+	w.mu.Lock()
+	err = w.setStoreState(&ConsumerState{
+		Delivered: SequencePair{Consumer: numMsgs - 10, Stream: numMsgs - 10},
+		Pending:   map[uint64]*Pending{1: {Sequence: 1, Timestamp: time.Now().UnixNano()}},
+	})
+	w.mu.Unlock()
+	require_NoError(t, err)
+	// The subject index is not walked, so U's floor comes from reads.
+	zero := 0
+	testInterestProbeMaxSubjects.Store(&zero)
+	defer testInterestProbeMaxSubjects.Store(nil)
+	// Each pass reads a few batches, and then the apply loop lags, so no pass reaches the end.
+	var checks atomic.Int32
+	lags := func(walked *stream) bool { return walked == mset && checks.Add(1) > 3 }
+	testInterestWalkApplyLags.Store(&lags)
+	defer testInterestWalkApplyLags.Store(nil)
+
+	var ss StreamState
+	probe.FastState(&ss)
+	mset.walkInterestState()
+	first := checkFloorOf(u)
+	require_True(t, first > 1 && first < ss.LastSeq+1)
+	// The next pass resumes above W's pending message 1, which it does not read: W's floor stays,
+	// and the message with it.
+	var smv StoreMsg
+	for range 3 {
+		checks.Store(0)
+		mset.walkInterestState()
+		require_Equal(t, checkFloorOf(w), 1)
+		_, err = probe.LoadMsg(1, &smv)
+		require_NoError(t, err)
+		require_True(t, checkFloorOf(u) > first)
+	}
+	// A pass the apply loop lets run reaches the end for U.
+	current := func(walked *stream) bool { return false }
+	testInterestWalkApplyLags.Store(&current)
+	mset.walkInterestState()
+	require_Equal(t, checkFloorOf(u), ss.LastSeq+1)
+	require_Equal(t, checkFloorOf(w), 1)
+}
+
+// A consumer created to deliver only new messages has acknowledged nothing and wants nothing stored
+// before it, so it does not hold off the compaction of those messages, also when passes end before
+// they read anything; one created to deliver all messages does.
+func TestJetStreamInterestWalkNewConsumerHoldsOnlyWhatItWillReceive(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		policy DeliverPolicy
+		msgs   uint64
+	}{
+		{"New", DeliverNew, 0},
+		{"All", DeliverAll, 100},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			s := RunBasicJetStreamServer(t)
+			defer s.Shutdown()
+			mset, err := s.globalAccount().addStream(&StreamConfig{Name: "TEST", Subjects: []string{"foo"}, Retention: InterestPolicy, Storage: MemoryStorage})
+			require_NoError(t, err)
+			probe := walkProbe(t, mset)
+			for range 100 {
+				_, _, err = probe.StoreMsg("foo", nil, nil, 0)
+				require_NoError(t, err)
+			}
+			_, err = mset.addConsumer(&ConsumerConfig{Durable: "N", DeliverPolicy: test.policy, AckPolicy: AckExplicit})
+			require_NoError(t, err)
+
+			// The apply loop lags at the pass's first check, before any read.
+			lags := func(walked *stream) bool { return walked == mset }
+			testInterestWalkApplyLags.Store(&lags)
+			defer testInterestWalkApplyLags.Store(nil)
+			mset.walkInterestState()
+			var ss StreamState
+			probe.FastState(&ss)
+			require_Equal(t, ss.Msgs, test.msgs)
+		})
+	}
+}
+
+// A floor a pass leaves held, below where it resumed for the consumer, is read again once a pass
+// reads to the end of the stream: the next pass starts from the floors, so a message the consumer
+// acknowledged in the meantime goes.
+func TestJetStreamInterestWalkHeldFloorIsReadAfterAWrap(t *testing.T) {
+	for _, storage := range []StorageType{FileStorage, MemoryStorage} {
+		t.Run(storage.String(), func(t *testing.T) {
+			s := RunBasicJetStreamServer(t)
+			defer s.Shutdown()
+			mset, err := s.globalAccount().addStream(&StreamConfig{Name: "TEST", Subjects: []string{"a"}, Retention: InterestPolicy, Storage: storage})
+			require_NoError(t, err)
+			o, err := mset.addConsumer(&ConsumerConfig{Durable: "W", FilterSubject: "a", AckPolicy: AckExplicit})
+			require_NoError(t, err)
+			probe := walkProbe(t, mset)
+			for range 10 {
+				_, _, err = probe.StoreMsg("a", nil, nil, 0)
+				require_NoError(t, err)
+			}
+			// W was delivered every message and holds the first one pending.
+			o.mu.Lock()
+			err = o.setStoreState(&ConsumerState{
+				Delivered: SequencePair{Consumer: 10, Stream: 10},
+				Pending:   map[uint64]*Pending{1: {Sequence: 1, Timestamp: time.Now().UnixNano()}},
+			})
+			o.mu.Unlock()
+			require_NoError(t, err)
+
+			// Two passes of three reads each, then one that reads to the end of the stream.
+			var checks atomic.Int32
+			lags := func(walked *stream) bool { return walked == mset && checks.Add(1) > 4 }
+			testInterestWalkApplyLags.Store(&lags)
+			defer testInterestWalkApplyLags.Store(nil)
+			for range 2 {
+				checks.Store(0)
+				mset.walkInterestState()
+			}
+			current := func(walked *stream) bool { return false }
+			testInterestWalkApplyLags.Store(&current)
+			mset.walkInterestState()
+			require_Equal(t, checkFloorOf(o), 1)
+			var ss StreamState
+			probe.FastState(&ss)
+			require_Equal(t, ss.Msgs, 1)
+
+			// W acknowledges message 1, and the next pass reads it again.
+			o.mu.Lock()
+			err = o.setStoreState(&ConsumerState{
+				Delivered: SequencePair{Consumer: 10, Stream: 10},
+				AckFloor:  SequencePair{Consumer: 10, Stream: 10},
+			})
+			o.mu.Unlock()
+			require_NoError(t, err)
+			mset.walkInterestState()
+			probe.FastState(&ss)
+			require_Equal(t, ss.Msgs, 0)
 		})
 	}
 }
