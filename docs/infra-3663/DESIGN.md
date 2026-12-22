@@ -4144,6 +4144,50 @@ block's cache-expiry timer calls `tryExpireCacheLocked`, which calls `Value()` u
 reader that holds `fs.mu.RLock` and waits for that `mb.mu` waits for the mark too. Run 18's holds by
 site will show whether that path matters.
 
+### 13.12 Gate amendments for run 20
+
+Written 2026-12-22 after run 18's verdict (`r18-report.out`), with POLL's approval at 23:31Z. Run 20 is
+judged by this text. Its verdict prints each amended rule's result under the old text beside the
+result under the new text. Each amendment has a planted control in the judge's own tests, and the
+control must fail the new text.
+
+**W4.2, the walk's share (instrument fix).**
+- Old: the W4 line added each pass's whole hold into the 10 s window in which the pass ended
+  (counters-run18.patch:4857, 3968). A 30 s pass's hold could land in one window, which is how a
+  line showed a 26.6 s token wait inside 10 s.
+- New: each read's hold is added to the window in which the read happens. The bound is unchanged:
+  at most 15% of each window's store-hold time.
+- Planted control: a synthetic read whose hold exceeds 15% inside one 10 s window fails W4.2.
+
+**W4.1, the walk's longest hold (instrument fix).**
+- Old: every window counted, including the rig's own stop-the-world control windows. In those
+  windows every holder of every lock stops at once (debug=2 goroutine dumps).
+- New: a window the rig marks `control=true` in its STW line is reported beside W4.1, not judged
+  by it. Every other window is judged as before: no walk store hold over 100 ms.
+- Planted control: a 160 ms walk hold in a window not marked control fails W4.1.
+
+**Rule 13(a), the cursor moves forward.**
+- Old: every budget-ended pass advances the cursor, and the cursor never moves back except at a
+  wrap.
+- New: every budget-ended pass advances the cursor. The cursor moves back only at a wrap, or in a
+  pass where the number of floors rose or a consumer's reset count rose. A consumer that joins, or
+  is reset, starts at its own floor, which can be behind the cursor. Reading back to it is the safe
+  behaviour, because the alternative is to skip messages that consumer still wants. Every other
+  move back fails.
+- Planted control: a pass whose cursor moves back with no wrap, no rise in floors and no rise in
+  any reset count fails 13(a).
+
+**Rule 13(c), floors do not lose ground (instrument fix).**
+- Old: no single rise in `not_at_target` of more than 5% of floors outside a refresh. The PASS
+  counter counted a held floor twice: as held, and also as `at_next`, `at_proven` or
+  `not_at_target` (counters-run18.patch:4780-4799). So held floors changing category as the cursor
+  left a dense region read as rises.
+- New: a held floor counts only as held. `not_at_target` counts only floors the walk still owes
+  progress: not held, not done, with no match and no retry, and proven below the end. The rule
+  text is otherwise unchanged.
+- Planted control: a floor that is not held and makes no progress across passes still counts in
+  `not_at_target`, and a rise of more than 5% of floors from such floors fails 13(c).
+
 ## 14. Revision 8: the ack drain's hold on the stream lock, and the one cold follower
 
 Written 2026-12-22; the clock read 13:02:13Z when writing began. Source: run 11b's report
