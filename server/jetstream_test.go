@@ -15005,6 +15005,115 @@ func TestJetStreamAckDrainKeepsRetriedAcksOffTheQueue(t *testing.T) {
 	require_Equal(t, reads.n.Load(), numAcks)
 }
 
+// newFloorTestStream returns an interest stream holding messages 1-10, its leader consumers A and B,
+// and a store that counts its subject reads.
+func newFloorTestStream(t *testing.T, s *Server) (*stream, *consumer, *consumer, *subjectReads) {
+	t.Helper()
+	nc, js := jsClientConnect(t, s)
+	defer nc.Close()
+	_, err := js.AddStream(&nats.StreamConfig{Name: "TEST", Subjects: []string{"foo"}, Retention: nats.InterestPolicy, Storage: nats.MemoryStorage})
+	require_NoError(t, err)
+	for _, durable := range []string{"A", "B"} {
+		_, err = js.AddConsumer("TEST", &nats.ConsumerConfig{Durable: durable, FilterSubject: "foo", AckPolicy: nats.AckExplicitPolicy})
+		require_NoError(t, err)
+	}
+	mset, err := s.globalAccount().lookupStream("TEST")
+	require_NoError(t, err)
+	for range 10 {
+		_, _, err = mset.store.StoreMsg("foo", nil, nil, 0)
+		require_NoError(t, err)
+	}
+	a, b := mset.lookupConsumer("A"), mset.lookupConsumer("B")
+	require_NotNil(t, a)
+	require_NotNil(t, b)
+	reads := &subjectReads{StreamStore: mset.store}
+	mset.mu.Lock()
+	mset.store = reads
+	mset.mu.Unlock()
+	return mset, a, b, reads
+}
+
+// setAckFloor sets a consumer's redelivered sequences and, with nothing pending, its ack floor, through
+// moveAckFloor as its ack path does.
+func setAckFloor(o *consumer, floor uint64, rdc map[uint64]uint64) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.sseq, o.dseq, o.pending, o.rdc = floor+1, floor+1, nil, rdc
+	o.moveAckFloor(0, 0)
+}
+
+// drainTestAcks drains the acks of messages 1-10 from A.
+func drainTestAcks(t *testing.T, s *Server, mset *stream, a *consumer, turns int) {
+	t.Helper()
+	q := newIPQueue[consumerAck](s, "TEST acks")
+	defer q.unregister()
+	for seq := uint64(1); seq <= 10; seq++ {
+		q.push(consumerAck{o: a, seq: seq})
+	}
+	var d ackDrain
+	for range turns {
+		require_True(t, mset.drainAcks(q, &d))
+	}
+}
+
+// A consumer's deliveries and acks keep its lock busy, but most acks a drain leader checks are of
+// messages every consumer has acknowledged. A message at or below each consumer's ack floor is
+// decided without its subject read and without a consumer's lock.
+func TestJetStreamAckDrainSkipsAConsumerPastItsFloor(t *testing.T) {
+	mset, probe := newProposalTestStream(t, 2)
+	reads := &subjectReads{StreamStore: mset.store}
+	mset.store = reads
+	var busy *consumer
+	for _, o := range mset.consumers {
+		setAckFloor(o, 10, nil)
+		busy = o
+	}
+
+	var d ackDrain
+	busy.mu.Lock()
+	checkTestAcks(t, mset, &d, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10)
+	busy.mu.Unlock()
+	require_True(t, slices.Equal(probe.proposed(), []uint64{1, 2, 3, 4, 5, 6, 7, 8, 9, 10}))
+	require_Equal(t, reads.n.Load(), 0)
+}
+
+// A consumer keeps a message that reached its maximum deliveries, at or below its ack floor, while
+// the message is redelivered. The drain keeps it too.
+func TestJetStreamAckDrainKeepsAMaxDeliveredMessageBelowTheFloor(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+	mset, a, b, reads := newFloorTestStream(t, s)
+	setAckFloor(a, 10, map[uint64]uint64{5: 3})
+	setAckFloor(b, 10, nil)
+
+	drainTestAcks(t, s, mset, a, 3)
+	var state StreamState
+	reads.FastState(&state)
+	require_Equal(t, state.Msgs, 1)
+	var smv StoreMsg
+	_, err := reads.LoadMsg(5, &smv)
+	require_NoError(t, err)
+}
+
+// A consumer reset moves its ack floor back, and the next check sees it.
+func TestJetStreamAckDrainSeesAFloorMovedBack(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+	mset, a, b, reads := newFloorTestStream(t, s)
+	setAckFloor(a, 10, nil)
+	setAckFloor(b, 10, nil)
+
+	a.mu.Lock()
+	_, err := a.resetLocalStartingSeq(3)
+	a.mu.Unlock()
+	require_NoError(t, err)
+	drainTestAcks(t, s, mset, a, 3)
+	var state StreamState
+	reads.FastState(&state)
+	require_Equal(t, state.Msgs, 8)
+	require_Equal(t, state.FirstSeq, 3)
+}
+
 // borrowProbe counts the consumer state reads made while the stream's lock is held.
 type borrowProbe struct {
 	*consumerFileStore
