@@ -14177,6 +14177,63 @@ func TestJetStreamInterestRetentionBug(t *testing.T) {
 	test("bar", 1, 2)
 }
 
+// The stream's ack loop stops with the stream, and drops the acknowledgements still queued for it.
+func TestJetStreamAckQueueDropsOnStop(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+	nc, js := jsClientConnect(t, s)
+	defer nc.Close()
+
+	ackLoops := func() int {
+		buf := make([]byte, 1<<24)
+		n := runtime.Stack(buf, true)
+		return strings.Count(string(buf[:n]), "(*stream).ackLoop(")
+	}
+	checkAckLoops := func(want int) {
+		t.Helper()
+		checkFor(t, 2*time.Second, 10*time.Millisecond, func() error {
+			if n := ackLoops(); n != want {
+				return fmt.Errorf("%d ack loops run, want %d", n, want)
+			}
+			return nil
+		})
+	}
+	before := ackLoops()
+	_, err := js.AddStream(&nats.StreamConfig{Name: "TEST", Subjects: []string{"foo"}, Retention: nats.InterestPolicy})
+	require_NoError(t, err)
+	checkAckLoops(before + 1)
+	_, err = js.AddConsumer("TEST", &nats.ConsumerConfig{Durable: "C", AckPolicy: nats.AckNonePolicy})
+	require_NoError(t, err)
+	for range 100 {
+		_, err = js.Publish("foo", nil)
+		require_NoError(t, err)
+	}
+	mset, err := s.globalAccount().lookupStream("TEST")
+	require_NoError(t, err)
+
+	// Each delivery of an AckNone consumer queues an acknowledgement, and holding the write lock
+	// stops the drain at the first one.
+	mset.writeMu.Lock()
+	unlock := sync.OnceFunc(mset.writeMu.Unlock)
+	defer unlock()
+	sub, err := js.PullSubscribe("foo", "C", nats.Bind("TEST", "C"))
+	require_NoError(t, err)
+	msgs, err := sub.Fetch(100)
+	require_NoError(t, err)
+	require_Len(t, len(msgs), 100)
+	checkFor(t, 2*time.Second, 10*time.Millisecond, func() error {
+		if n := mset.ackq.len(); n != 99 {
+			return fmt.Errorf("the queue holds %d acknowledgements, want 99", n)
+		}
+		return nil
+	})
+
+	require_NoError(t, mset.stop(false, false))
+	unlock()
+	checkAckLoops(before)
+	require_Equal(t, mset.ackq.len(), 99)
+}
+
 // Under load testing for K3S and the KINE interface we saw some stalls.
 // These were caused by a dynamic that would not send a second FC item with one
 // pending, but when we sent the next message and got blocked, if that msg would

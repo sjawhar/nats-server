@@ -7621,6 +7621,143 @@ func TestJetStreamClusterInterestStreamWithConsumerFilterUpdate(t *testing.T) {
 	})
 }
 
+// A replica applies a consumer's acknowledgements in order, and each one asks the stream whether the
+// message is still wanted. That check takes the stream's lock, so a long holder of that lock must
+// not stop the replica from applying the next acknowledgement.
+func TestJetStreamClusterAckApplyDoesNotWaitForTheStreamLock(t *testing.T) {
+	c := createJetStreamClusterExplicit(t, "R3S", 3)
+	defer c.shutdown()
+	nc, js := jsClientConnect(t, c.randomServer())
+	defer nc.Close()
+
+	_, err := js.AddStream(&nats.StreamConfig{Name: "TEST", Subjects: []string{"foo"}, Retention: nats.InterestPolicy, Replicas: 3})
+	require_NoError(t, err)
+	_, err = js.AddConsumer("TEST", &nats.ConsumerConfig{Durable: "C", AckPolicy: nats.AckExplicitPolicy})
+	require_NoError(t, err)
+	for range 10 {
+		_, err = js.Publish("foo", nil)
+		require_NoError(t, err)
+	}
+	sub, err := js.PullSubscribe("foo", "C", nats.Bind("TEST", "C"))
+	require_NoError(t, err)
+	msgs, err := sub.Fetch(10)
+	require_NoError(t, err)
+	require_Len(t, len(msgs), 10)
+	c.waitOnAllCurrent()
+
+	s := c.randomNonConsumerLeader(globalAccountName, "TEST", "C")
+	mset, err := s.globalAccount().lookupStream("TEST")
+	require_NoError(t, err)
+	o := mset.lookupConsumer("C")
+	require_NotNil(t, o)
+	checkAckFloor := func(want uint64) {
+		t.Helper()
+		checkFor(t, 2*time.Second, 10*time.Millisecond, func() error {
+			o.mu.RLock()
+			state, err := o.store.BorrowState()
+			o.mu.RUnlock()
+			if err != nil {
+				return err
+			}
+			if state.AckFloor.Stream != want {
+				return fmt.Errorf("the follower's ack floor is %d, want %d", state.AckFloor.Stream, want)
+			}
+			return nil
+		})
+	}
+
+	mset.mu.Lock()
+	unlock := sync.OnceFunc(mset.mu.Unlock)
+	defer unlock()
+	require_NoError(t, msgs[0].AckSync())
+	checkAckFloor(1)
+	require_NoError(t, msgs[1].AckSync())
+	checkAckFloor(2)
+	unlock()
+}
+
+// An applied acknowledgement still removes a message no consumer needs any more.
+func TestJetStreamClusterAckApplyQueueRemovesTheMessage(t *testing.T) {
+	c := createJetStreamClusterExplicit(t, "R3S", 3)
+	defer c.shutdown()
+	nc, js := jsClientConnect(t, c.randomServer())
+	defer nc.Close()
+
+	_, err := js.AddStream(&nats.StreamConfig{Name: "TEST", Subjects: []string{"foo"}, Retention: nats.InterestPolicy, Replicas: 3})
+	require_NoError(t, err)
+	durables := []string{"A", "B"}
+	for _, dur := range durables {
+		_, err = js.AddConsumer("TEST", &nats.ConsumerConfig{Durable: dur, AckPolicy: nats.AckExplicitPolicy})
+		require_NoError(t, err)
+	}
+	for range 10 {
+		_, err = js.Publish("foo", nil)
+		require_NoError(t, err)
+	}
+	for _, dur := range durables {
+		sub, err := js.PullSubscribe("foo", dur, nats.Bind("TEST", dur))
+		require_NoError(t, err)
+		msgs, err := sub.Fetch(1)
+		require_NoError(t, err)
+		require_Len(t, len(msgs), 1)
+		require_NoError(t, msgs[0].AckSync())
+	}
+	checkFor(t, 2*time.Second, 10*time.Millisecond, func() error {
+		for _, s := range c.servers {
+			mset, err := s.globalAccount().lookupStream("TEST")
+			if err != nil {
+				return err
+			}
+			var state StreamState
+			mset.store.FastState(&state)
+			if state.Msgs != 9 || state.FirstSeq != 2 {
+				return fmt.Errorf("%s holds %d messages from %d, want 9 from 2", s.Name(), state.Msgs, state.FirstSeq)
+			}
+		}
+		return nil
+	})
+}
+
+// A stream created with limits retention and updated to interest retention still removes the
+// messages its consumers acknowledge.
+func TestJetStreamClusterAckQueueSurvivesARetentionSwitch(t *testing.T) {
+	c := createJetStreamClusterExplicit(t, "R3S", 3)
+	defer c.shutdown()
+	nc, js := jsClientConnect(t, c.randomServer())
+	defer nc.Close()
+
+	cfg := &nats.StreamConfig{Name: "TEST", Subjects: []string{"foo"}, Retention: nats.LimitsPolicy, Replicas: 3}
+	_, err := js.AddStream(cfg)
+	require_NoError(t, err)
+	cfg.Retention = nats.InterestPolicy
+	_, err = js.UpdateStream(cfg)
+	require_NoError(t, err)
+	_, err = js.AddConsumer("TEST", &nats.ConsumerConfig{Durable: "C", AckPolicy: nats.AckExplicitPolicy})
+	require_NoError(t, err)
+	_, err = js.Publish("foo", nil)
+	require_NoError(t, err)
+	sub, err := js.PullSubscribe("foo", "C", nats.Bind("TEST", "C"))
+	require_NoError(t, err)
+	msgs, err := sub.Fetch(1)
+	require_NoError(t, err)
+	require_Len(t, len(msgs), 1)
+	require_NoError(t, msgs[0].AckSync())
+	checkFor(t, 2*time.Second, 10*time.Millisecond, func() error {
+		for _, s := range c.servers {
+			mset, err := s.globalAccount().lookupStream("TEST")
+			if err != nil {
+				return err
+			}
+			var state StreamState
+			mset.store.FastState(&state)
+			if state.Msgs != 0 {
+				return fmt.Errorf("%s holds %d messages, want 0", s.Name(), state.Msgs)
+			}
+		}
+		return nil
+	})
+}
+
 func TestJetStreamClusterStreamRecreateChangesRaftGroup(t *testing.T) {
 	c := createJetStreamClusterExplicit(t, "R3S", 3)
 	defer c.shutdown()
