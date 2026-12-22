@@ -19900,7 +19900,7 @@ func reportReadAheads(fs *fileStore, release chan struct{}) chan fileStoreReadAh
 func waitNoReadAheadInFlight(t *testing.T, fs *fileStore) {
 	t.Helper()
 	checkFor(t, 5*time.Second, 10*time.Millisecond, func() error {
-		if fs.rmAheadOn.Load() {
+		if fs.rmAheadFlight.Load() > 0 {
 			return errors.New("a read ahead is in flight")
 		}
 		return nil
@@ -19961,7 +19961,7 @@ func TestFileStoreRemovalReadsAheadOnlyAfterDiskRead(t *testing.T) {
 			mb.mu.RLock()
 			require_Equal(t, mb.cloads, cloads)
 			mb.mu.RUnlock()
-			require_False(t, fs.rmAheadOn.Load())
+			require_Equal(t, fs.rmAheadFlight.Load(), 0)
 			require_Equal(t, fs.rmReadAhead.Load(), 0)
 			require_Len(t, len(reads), 0)
 			runtime.KeepAlive(cache)
@@ -19969,31 +19969,44 @@ func TestFileStoreRemovalReadsAheadOnlyAfterDiskRead(t *testing.T) {
 	}
 }
 
-func TestFileStoreRemovalReadsAheadOneAtATime(t *testing.T) {
-	fs, blks := newColdFileStoreForReadAhead(t)
+func TestFileStoreRemovalReadsAheadAtMostDepth(t *testing.T) {
+	fs, blks := newColdFileStoreOfBlocks(t, 20)
 	release := make(chan struct{})
 	releaseOnce := sync.OnceFunc(func() { close(release) })
 	defer releaseOnce()
 	reads := reportReadAheads(fs, release)
-	remove := func(seq uint64) {
+	// expectReads requires a read ahead of each of mbs, in any order.
+	expectReads := func(mbs []*msgBlock) {
 		t.Helper()
-		removed, err := fs.RemoveMsg(seq)
-		require_NoError(t, err)
-		require_True(t, removed)
+		want := make(map[string]bool)
+		for _, mb := range mbs {
+			want[mb.mfn] = true
+		}
+		for range mbs {
+			read := require_ChanRead(t, reads, 5*time.Second)
+			require_NoError(t, read.err)
+			require_True(t, want[read.name])
+			delete(want, read.name)
+		}
 	}
 
-	remove(1)
-	require_Equal(t, require_ChanRead(t, reads, 5*time.Second).name, blks[1].mfn)
-	// The third block is read from disk too, while the first read ahead is in flight.
-	remove(21)
+	var run []uint64
+	for i := 1; i < len(blks); i++ {
+		run = append(run, uint64(i*10+1))
+	}
+	fs.ReadAheadFor(run)
+	expectReads(blks[1 : 1+rmReadAheadDepth])
+	// The next block waits for the depth, and a block already read ahead is not read again.
+	fs.ReadAheadFor(run)
 	require_NoChanRead(t, reads, 250*time.Millisecond)
+	require_Equal(t, fs.rmAheadFlight.Load(), rmReadAheadDepth)
 	releaseOnce()
 	waitNoReadAheadInFlight(t, fs)
 
-	remove(41)
-	require_Equal(t, require_ChanRead(t, reads, 5*time.Second).name, blks[5].mfn)
+	fs.ReadAheadFor(run)
+	expectReads(blks[1+rmReadAheadDepth : 1+2*rmReadAheadDepth])
 	waitNoReadAheadInFlight(t, fs)
-	require_Equal(t, fs.rmReadAhead.Load(), 2)
+	require_Equal(t, fs.rmReadAhead.Load(), 2*rmReadAheadDepth)
 }
 
 func TestFileStoreRemovalReadAheadHoldsNoLock(t *testing.T) {
@@ -20041,7 +20054,7 @@ func TestFileStoreRemovalReadAheadWithoutNextBlockOrStore(t *testing.T) {
 		lmb.mu.RLock()
 		require_True(t, lmb.cloads > cloads)
 		lmb.mu.RUnlock()
-		require_False(t, fs.rmAheadOn.Load())
+		require_Equal(t, fs.rmAheadFlight.Load(), 0)
 		require_Equal(t, fs.rmReadAhead.Load(), 0)
 		require_Len(t, len(reads), 0)
 	})
@@ -20080,7 +20093,7 @@ func TestFileStoreRemovalReadAheadWithoutNextBlockOrStore(t *testing.T) {
 
 		_, err = fs.RemoveMsg(11)
 		require_Error(t, err, ErrStoreClosed)
-		require_False(t, fs.rmAheadOn.Load())
+		require_Equal(t, fs.rmAheadFlight.Load(), 0)
 		require_Equal(t, fs.rmReadAhead.Load(), 1)
 		require_Len(t, len(reads), 0)
 	})
@@ -20123,6 +20136,28 @@ func TestFileStoreRemovalReadAheadCoversTheRunsSequences(t *testing.T) {
 			t.Fatalf("Read ahead of %s, a block the run does not remove from", read.name)
 		}
 	}
+}
+
+// A removal that reads its block from disk guesses the next block, but the removals of a run the
+// store was told about (ReadAheadFor) read ahead only the blocks the run names.
+func TestFileStoreRemovalReadAheadOfARunNeverGuesses(t *testing.T) {
+	fs, blks := newColdFileStoreOfBlocks(t, 20)
+	release := make(chan struct{})
+	releaseOnce := sync.OnceFunc(func() { close(release) })
+	defer releaseOnce()
+	reads := reportReadAheads(fs, release)
+
+	// The run removes 1 and 21; the block of 11-20 holds none of it.
+	fs.ReadAheadFor([]uint64{21})
+	read := require_ChanRead(t, reads, 5*time.Second)
+	require_NoError(t, read.err)
+	require_Equal(t, read.name, blks[2].mfn)
+	for _, seq := range []uint64{1, 21} {
+		removed, err := fs.RemoveMsg(seq)
+		require_NoError(t, err)
+		require_True(t, removed)
+	}
+	require_NoChanRead(t, reads, 250*time.Millisecond)
 }
 
 // Reading ahead changes no store state: the same removals with and without it leave the same

@@ -223,14 +223,18 @@ type fileStore struct {
 	ttls        *thw.HashWheel
 	scheduling  *MsgScheduling
 	sdm         *SDMMeta
-	// Read aheads of a removal's next block (readAheadForRemove): how many read the block's file,
-	// whether one is in flight, and a test hook called as each finishes (nil outside tests).
-	rmReadAhead atomic.Uint64
-	rmAheadOn   atomic.Bool
-	rmAheadDone func(name string, err error)
-	lpex        time.Time // Last PurgeEx call.
-	dios        *diskIOSemaphore
-	sources     map[string]*StreamSourceState
+	// Read aheads of the blocks removals are about to reach (readAheadForRemove): how many read the
+	// block's file, how many are in flight, the blocks of the last ones started and where the next
+	// goes among them, and a test hook called as each finishes (nil outside tests).
+	rmReadAhead   atomic.Uint64
+	rmAheadFlight atomic.Int32
+	rmAheadRecent [rmReadAheadRecent]atomic.Uint32
+	rmAheadHint   atomic.Uint64 // The highest sequence a ReadAheadFor named.
+	rmAheadNext   atomic.Uint32
+	rmAheadDone   func(name string, err error)
+	lpex          time.Time // Last PurgeEx call.
+	dios          *diskIOSemaphore
+	sources       map[string]*StreamSourceState
 }
 
 // Represents a message store block and its data.
@@ -6470,12 +6474,13 @@ func (fs *fileStore) removeMsg(seq uint64, secure, viaLimits, needFSLock bool) (
 // message, without the store's write lock: it reads the block from disk, or revives a weakly held
 // cache. It returns the block when the block had no cache before, so the caller drops the cache
 // once done with it, as removeMsgFromBlock does when it loads the cache itself. When it read the
-// block from disk, it reads the next block ahead (readAheadForRemove).
+// block from disk, it reads the next block ahead (readAheadForRemove), unless seq is in a run whose
+// blocks the caller named (ReadAheadFor).
 func (fs *fileStore) loadBlockForRemove(seq uint64) *msgBlock {
 	fs.mu.RLock()
 	i, mb := fs.selectMsgBlockWithIndex(seq)
 	var next uint32
-	hasNext := mb != nil && i+1 < len(fs.blks)
+	hasNext := mb != nil && i+1 < len(fs.blks) && seq > fs.rmAheadHint.Load()
 	if hasNext {
 		next = fs.blks[i+1].index
 	}
@@ -9299,20 +9304,74 @@ func (mb *msgBlock) loadBlock(buf []byte) ([]byte, error) {
 // remove a file that is open, which would fail that removal, so there a removal reads no block ahead.
 const canReadAheadForRemove = runtime.GOOS != "windows"
 
-// readAheadForRemove reads the file of the block with the given index into the OS page cache, in a
-// goroutine, unless a read ahead of this store is in flight. Removals on an interest stream arrive
-// in sequence order, and a server that does not have the stream in memory reads each block from
-// disk when the first removal reaches it, on the goroutine that applies the removals. Read ahead,
-// the next block's load finds its pages in the page cache. The goroutine holds no lock and touches
-// no block: it opens the file by name and discards what it reads, so no store state changes.
-func (fs *fileStore) readAheadForRemove(index uint32, dios *diskIOSemaphore) {
-	if !canReadAheadForRemove || !fs.rmAheadOn.CompareAndSwap(false, true) {
+const (
+	// rmReadAheadDepth is the most read aheads of one store in flight at once.
+	rmReadAheadDepth = 4
+	// rmReadAheadRuns is the most sequences ReadAheadFor maps to blocks.
+	rmReadAheadRuns = 64
+	// rmReadAheadRecent is how many of the last blocks read ahead are not read ahead again.
+	rmReadAheadRecent = 16
+)
+
+// ReadAheadFor reads ahead (readAheadForRemove) the files of the blocks holding the first
+// rmReadAheadRuns of seqs, which removals are about to reach: in the order of seqs, each block
+// once, until rmReadAheadDepth are in flight. It maps the sequences to blocks under the store's read
+// lock, and reads no block itself. The removals up to the highest of seqs then read no block ahead
+// on their own (loadBlockForRemove): the caller named the blocks the run needs.
+func (fs *fileStore) ReadAheadFor(seqs []uint64) {
+	if !canReadAheadForRemove || len(seqs) == 0 || fs.isClosed() {
 		return
 	}
+	hint := slices.Max(seqs)
+	for {
+		if cur := fs.rmAheadHint.Load(); cur >= hint || fs.rmAheadHint.CompareAndSwap(cur, hint) {
+			break
+		}
+	}
+	var index [rmReadAheadRuns]uint32
+	n := 0
+	fs.mu.RLock()
+	for _, seq := range seqs[:min(len(seqs), rmReadAheadRuns)] {
+		if mb := fs.selectMsgBlock(seq); mb != nil && (n == 0 || index[n-1] != mb.index) {
+			index[n] = mb.index
+			n++
+		}
+	}
+	dios := fs.dios
+	fs.mu.RUnlock()
+	for _, i := range index[:n] {
+		if !fs.readAheadForRemove(i, dios) {
+			return
+		}
+	}
+}
+
+// readAheadForRemove reads the file of the block with the given index into the OS page cache, in a
+// goroutine, unless the block is among the last rmReadAheadRecent read ahead. Removals on an
+// interest stream arrive in sequence order, and a server that does not have the stream in memory
+// reads each block from disk when the first removal reaches it, on the goroutine that applies the
+// removals. Read ahead, the block's load finds its pages in the page cache. The goroutine holds no
+// lock and touches no block: it opens the file by name and discards what it reads, so no store
+// state changes. It returns false, starting nothing, while rmReadAheadDepth read aheads of the
+// store are in flight.
+func (fs *fileStore) readAheadForRemove(index uint32, dios *diskIOSemaphore) bool {
+	if !canReadAheadForRemove {
+		return false
+	}
+	for i := range fs.rmAheadRecent {
+		if fs.rmAheadRecent[i].Load() == index {
+			return true
+		}
+	}
+	if fs.rmAheadFlight.Add(1) > rmReadAheadDepth {
+		fs.rmAheadFlight.Add(-1)
+		return false
+	}
+	fs.rmAheadRecent[fs.rmAheadNext.Add(1)%rmReadAheadRecent].Store(index)
 	name := filepath.Join(fs.fcfg.StoreDir, msgDir, fmt.Sprintf(blkScan, index))
 	done := fs.rmAheadDone
 	go func() {
-		defer fs.rmAheadOn.Store(false)
+		defer fs.rmAheadFlight.Add(-1)
 		err := readFileAhead(name, dios)
 		if err == nil {
 			fs.rmReadAhead.Add(1)
@@ -9321,6 +9380,7 @@ func (fs *fileStore) readAheadForRemove(index uint32, dios *diskIOSemaphore) {
 			done(name, err)
 		}
 	}()
+	return true
 }
 
 // readFileAhead reads the named file to its end into a buffer it discards, so the OS holds the
