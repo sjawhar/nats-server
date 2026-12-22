@@ -4176,21 +4176,29 @@ control must fail the new text.
 **Rule 13(a), the cursor moves forward.**
 - Old: every budget-ended pass advances the cursor, and the cursor never moves back except at a
   wrap.
-- New: every budget-ended pass advances the cursor. The cursor moves back only at a wrap, or once
-  in a pass to exactly the lowest floor among the consumers that joined or were reset in that pass,
-  when that floor is behind the cursor. A consumer joined if it has a floor now and had none at the
-  end of the previous pass. It was reset if its reset count rose since the end of the previous
-  pass. Every other move back fails. This includes a move back in a pass where a consumer joined or
-  was reset when it lands anywhere other than that floor, and a second move back in the same pass.
-  Reading back to a joined or reset consumer's floor is the safe behaviour, because the
-  alternative is to skip messages that consumer still wants.
-- The PASS line reports `rewind_to=`: the lowest floor among the consumers that joined or were
-  reset since the end of the previous pass, or 0 when there are none.
+- New: every budget-ended pass advances the cursor; a pass that moved back advances it if it ends
+  past the point it moved back to. The cursor moves back only at a wrap, or once in a pass to
+  exactly the lowest floor among the consumers that joined or were reset since the end of the
+  previous pass, when that floor is behind the cursor at the move back. That floor is the floor
+  the consumer had when it joined or its reset count rose, before the walk moved it. A consumer
+  joined if it has a floor now and had none at the end of the previous pass; a consumer removed and
+  created again since the end of the previous pass joined. It was reset if its reset count rose
+  since the end of the previous pass. Every other move back fails. This includes a move back that
+  lands anywhere other than that floor, a move back when no consumer joined or was reset, and a
+  second move back in the same pass. Reading back to a joined or reset consumer's floor is the safe
+  behaviour, because the alternative is to skip messages that consumer still wants. A consumer
+  reset every pass can hold the cursor back, but not deletion, which its own floor already holds.
+- The PASS line reports `rewind_to=`: the lowest such floor (as it was at the join or reset), or
+  `none` when no consumer joined or was reset.
 - Planted controls, each judged by the new text:
   - must fail: the cursor moves back with no wrap, no joined consumer and no reset;
-  - must fail: a consumer joins with its floor at or ahead of the cursor, and the cursor moves back;
+  - must fail: a consumer joins with its floor at or ahead of the cursor at the move back, and the
+    cursor moves back;
   - must fail: the cursor moves back past `rewind_to`;
   - must fail: the cursor moves back to a point short of `rewind_to`;
+  - must fail: a second move back in the same pass;
+  - must fail: a move back to 0 with `rewind_to=none`;
+  - must pass: a consumer is reset, and the cursor reads back to exactly its floor before the reset;
   - must pass: a consumer joins and another leaves in one pass (no rise in the number of floors),
     and the cursor reads back to exactly the new consumer's floor.
 
