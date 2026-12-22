@@ -457,6 +457,7 @@ type consumer struct {
 	dseq              uint64             // delivered consumer sequence
 	adflr             uint64             // ack delivery floor
 	asflr             uint64             // ack store floor
+	needFloor         atomic.Uint64      // asflr while rdc is empty, else 0; see publishNeedFloor.
 	chkflr            uint64             // our check floor, interest streams only.
 	npc               int64              // Num Pending Count
 	npf               uint64             // Num Pending Floor Sequence
@@ -1746,6 +1747,7 @@ func (o *consumer) setLeader(isLeader bool, term uint64) error {
 	// Make sure to clear out any re-deliver queues
 	o.stopAndClearPtmr()
 	o.rdc = nil
+	o.publishNeedFloor()
 	o.rdq = nil
 	o.rdqi.Empty()
 	o.pending = nil
@@ -2482,6 +2484,7 @@ func (o *consumer) hasMaxDeliveries(seq uint64) bool {
 			o.rdc = make(map[uint64]uint64)
 		}
 		o.rdc[seq] = dc
+		o.publishNeedFloor()
 		return true
 	}
 	return false
@@ -3087,6 +3090,7 @@ func (o *consumer) resetLocalStartingSeq(seq uint64) (bool, error) {
 	o.rdqi.Empty()
 	o.sseq, o.dseq = seq, 1
 	o.adflr, o.asflr = o.dseq-1, o.sseq-1
+	o.publishNeedFloor()
 	o.ldt, o.lat = time.Time{}, time.Time{}
 	return recalcPending, nil
 }
@@ -3509,6 +3513,7 @@ func (o *consumer) removeRedeliveredBelow(seq uint64) {
 			o.removeFromRedeliverQueue(sseq)
 		}
 	}
+	o.publishNeedFloor()
 	o.mu.Unlock()
 
 	if o.store != nil {
@@ -3537,6 +3542,7 @@ func (o *consumer) checkRedelivered() {
 			shouldUpdateState = true
 		}
 	}
+	o.publishNeedFloor()
 	if shouldUpdateState {
 		if err := o.writeStoreStateUnlocked(); err != nil && o.srv != nil && o.mset != nil && !o.closed {
 			s, acc, mset, name := o.srv, o.acc, o.mset, o.name
@@ -3574,6 +3580,7 @@ func (o *consumer) applyState(state *ConsumerState) {
 	o.asflr = state.AckFloor.Stream
 	o.pending = state.Pending
 	o.rdc = state.Redelivered
+	o.publishNeedFloor()
 
 	// Setup tracking timer if we have restored pending.
 	if o.isLeader() && len(o.pending) > 0 {
@@ -3938,6 +3945,7 @@ func (o *consumer) processAckMsgLocked(sseq, dseq, dc uint64, reply string, doSa
 		}
 		delete(o.rdc, sseq)
 		o.removeFromRedeliverQueue(sseq)
+		o.publishNeedFloor()
 	case AckAll, AckFlowControl:
 		if explicit {
 			// Server-side removal of a message that was deleted from the stream.
@@ -3955,6 +3963,7 @@ func (o *consumer) processAckMsgLocked(sseq, dseq, dc uint64, reply string, doSa
 			}
 			delete(o.rdc, sseq)
 			o.removeFromRedeliverQueue(sseq)
+			o.publishNeedFloor()
 			break
 		}
 		// no-op
@@ -4006,6 +4015,7 @@ func (o *consumer) processAckMsgLocked(sseq, dseq, dc uint64, reply string, doSa
 		if len(o.pending) == 0 {
 			o.adflr, o.asflr = o.dseq-1, o.sseq-1
 		}
+		o.publishNeedFloor()
 	case AckNone:
 		// FIXME(dlc) - This is error but do we care?
 		unlock()
@@ -4050,6 +4060,7 @@ func (o *consumer) moveAckFloor(dseq, sseq uint64) {
 			}
 		}
 	}
+	o.publishNeedFloor()
 }
 
 // Check if we need an ack for this store seq.
@@ -4059,6 +4070,37 @@ func (o *consumer) needAck(sseq uint64, subj *string) bool {
 	o.mu.RLock()
 	defer o.mu.RUnlock()
 	return o.needAckLocked(sseq, subj)
+}
+
+// needFloorRdcScan is the most redelivered entries publishNeedFloor scans for the lowest; past it,
+// the floor is not published.
+const needFloorRdcScan = 64
+
+// publishNeedFloor publishes the highest sequence at or below which needAck answers "not needed"
+// for a leader: the ack floor, capped below the lowest redelivered sequence, since needAck keeps a
+// message that reached its maximum deliveries. It is 0, nothing, while more than needFloorRdcScan
+// entries are redelivered. It must be called, before the lock is released, wherever asflr or rdc
+// changes; a floor published late after a raise or a removal is only lower than it could be.
+// Lock should be held.
+func (o *consumer) publishNeedFloor() {
+	floor := o.asflr
+	if len(o.rdc) > needFloorRdcScan {
+		floor = 0
+	} else {
+		for seq := range o.rdc {
+			if seq <= floor {
+				floor = max(seq, 1) - 1
+			}
+		}
+	}
+	o.needFloor.Store(floor)
+}
+
+// doesNotNeed reports, without the consumer's lock, that this consumer, a leader, does not need the
+// message at sseq: it is at or below the published floor (publishNeedFloor). False means only that
+// the answer needs the lock.
+func (o *consumer) doesNotNeed(sseq uint64) bool {
+	return o.isLeader() && sseq <= o.needFloor.Load()
 }
 
 // needAckLocked is needAck for a caller that holds the consumer's lock.
@@ -5035,6 +5077,7 @@ func (o *consumer) incDeliveryCount(sseq uint64) uint64 {
 		o.rdc = make(map[uint64]uint64)
 	}
 	o.rdc[sseq] += 1
+	o.publishNeedFloor()
 	return o.rdc[sseq] + 1
 }
 
@@ -5058,6 +5101,7 @@ func (o *consumer) decDeliveryCount(sseq uint64) {
 	} else {
 		delete(o.rdc, sseq)
 	}
+	o.publishNeedFloor()
 }
 
 // send a delivery exceeded advisory.
@@ -6032,6 +6076,7 @@ func (o *consumer) deliverMsg(dsubj, ackReply string, pmsg *jsPubMsg, dc uint64,
 	if ap == AckNone {
 		o.adflr = dseq
 		o.asflr = seq
+		o.publishNeedFloor()
 	} else {
 		o.trackPending(seq, dseq)
 	}
@@ -6372,6 +6417,7 @@ func (o *consumer) checkPending() {
 			delete(o.pending, seq)
 			delete(o.rdc, seq)
 			o.removeFromRedeliverQueue(seq)
+			o.publishNeedFloor()
 			o.moveAckFloor(p.Sequence, seq)
 			if o.isClustered() {
 				// Replicate the removal of each stale delivery to the consumer followers.
@@ -6439,6 +6485,7 @@ func (o *consumer) checkPending() {
 		o.pending = nil
 		// Mimic behavior in processAckMsg when pending is empty.
 		o.adflr, o.asflr = o.dseq-1, o.sseq-1
+		o.publishNeedFloor()
 	}
 
 	// Update our state if needed.
@@ -6565,6 +6612,7 @@ func (o *consumer) reconcileStateWithStream(streamLastSeq uint64) {
 			}
 		}
 	}
+	o.publishNeedFloor()
 
 	// Update starting sequence and delivery sequence based on pending state
 	if len(o.pending) == 0 {
@@ -6695,6 +6743,7 @@ func (o *consumer) selectStartingSeqNo() error {
 	o.adflr = o.dseq - 1
 	// Set ack store floor to store-1
 	o.asflr = o.sseq - 1
+	o.publishNeedFloor()
 	// Set our starting sequence state.
 	// But only if we're not clustered, if clustered we propose upon becoming leader.
 	o.mset.cfgMu.RLock()
@@ -6891,6 +6940,7 @@ func (o *consumer) purge(sseq uint64, slseq uint64, isWider bool) {
 		o.pending, o.rdc = nil, nil
 		o.adflr, o.asflr = o.dseq-1, o.sseq-1
 	}
+	o.publishNeedFloor()
 
 	// We need to remove all those being queued for redelivery under o.rdq
 	if len(o.rdq) > 0 {
@@ -7253,6 +7303,7 @@ func (o *consumer) decStreamPending(sseq uint64, subj string) {
 		rdc = o.deliveryCount(sseq)
 	} else if _, ok := o.rdc[sseq]; ok && o.isLeader() {
 		delete(o.rdc, sseq)
+		o.publishNeedFloor()
 		// Pass 0 as the delivered sequence to only remove the redelivered state.
 		o.updateAcks(0, sseq, _EMPTY_, false)
 	}

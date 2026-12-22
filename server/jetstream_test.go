@@ -14888,10 +14888,13 @@ func newProposalTestStream(t *testing.T, consumers int) (*stream, *proposalProbe
 	return mset, probe
 }
 
-// checkTestAcks reads and checks one turn of acks of the given sequences.
+// checkTestAcks reads and checks one turn of acks of the given sequences, as drainAcks does.
 func checkTestAcks(t *testing.T, mset *stream, d *ackDrain, seqs ...uint64) {
 	t.Helper()
-	d.acks, d.read = d.acks[:0], 0
+	d.acks, d.read, d.consumers = d.acks[:0], 0, d.consumers[:0]
+	for _, o := range mset.consumers {
+		d.consumers = append(d.consumers, o)
+	}
 	for _, seq := range seqs {
 		d.acks = append(d.acks, drainAck{consumerAck: consumerAck{seq: seq}})
 	}

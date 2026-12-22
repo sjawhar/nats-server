@@ -8847,25 +8847,30 @@ const (
 	// ackGone: the store no longer holds the message, and never will again: it is below the
 	// store's first sequence, or at or below its last and not found.
 	ackGone
+	// ackFloored: every consumer was past the message, by its published floor (doesNotNeed), so
+	// its subject was not read. The check needs no subject while that still holds.
+	ackFloored
 )
 
 // drainAck is an ack ackLoop took from the queue, with what it read for it.
 type drainAck struct {
 	consumerAck
-	subj    string
-	read    ackRead
-	tries   int  // Checks again after a busy consumer.
-	rereads int  // Reads of its subject again.
-	again   bool // Its subject is read again in the next turn.
-	busy    bool // Its check found a consumer busy: it is checked again in the next turn.
-	kept    bool // What was read for it is kept from an earlier turn.
+	subj       string
+	read       ackRead
+	tries      int  // Checks again after a busy consumer.
+	rereads    int  // Reads of its subject again.
+	again      bool // Its subject is read again in the next turn.
+	subjNeeded bool // Its subject is read, floors or not.
+	busy       bool // Its check found a consumer busy: it is checked again in the next turn.
+	kept       bool // What was read for it is kept from an earlier turn.
 }
 
 // ackDrain is ackLoop's state across its turns.
 type ackDrain struct {
 	acks        []drainAck // Taken from the queue; acks[:read] have been read.
 	read        int
-	first, last uint64 // The store's first and last sequences, read before the subjects.
+	first, last uint64      // The store's first and last sequences, read before the subjects.
+	consumers   []*consumer // The stream's consumers when the turn began, for readAcks.
 	removals    []consumerAck
 	skipEnd     time.Time   // When the last skip ended.
 	done        int         // The acks this turn's checks decided.
@@ -8875,6 +8880,17 @@ type ackDrain struct {
 	later       []drainAck  // Acks retried ackDrainRetries times, with what was read for them.
 	proposals   []uint64    // The removals this hold's checks decided, proposed after the hold.
 	proposed    ackProposed
+}
+
+// consumersPast reports whether every consumer of d.consumers, of which there is at least one, is
+// past the message at seq, by its published floor (doesNotNeed).
+func (d *ackDrain) consumersPast(seq uint64) bool {
+	for _, o := range d.consumers {
+		if !o.doesNotNeed(seq) {
+			return false
+		}
+	}
+	return len(d.consumers) > 0
 }
 
 // ackProposed is the sequences whose removal ackLoop proposed, at most ackDrainProposedMax, in the
@@ -8981,6 +8997,11 @@ func (mset *stream) drainAcks(ackq *ipQueue[consumerAck], d *ackDrain) bool {
 	}
 	mset.mu.RLock()
 	store := mset.store
+	clear(d.consumers)
+	d.consumers = d.consumers[:0]
+	for _, o := range mset.consumers {
+		d.consumers = append(d.consumers, o)
+	}
 	mset.mu.RUnlock()
 	if mset.closed.Load() {
 		return false
@@ -9012,7 +9033,7 @@ func (mset *stream) drainAcks(ackq *ipQueue[consumerAck], d *ackDrain) bool {
 	for i := range d.read {
 		switch a := d.acks[i]; {
 		case a.again:
-			d.acks[n] = drainAck{consumerAck: a.consumerAck, tries: a.tries, rereads: a.rereads}
+			d.acks[n] = drainAck{consumerAck: a.consumerAck, tries: a.tries, rereads: a.rereads, subjNeeded: a.subjNeeded}
 			n++
 		case a.busy && a.tries >= ackDrainRetries:
 			a.busy, a.kept, a.tries = false, true, 0
@@ -9031,7 +9052,9 @@ func (mset *stream) drainAcks(ackq *ipQueue[consumerAck], d *ackDrain) bool {
 }
 
 // readAcks reads, holding no stream lock, what the checks of the acks taken need: the store's first
-// and last sequences, then each message's subject, for at most ackDrainReadMax.
+// and last sequences, then each message's subject, for at most ackDrainReadMax. The subject of a
+// message every consumer of d.consumers is past, by their published floors, is not read
+// (ackFloored).
 func (d *ackDrain) readAcks(store StreamStore) {
 	var state StreamState
 	store.FastState(&state)
@@ -9052,6 +9075,8 @@ func (d *ackDrain) readAcks(store StreamStore) {
 			a.read = ackGone
 		case a.seq > d.last:
 			a.read = ackUnknown
+		case !a.subjNeeded && d.consumersPast(a.seq):
+			a.read = ackFloored
 		default:
 			switch subj, err := store.SubjectForSeq(a.seq); err {
 			case nil:
@@ -9108,11 +9133,16 @@ func (mset *stream) checkAcks(d *ackDrain) bool {
 				if a.rereads++; a.rereads <= ackDrainRereads {
 					a.again = true
 				}
+			case a.read == ackFloored && !mset.consumersPast(a.seq):
+				// A consumer joined, or its floor moved back: its subject is read, outside this hold.
+				if a.rereads++; a.rereads <= ackDrainRereads {
+					a.again, a.subjNeeded = true, true
+				}
 			case d.proposed.has(a.seq):
 				// Its removal is under way.
 				mset.clearPreAck(a.o, a.seq)
 			default:
-				switch mset.ackLocked(a.o, a.seq, d.first, last, a.subj, true) {
+				switch mset.ackLocked(a.o, a.seq, d.first, last, a.subj, true, a.read == ackFloored) {
 				case ackRemove:
 					d.removals = append(d.removals, a.consumerAck)
 				case ackRemoveFirst:
@@ -9794,14 +9824,18 @@ func (mset *stream) checkForInterestWithSubject(seq uint64, subj string, obs *co
 	return false
 }
 
-// consumerNeedsAck is o.needAck, except on ackLoop's path (mset.ackTry): there it neither waits for
-// a busy consumer lock nor reads a consumer's state from its store under the stream's lock. Such a
-// consumer is recorded in mset.ackBusy (with mset.ackLoad when its state needs reading) and counted
-// as needing the message, so the check decides nothing and ackLoop retries it. Every other caller
-// waits and reads, as before. Write lock should be held.
+// consumerNeedsAck is o.needAck, except on ackLoop's path (mset.ackTry): there a leader consumer's
+// published floor (doesNotNeed) answers "not needed" without the consumer's lock, and otherwise it
+// neither waits for a busy consumer lock nor reads a consumer's state from its store under the
+// stream's lock. Such a consumer is recorded in mset.ackBusy (with mset.ackLoad when its state needs
+// reading) and counted as needing the message, so the check decides nothing and ackLoop retries
+// it. Every other caller waits and reads, as before. Write lock should be held.
 func (mset *stream) consumerNeedsAck(o *consumer, seq uint64, subj *string) bool {
 	if !mset.ackTry {
 		return o.needAck(seq, subj)
+	}
+	if o.doesNotNeed(seq) {
+		return false
 	}
 	if !o.mu.TryRLock() {
 		mset.ackBusy = o
@@ -9818,6 +9852,17 @@ func (mset *stream) consumerNeedsAck(o *consumer, seq uint64, subj *string) bool
 		return true
 	}
 	return needAck
+}
+
+// consumersPast reports whether no consumer of the stream needs the message at seq, by their
+// published floors alone (doesNotNeed). Lock should be held.
+func (mset *stream) consumersPast(seq uint64) bool {
+	for _, o := range mset.consumers {
+		if !o.doesNotNeed(seq) {
+			return false
+		}
+	}
+	return true
 }
 
 // Check if we have a pre-registered ack for this sequence.
@@ -9931,7 +9976,7 @@ func (mset *stream) ackMsg(o *consumer, seq uint64) bool {
 	store := mset.store
 	var state StreamState
 	store.FastState(&state)
-	res := mset.ackLocked(o, seq, state.FirstSeq, state.LastSeq, _EMPTY_, false)
+	res := mset.ackLocked(o, seq, state.FirstSeq, state.LastSeq, _EMPTY_, false, false)
 	mset.mu.Unlock()
 	switch res {
 	case ackKept:
@@ -9964,8 +10009,9 @@ const (
 
 // ackLocked checks an ack of seq by o, given the store's first and last sequences, and the
 // message's subject when known (else the check looks it up). On ackLoop's path (drain), a
-// follower does not check a sequence it would not remove anyway. Write lock should be held.
-func (mset *stream) ackLocked(o *consumer, seq, first, last uint64, subj string, drain bool) ackResult {
+// follower does not check a sequence it would not remove anyway, and past says every consumer is
+// past the message by its published floor, so no consumer is asked. Write lock should be held.
+func (mset *stream) ackLocked(o *consumer, seq, first, last uint64, subj string, drain, past bool) ackResult {
 	// If this has arrived before we have processed the message itself.
 	if seq > last {
 		mset.registerPreAck(o, seq)
@@ -10000,7 +10046,11 @@ func (mset *stream) ackLocked(o *consumer, seq, first, last uint64, subj string,
 	}
 
 	// If there's no interest left on this message for all consumers, we can remove it.
-	if !mset.noInterestWithSubject(seq, subj, nil) {
+	if past {
+		// Every consumer is past it, by its published floor: no interest is left, and its subject
+		// is not needed.
+		mset.clearAllPreAcks(seq)
+	} else if !mset.noInterestWithSubject(seq, subj, nil) {
 		return ackKept
 	}
 	if interestRaiseFirst {
