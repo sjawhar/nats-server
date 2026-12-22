@@ -4166,6 +4166,13 @@ control must fail the new text.
   by it. Every other window is judged as before: no walk store hold over 100 ms.
 - Planted control: a 160 ms walk hold in a window not marked control fails W4.1.
 
+**Rule 14.2, the ack drain's longest hold (instrument fix).**
+- Old: every drain window counted, including the rig's own stop-the-world control windows.
+- New: a hold inside a window the rig marks `control=true` in its STW line (debug=2 dumps) is
+  reported beside 14.2, not judged by it. Every other window is judged as before: no drain hold of
+  5 ms or more, and no hold that crosses a store call.
+- Planted control: a 48 ms drain hold in a window not marked control fails 14.2.
+
 **Rule 13(a), the cursor moves forward.**
 - Old: every budget-ended pass advances the cursor, and the cursor never moves back except at a
   wrap.
