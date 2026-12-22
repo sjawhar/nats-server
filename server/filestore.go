@@ -226,6 +226,24 @@ type fileStore struct {
 	lpex        time.Time // Last PurgeEx call.
 	dios        *diskIOSemaphore
 	sources     map[string]*StreamSourceState
+	// Tests only, nil otherwise: the next-message reads' walks of the whole subject index, and the
+	// highest sequence their block scans examine.
+	testIndexWalks *atomic.Int64
+	testRecordMax  *atomic.Uint64
+}
+
+// countIndexWalk counts a next-message read's walk of the whole subject index, for tests.
+func (fs *fileStore) countIndexWalk() {
+	if c := fs.testIndexWalks; c != nil {
+		c.Add(1)
+	}
+}
+
+// countRecordRead notes the sequence of a record a block scan examines, for tests.
+func (fs *fileStore) countRecordRead(seq uint64) {
+	if c := fs.testRecordMax; c != nil && seq > c.Load() {
+		c.Store(seq)
+	}
 }
 
 // Represents a message store block and its data.
@@ -3253,6 +3271,7 @@ func (mb *msgBlock) firstMatchingMulti(sl *gsl.SimpleSublist, start uint64, sm *
 			continue
 		}
 		llseq := mb.llseq
+		mb.fs.countRecordRead(seq)
 		fsm, err := mb.cacheLookupNoCopy(seq, &scanMsg)
 		if err != nil {
 			continue
@@ -3407,6 +3426,7 @@ func (mb *msgBlock) firstMatching(filter string, wc bool, start uint64, sm *Stor
 			continue
 		}
 		llseq := mb.llseq
+		mb.fs.countRecordRead(seq)
 		_, err := mb.cacheLookupEx(seq, fsm, isAll)
 		if err != nil {
 			if err == errPartialCache || err == errNoCache {
@@ -3757,6 +3777,7 @@ func (fs *fileStore) filteredBlockRange(filter string, wc bool) (uint32, uint32)
 
 	if wc {
 		firstBlock, lastBlock := fs.blks[0].index, fs.lmb.index
+		fs.countIndexWalk()
 		fs.psim.MatchUntil(stringToBytes(filter), func(_ []byte, info *psi) bool {
 			start = min(start, info.fblk)
 			stop = max(stop, info.lblk)
@@ -3804,6 +3825,7 @@ func (fs *fileStore) checkSkipFirstBlockMulti(sl *gsl.SimpleSublist, bi int) (in
 	// Move through psim to gather start and stop bounds.
 	start, stop := uint32(math.MaxUint32), uint32(0)
 	guard := fs.blks[bi].getIndex() + 1
+	fs.countIndexWalk()
 	stree.IntersectGSL(fs.psim, sl, func(subj []byte, psi *psi) bool {
 		if psi.fblk < start {
 			start = psi.fblk
@@ -3923,6 +3945,7 @@ func (fs *fileStore) numFilteredTotalLocked(filter string) (total uint64) {
 		return fs.state.Msgs
 	}
 	if subjectHasWildcard(filter) {
+		fs.countIndexWalk()
 		fs.psim.Match(stringToBytes(filter), func(_ []byte, psi *psi) {
 			total += psi.total
 		})
@@ -3953,6 +3976,7 @@ func (fs *fileStore) numFilteredPendingWithLast(filter string, last bool, ss *Si
 	start, stop := uint32(math.MaxUint32), uint32(0)
 
 	if wc {
+		fs.countIndexWalk()
 		fs.psim.Match(stringToBytes(filter), func(_ []byte, psi *psi) {
 			ss.Msgs += psi.total
 			// Keep track of start and stop indexes for this subject.
@@ -10187,6 +10211,7 @@ func (fs *fileStore) loadNextMsgMultiLocked(sl *gsl.SimpleSublist, start, stop u
 	if start <= fs.state.FirstSeq {
 		var total uint64
 		blkStart := uint32(math.MaxUint32)
+		fs.countIndexWalk()
 		stree.IntersectGSL(fs.psim, sl, func(subj []byte, psi *psi) bool {
 			total += psi.total
 			// Keep track of start index for this subject.

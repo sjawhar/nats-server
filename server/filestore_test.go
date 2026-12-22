@@ -16428,6 +16428,241 @@ func TestFileStoreLoadNextMsgMultiUpToSkipLoadsNoBlock(t *testing.T) {
 	require_Equal(t, sm.subj, "rare")
 }
 
+// A read up to stop does no work beyond its span: it walks the store's whole subject index neither on
+// a first call nor after missing in its first block, loads no block past stop, and examines no record
+// past stop. An unbounded read from the same start walks the index, so the counters count.
+func TestFileStoreLoadNextMsgUpToWorksOnlyItsSpan(t *testing.T) {
+	fs, err := newFileStore(
+		FileStoreConfig{StoreDir: t.TempDir(), BlockSize: 1024},
+		StreamConfig{Name: "zzz", Subjects: []string{"x", "a.*", "b.*"}, Storage: FileStorage})
+	require_NoError(t, err)
+	defer fs.Stop()
+	walks, records := new(atomic.Int64), new(atomic.Uint64)
+	fs.mu.Lock()
+	fs.testIndexWalks, fs.testRecordMax = walks, records
+	fs.mu.Unlock()
+
+	payload := make([]byte, 64)
+	// The first blocks hold no match; many matching subjects follow, all past stop.
+	for range 200 {
+		_, _, err = fs.StoreMsg("x", nil, payload, 0)
+		require_NoError(t, err)
+	}
+	for i := range 2000 {
+		_, _, err = fs.StoreMsg(fmt.Sprintf("a.%d", i), nil, payload, 0)
+		require_NoError(t, err)
+	}
+	multi := gsl.NewSublist[struct{}]()
+	require_NoError(t, multi.Insert("a.*", struct{}{}))
+	require_NoError(t, multi.Insert("b.*", struct{}{}))
+	single := gsl.NewSublist[struct{}]()
+	require_NoError(t, single.Insert("a.*", struct{}{}))
+
+	var smv StoreMsg
+	for _, test := range []struct {
+		title     string
+		sl        *gsl.SimpleSublist
+		start     uint64
+		unbounded func() (*StoreMsg, uint64, error)
+	}{
+		{"MultiFirstCall", multi, 1, func() (*StoreMsg, uint64, error) { return fs.LoadNextMsgMulti(multi, 1, &smv) }},
+		{"MultiFirstBlockMiss", multi, 31, func() (*StoreMsg, uint64, error) { return fs.LoadNextMsgMulti(multi, 31, &smv) }},
+		{"SingleWildcardFirstBlockMiss", single, 31, func() (*StoreMsg, uint64, error) { return fs.LoadNextMsg("a.*", true, 31, &smv) }},
+	} {
+		t.Run(test.title, func(t *testing.T) {
+			fileStoreDropCaches(fs)
+			walks.Store(0)
+			records.Store(0)
+			before := fs.cacheLoads()
+			_, seq, err := fs.LoadNextMsgMultiUpTo(test.sl, test.start, 71, &smv)
+			require_Error(t, err, ErrStoreMsgNotFound)
+			require_Equal(t, seq, 71)
+			require_Equal(t, walks.Load(), 0)
+			if n := records.Load(); n > 71 {
+				t.Errorf("the read up to 71 examined the record at %d", n)
+			}
+			if loads, bound := fs.cacheLoads()-before, fileStoreBlocksTo(fs, 71); loads > bound {
+				t.Errorf("the read up to 71 loaded %d blocks, want at most %d", loads, bound)
+			}
+			sm, _, err := test.unbounded()
+			require_NoError(t, err)
+			require_Equal(t, sm.subj, "a.0")
+			if walks.Load() == 0 {
+				t.Error("the unbounded read did not walk the subject index: the counter is not live")
+			}
+		})
+	}
+
+	// A match at stop is still found.
+	sm, seq, err := fs.LoadNextMsgMultiUpTo(multi, 150, 201, &smv)
+	require_NoError(t, err)
+	require_Equal(t, seq, 201)
+	require_Equal(t, sm.subj, "a.0")
+}
+
+// A read up to a stop inside a block examines no record of that block past the stop.
+func TestFileStoreLoadNextMsgUpToScansNoRecordPastStop(t *testing.T) {
+	fs, err := newFileStore(
+		FileStoreConfig{StoreDir: t.TempDir(), BlockSize: 256 * 1024},
+		StreamConfig{Name: "zzz", Subjects: []string{"x", "a.*", "b.*"}, Storage: FileStorage})
+	require_NoError(t, err)
+	defer fs.Stop()
+	records := new(atomic.Uint64)
+	fs.mu.Lock()
+	fs.testRecordMax = records
+	fs.mu.Unlock()
+	for range 600 {
+		_, _, err = fs.StoreMsg("x", nil, nil, 0)
+		require_NoError(t, err)
+	}
+	_, _, err = fs.StoreMsg("a.1", nil, nil, 0)
+	require_NoError(t, err)
+	require_Equal(t, fs.numMsgBlocks(), 1)
+
+	multi := gsl.NewSublist[struct{}]()
+	require_NoError(t, multi.Insert("a.*", struct{}{}))
+	require_NoError(t, multi.Insert("b.*", struct{}{}))
+	single := gsl.NewSublist[struct{}]()
+	require_NoError(t, single.Insert("a.*", struct{}{}))
+	var smv StoreMsg
+	for _, test := range []struct {
+		title string
+		sl    *gsl.SimpleSublist
+	}{{"Multi", multi}, {"SingleWildcard", single}} {
+		t.Run(test.title, func(t *testing.T) {
+			records.Store(0)
+			_, seq, err := fs.LoadNextMsgMultiUpTo(test.sl, 1, 100, &smv)
+			require_Error(t, err, ErrStoreMsgNotFound)
+			require_Equal(t, seq, 100)
+			if n := records.Load(); n > 100 {
+				t.Errorf("the read up to 100 examined the record at %d", n)
+			}
+			// Control: a read up to 500 examines the records up to 500.
+			records.Store(0)
+			_, _, err = fs.LoadNextMsgMultiUpTo(test.sl, 1, 500, &smv)
+			require_Error(t, err, ErrStoreMsgNotFound)
+			if n := records.Load(); n < 400 {
+				t.Errorf("the read up to 500 examined no record past %d: the counter is not live", n)
+			}
+		})
+	}
+}
+
+// A read up to stop with only literal filters uses the subject index, whose lookup of a literal subject
+// does not walk the index: it learns that nothing matches, or skips ahead to the filters' first block,
+// without loading blocks that hold no match.
+func TestFileStoreLoadNextMsgMultiUpToLiteralUsesIndex(t *testing.T) {
+	fs, err := newFileStore(
+		FileStoreConfig{StoreDir: t.TempDir(), BlockSize: 1024},
+		StreamConfig{Name: "zzz", Subjects: []string{"x", "a.*", "b.*"}, Storage: FileStorage})
+	require_NoError(t, err)
+	defer fs.Stop()
+
+	payload := make([]byte, 64)
+	for range 200 {
+		_, _, err = fs.StoreMsg("x", nil, payload, 0)
+		require_NoError(t, err)
+	}
+	_, _, err = fs.StoreMsg("a.1", nil, payload, 0)
+	require_NoError(t, err)
+	for range 50 {
+		_, _, err = fs.StoreMsg("x", nil, payload, 0)
+		require_NoError(t, err)
+	}
+	absent := gsl.NewSublist[struct{}]()
+	require_NoError(t, absent.Insert("b.1", struct{}{}))
+	require_NoError(t, absent.Insert("b.2", struct{}{}))
+	ahead := gsl.NewSublist[struct{}]()
+	require_NoError(t, ahead.Insert("a.1", struct{}{}))
+	require_NoError(t, ahead.Insert("b.1", struct{}{}))
+
+	var smv StoreMsg
+	for _, test := range []struct {
+		title    string
+		sl       *gsl.SimpleSublist
+		start    uint64
+		err      error
+		maxLoads uint64
+	}{
+		{"NoMatch", absent, 1, ErrStoreEOF, 0},
+		{"FirstCallMatchAhead", ahead, 1, ErrStoreMsgNotFound, 0},
+		{"FirstBlockMissMatchAhead", ahead, 31, ErrStoreMsgNotFound, 1},
+	} {
+		t.Run(test.title, func(t *testing.T) {
+			fileStoreDropCaches(fs)
+			before := fs.cacheLoads()
+			_, _, err := fs.LoadNextMsgMultiUpTo(test.sl, test.start, 71, &smv)
+			require_Error(t, err, test.err)
+			if loads := fs.cacheLoads() - before; loads > test.maxLoads {
+				t.Errorf("the read up to 71 loaded %d blocks, want at most %d", loads, test.maxLoads)
+			}
+		})
+	}
+	// Control: the match ahead is found by a read that reaches it.
+	sm, seq, err := fs.LoadNextMsgMultiUpTo(ahead, 1, 250, &smv)
+	require_NoError(t, err)
+	require_Equal(t, seq, 201)
+	require_Equal(t, sm.subj, "a.1")
+}
+
+// A read up to a stop inside its first block scans only part of that block, so the subject index's
+// last block for a filter, that block, does not show the filter has no message past stop.
+func TestFileStoreLoadNextMsgUpToPartialFirstBlockIsNotEnd(t *testing.T) {
+	fs, err := newFileStore(
+		FileStoreConfig{StoreDir: t.TempDir(), BlockSize: 1024},
+		StreamConfig{Name: "zzz", Subjects: []string{"x", "a.*", "b.*"}, Storage: FileStorage})
+	require_NoError(t, err)
+	defer fs.Stop()
+
+	payload := make([]byte, 64)
+	for range 200 {
+		_, _, err = fs.StoreMsg("x", nil, payload, 0)
+		require_NoError(t, err)
+	}
+	// Fill the last block until it holds a message and has room for two more, so that the match is
+	// stored in it but is not its first message.
+	blockMsgs := func() (full, last uint64) {
+		fs.mu.RLock()
+		defer fs.mu.RUnlock()
+		return fs.blks[0].msgs, fs.lmb.msgs
+	}
+	for full, last := blockMsgs(); last < 1 || last+2 > full; full, last = blockMsgs() {
+		_, _, err = fs.StoreMsg("x", nil, payload, 0)
+		require_NoError(t, err)
+	}
+	match, _, err := fs.StoreMsg("a.2", nil, payload, 0)
+	require_NoError(t, err)
+	for range 50 {
+		_, _, err = fs.StoreMsg("x", nil, payload, 0)
+		require_NoError(t, err)
+	}
+	fs.mu.RLock()
+	first := atomic.LoadUint64(&fs.selectMsgBlock(match).first.seq)
+	fs.mu.RUnlock()
+	require_True(t, first > 1 && first < match)
+
+	single := gsl.NewSublist[struct{}]()
+	require_NoError(t, single.Insert("a.2", struct{}{}))
+	multi := gsl.NewSublist[struct{}]()
+	require_NoError(t, multi.Insert("a.2", struct{}{}))
+	require_NoError(t, multi.Insert("b.2", struct{}{}))
+	var smv StoreMsg
+	for _, test := range []struct {
+		title string
+		sl    *gsl.SimpleSublist
+	}{{"SingleLiteral", single}, {"MultiLiteral", multi}} {
+		t.Run(test.title, func(t *testing.T) {
+			_, seq, err := fs.LoadNextMsgMultiUpTo(test.sl, first, match-1, &smv)
+			require_Error(t, err, ErrStoreMsgNotFound)
+			require_Equal(t, seq, match-1)
+			sm, seq, err := fs.LoadNextMsgMultiUpTo(test.sl, first, match, &smv)
+			require_NoError(t, err)
+			require_Equal(t, seq, match)
+			require_Equal(t, sm.subj, "a.2")
+		})
+	}
+}
+
 func TestFileStoreLoadNextMsgMultiSkipAhead(t *testing.T) {
 	test := func(t *testing.T, headStart, singleSubjPerBlock bool) {
 		testFileStoreAllPermutations(t, func(t *testing.T, fcfg FileStoreConfig) {
