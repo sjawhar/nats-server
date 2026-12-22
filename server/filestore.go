@@ -6469,10 +6469,17 @@ func (fs *fileStore) removeMsg(seq uint64, secure, viaLimits, needFSLock bool) (
 // loadBlockForRemove brings into memory the cache of the block holding seq, when it holds that
 // message, without the store's write lock: it reads the block from disk, or revives a weakly held
 // cache. It returns the block when the block had no cache before, so the caller drops the cache
-// once done with it, as removeMsgFromBlock does when it loads the cache itself.
+// once done with it, as removeMsgFromBlock does when it loads the cache itself. When it read the
+// block from disk, it reads the next block ahead (readAheadForRemove).
 func (fs *fileStore) loadBlockForRemove(seq uint64) *msgBlock {
 	fs.mu.RLock()
-	mb := fs.selectMsgBlock(seq)
+	i, mb := fs.selectMsgBlockWithIndex(seq)
+	var next uint32
+	hasNext := mb != nil && i+1 < len(fs.blks)
+	if hasNext {
+		next = fs.blks[i+1].index
+	}
+	dios := fs.dios
 	fs.mu.RUnlock()
 	if mb == nil {
 		return nil
@@ -6484,12 +6491,17 @@ func (fs *fileStore) loadBlockForRemove(seq uint64) *msgBlock {
 	}
 	needsCleanup := mb.cache == nil
 	if mb.cacheNotLoaded() {
+		cloads := mb.cloads
 		// On an error the removal loads the cache again under the store's lock and returns that error.
 		if err := mb.loadMsgsWithLock(); err != nil {
 			if needsCleanup {
 				mb.finishedWithCache()
 			}
 			return nil
+		}
+		// cloads counts the loads that read the block from disk.
+		if hasNext && mb.cloads != cloads {
+			fs.readAheadForRemove(next, dios)
 		}
 	}
 	if needsCleanup {
@@ -9286,6 +9298,54 @@ func (mb *msgBlock) loadBlock(buf []byte) ([]byte, error) {
 // A read ahead holds no lock, so the block it reads can be removed meanwhile. Windows refuses to
 // remove a file that is open, which would fail that removal, so there a removal reads no block ahead.
 const canReadAheadForRemove = runtime.GOOS != "windows"
+
+// readAheadForRemove reads the file of the block with the given index into the OS page cache, in a
+// goroutine, unless a read ahead of this store is in flight. Removals on an interest stream arrive
+// in sequence order, and a server that does not have the stream in memory reads each block from
+// disk when the first removal reaches it, on the goroutine that applies the removals. Read ahead,
+// the next block's load finds its pages in the page cache. The goroutine holds no lock and touches
+// no block: it opens the file by name and discards what it reads, so no store state changes.
+func (fs *fileStore) readAheadForRemove(index uint32, dios *diskIOSemaphore) {
+	if !canReadAheadForRemove || !fs.rmAheadOn.CompareAndSwap(false, true) {
+		return
+	}
+	name := filepath.Join(fs.fcfg.StoreDir, msgDir, fmt.Sprintf(blkScan, index))
+	done := fs.rmAheadDone
+	go func() {
+		defer fs.rmAheadOn.Store(false)
+		err := readFileAhead(name, dios)
+		if err == nil {
+			fs.rmReadAhead.Add(1)
+		}
+		if done != nil {
+			done(name, err)
+		}
+	}()
+}
+
+// readFileAhead reads the named file to its end into a buffer it discards, so the OS holds the
+// file's pages in its page cache. Each read takes the disk IO semaphore, as a block load does.
+func readFileAhead(name string, dios *diskIOSemaphore) error {
+	dios.acquire()
+	f, err := os.Open(name)
+	dios.release()
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	buf := getMsgBlockBuf(defaultSmallBlockSize)[:defaultSmallBlockSize]
+	defer recycleMsgBlockBuf(buf)
+	for {
+		dios.acquire()
+		_, err = f.Read(buf)
+		dios.release()
+		if err == io.EOF {
+			return nil
+		} else if err != nil {
+			return err
+		}
+	}
+}
 
 // Lock should be held.
 func (mb *msgBlock) loadMsgsWithLock() error {
