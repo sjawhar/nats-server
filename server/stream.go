@@ -9216,8 +9216,9 @@ func (mset *stream) swapSigSubs(o *consumer, newFilters []string) {
 	if mset.csl == nil {
 		mset.csl = gsl.NewSublist[*consumer]()
 	}
-	// If no filters are present, add fwcs to sublist for that consumer.
-	if newFilters == nil {
+	// If no filters are present, add fwcs to sublist for that consumer. An update that clears the
+	// filters passes an empty list.
+	if len(newFilters) == 0 {
 		mset.csl.Insert(fwcs, o)
 		o.sigSubs = append(o.sigSubs, fwcs)
 	} else {
