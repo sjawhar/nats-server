@@ -4456,9 +4456,137 @@ func (fs *fileStore) multiLastSeqsByLastBlockLocked(subs map[string]*psi, seqs *
 	return nil
 }
 
+// warmPerSubjectInfo reads in the per-subject state of each block that does not have it, holding
+// only the block's lock, as a count of pending messages would under the store's read lock. A count
+// that reads the blocks first holds the store's lock only to count, so a writer of the store, such
+// as a new stream leader's ResetState, waits for at most one block's read, not for all of them.
+// A block that loses its state again before the count is read in by the count, as before.
+// Lock should not be held.
+func warmPerSubjectInfo(blks []*msgBlock) {
+	for _, mb := range blks {
+		mb.mu.Lock()
+		if !mb.closed && mb.fssNotLoaded() {
+			loaded := mb.cacheAlreadyLoaded()
+			// An error is the count's to report, when it reads the block in again.
+			_ = mb.ensurePerSubjectInfoLoaded()
+			// As the count does when it reads a block in, keep the per-subject state only.
+			if !loaded {
+				mb.tryForceExpireCacheLocked()
+			}
+		}
+		mb.mu.Unlock()
+	}
+}
+
+// numPendingBlocksBefore returns the blocks up to the count's first block (seqStart) whose
+// per-subject state a count of pending messages reads when it subtracts the matches below sseq from
+// the subjects' totals, from the first block that holds a matching subject (start).
+// Read lock should be held.
+func (fs *fileStore) numPendingBlocksBefore(sseq uint64, seqStart, blkStart, blkEnd int, start uint32) []*msgBlock {
+	var blks []*msgBlock
+	firstSubjBlk := fs.bim[start]
+	found := firstSubjBlk == nil
+	for i := blkStart; i <= seqStart && i < blkEnd; i++ {
+		mb := fs.blks[i]
+		if !found {
+			if found = mb == firstSubjBlk; !found {
+				continue
+			}
+		}
+		if sseq > atomic.LoadUint64(&mb.last.seq) {
+			blks = append(blks, mb)
+		}
+	}
+	return blks
+}
+
+// numPendingBlocks returns the blocks whose per-subject state NumPending reads for the same
+// arguments, chosen as NumPending chooses them, or none when it reads at most one block.
+// Lock should not be held.
+func (fs *fileStore) numPendingBlocks(sseq uint64, filter string, lastPerSubject bool) []*msgBlock {
+	fs.mu.RLock()
+	defer fs.mu.RUnlock()
+	if fs.state.Msgs == 0 || sseq <= fs.state.FirstSeq || sseq > fs.state.LastSeq {
+		return nil
+	}
+	// Counting every subject, or one message per subject, reads at most the first block.
+	if filter == _EMPTY_ || filter == fwcs || lastPerSubject || fs.cfg.MaxMsgsPer == 1 {
+		return nil
+	}
+	seqStart, _ := fs.selectMsgBlockWithIndex(sseq)
+	if seqStart < 0 {
+		seqStart = 0
+	}
+	wc := subjectHasWildcard(filter)
+	blkStart, blkEnd, start := 0, len(fs.blks), uint32(math.MaxUint32)
+	if !wc {
+		// A literal filter for the stream's only subject counts every subject.
+		info, ok := fs.psim.Find(stringToBytes(filter))
+		if !ok || fs.psim.Size() == 1 {
+			return nil
+		}
+		blkStart = sort.Search(len(fs.blks), func(i int) bool { return fs.blks[i].index >= info.fblk })
+		blkEnd = sort.Search(len(fs.blks), func(i int) bool { return fs.blks[i].index > info.lblk })
+		if seqStart >= blkEnd || seqStart < blkStart {
+			return nil
+		}
+		start = info.fblk
+	}
+	if seqStart >= len(fs.blks)/2 {
+		return append([]*msgBlock(nil), fs.blks[max(seqStart, blkStart):blkEnd]...)
+	}
+	if wc {
+		fs.psim.Match(stringToBytes(filter), func(_ []byte, psi *psi) {
+			start = min(start, psi.fblk)
+		})
+	}
+	return fs.numPendingBlocksBefore(sseq, seqStart, blkStart, blkEnd, start)
+}
+
+// numPendingMultiBlocks returns the blocks whose per-subject state NumPendingMulti reads for the
+// same arguments, chosen as NumPendingMulti chooses them, or none when it reads at most one block.
+// Lock should not be held.
+func (fs *fileStore) numPendingMultiBlocks(sseq uint64, sl *gsl.SimpleSublist, lastPerSubject bool) []*msgBlock {
+	fs.mu.RLock()
+	defer fs.mu.RUnlock()
+	if fs.state.Msgs == 0 || sseq <= fs.state.FirstSeq || sseq > fs.state.LastSeq {
+		return nil
+	}
+	// Counting every subject, or one message per subject, reads at most the first block.
+	if sl == nil || lastPerSubject || fs.cfg.MaxMsgsPer == 1 || fs.psim.Size() == 1 {
+		return nil
+	}
+	seqStart, _ := fs.selectMsgBlockWithIndex(sseq)
+	if seqStart < 0 {
+		seqStart = 0
+	}
+	start, stop := uint32(math.MaxUint32), uint32(0)
+	var matched bool
+	stree.IntersectGSL(fs.psim, sl, func(_ []byte, info *psi) bool {
+		matched = true
+		start, stop = min(start, info.fblk), max(stop, info.lblk)
+		return true
+	})
+	if !matched {
+		return nil
+	}
+	blkStart := sort.Search(len(fs.blks), func(i int) bool { return fs.blks[i].index >= start })
+	blkEnd := sort.Search(len(fs.blks), func(i int) bool { return fs.blks[i].index > stop })
+	if seqStart >= blkEnd || seqStart < blkStart {
+		return nil
+	}
+	if seqStart >= len(fs.blks)/2 {
+		return append([]*msgBlock(nil), fs.blks[max(seqStart, blkStart):blkEnd]...)
+	}
+	return fs.numPendingBlocksBefore(sseq, seqStart, blkStart, blkEnd, start)
+}
+
 // NumPending will return the number of pending messages matching the filter subject starting at sequence.
 // Optimized for stream num pending calculations for consumers.
 func (fs *fileStore) NumPending(sseq uint64, filter string, lastPerSubject bool) (total, validThrough uint64, err error) {
+	// Read in the per-subject state the count needs before it takes the store's lock.
+	warmPerSubjectInfo(fs.numPendingBlocks(sseq, filter, lastPerSubject))
+
 	fs.mu.RLock()
 	defer fs.mu.RUnlock()
 
@@ -4800,6 +4928,9 @@ func (fs *fileStore) NumPending(sseq uint64, filter string, lastPerSubject bool)
 // Optimized for stream num pending calculations for consumers with lots of filtered subjects.
 // Subjects should not overlap, this property is held when doing multi-filtered consumers.
 func (fs *fileStore) NumPendingMulti(sseq uint64, sl *gsl.SimpleSublist, lastPerSubject bool) (total, validThrough uint64, err error) {
+	// Read in the per-subject state the count needs before it takes the store's lock.
+	warmPerSubjectInfo(fs.numPendingMultiBlocks(sseq, sl, lastPerSubject))
+
 	fs.mu.RLock()
 	defer fs.mu.RUnlock()
 
