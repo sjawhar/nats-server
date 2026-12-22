@@ -9339,9 +9339,15 @@ func (mset *stream) checkForInterestWithSubject(seq uint64, subj string, obs *co
 	if subj == _EMPTY_ {
 		var err error
 		if subj, err = mset.store.SubjectForSeq(seq); err == ErrStoreMsgNotFound {
-			// The store no longer holds the message, so no consumer can need it.
-			mset.clearAllPreAcks(seq)
-			return false
+			// The store also answers not found past its last sequence, which it may still store.
+			// At or below it, a sequence is never stored again: the message is gone, and no
+			// consumer can need it.
+			var state StreamState
+			mset.store.FastState(&state)
+			if seq <= state.LastSeq {
+				mset.clearAllPreAcks(seq)
+				return false
+			}
 		}
 	}
 	for _, o := range mset.consumers {
