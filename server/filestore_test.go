@@ -16388,6 +16388,46 @@ func TestFileStoreLoadNextMsgSkipCheckNotOnSecondToLastBlock(t *testing.T) {
 	}
 }
 
+// A bounded read from the first sequence loads only the blocks of its span, even when the filter's
+// first block in psim is stale, as a removal leaves it.
+func TestFileStoreLoadNextMsgMultiUpToSkipLoadsNoBlock(t *testing.T) {
+	fs, err := newFileStore(
+		FileStoreConfig{StoreDir: t.TempDir(), BlockSize: 1024},
+		StreamConfig{Name: "zzz", Subjects: []string{"rare", "big"}, Storage: FileStorage})
+	require_NoError(t, err)
+	defer fs.Stop()
+
+	payload := make([]byte, 64)
+	for i := range 7002 {
+		subj := "big"
+		if i == 0 || i == 7001 {
+			subj = "rare"
+		}
+		_, _, err = fs.StoreMsg(subj, nil, payload, 0)
+		require_NoError(t, err)
+	}
+	_, err = fs.RemoveMsg(1)
+	require_NoError(t, err)
+	fileStoreDropCaches(fs)
+
+	sl := gsl.NewSublist[struct{}]()
+	require_NoError(t, sl.Insert("rare", struct{}{}))
+	var smv StoreMsg
+	before := fs.cacheLoads()
+	_, seq, err := fs.LoadNextMsgMultiUpTo(sl, 2, 71, &smv)
+	loads, bound := fs.cacheLoads()-before, fileStoreBlocksTo(fs, 71)
+	if loads > bound {
+		t.Errorf("the read up to 71 loaded %d blocks, want at most %d", loads, bound)
+	}
+	require_Error(t, err, ErrStoreMsgNotFound)
+	require_Equal(t, seq, 71)
+
+	sm, seq, err := fs.LoadNextMsgMultiUpTo(sl, 2, 7002, &smv)
+	require_NoError(t, err)
+	require_Equal(t, seq, 7002)
+	require_Equal(t, sm.subj, "rare")
+}
+
 func TestFileStoreLoadNextMsgMultiSkipAhead(t *testing.T) {
 	test := func(t *testing.T, headStart, singleSubjPerBlock bool) {
 		testFileStoreAllPermutations(t, func(t *testing.T, fcfg FileStoreConfig) {

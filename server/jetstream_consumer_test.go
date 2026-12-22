@@ -15565,6 +15565,11 @@ func (s *blockedInterestWalk) LoadNextMsgMulti(filters *gsl.SimpleSublist, start
 	return s.StreamStore.LoadNextMsgMulti(filters, start, sm)
 }
 
+func (s *blockedInterestWalk) LoadNextMsgMultiUpTo(filters *gsl.SimpleSublist, start, stop uint64, sm *StoreMsg) (*StoreMsg, uint64, error) {
+	s.wait()
+	return s.StreamStore.LoadNextMsgMultiUpTo(filters, start, stop, sm)
+}
+
 type countedInterestState struct {
 	ConsumerStore
 	calls atomic.Int32
@@ -15875,6 +15880,66 @@ func TestJetStreamInterestWalkAfterAnEndedPassRemovesEveryMessageWithoutInterest
 			require_Equal(t, ss.Msgs, numMsgs-bAcked)
 		})
 	}
+}
+
+// One store read of an interest walk covers at most a span of sequences, and the walk tests whether
+// the apply loop lags before each read, so a lagging apply loop waits for at most one span's reads.
+func TestJetStreamInterestWalkStoreReadIsBounded(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+	nc, js := jsClientConnect(t, s)
+	defer nc.Close()
+
+	cfg := &StreamConfig{Name: "TEST", Subjects: []string{"rare", "big"}, Retention: InterestPolicy, Storage: FileStorage}
+	mset, err := s.globalAccount().addStreamWithStore(cfg, &FileStoreConfig{BlockSize: 1024})
+	require_NoError(t, err)
+	sub, err := js.PullSubscribe("rare", "A")
+	require_NoError(t, err)
+	_, err = mset.addConsumer(&ConsumerConfig{Durable: "B", FilterSubject: "big", AckPolicy: AckExplicit})
+	require_NoError(t, err)
+	payload := make([]byte, 64)
+	for i := range 7002 {
+		subj := "big"
+		if i == 0 || i == 7001 {
+			subj = "rare"
+		}
+		_, err = js.Publish(subj, payload)
+		require_NoError(t, err)
+	}
+	// A has been delivered both rare messages and acknowledged the first, which removed it.
+	msgs, err := sub.Fetch(2, nats.MaxWait(5*time.Second))
+	require_NoError(t, err)
+	require_Len(t, len(msgs), 2)
+	require_NoError(t, msgs[0].AckSync())
+	checkFor(t, 5*time.Second, 10*time.Millisecond, func() error {
+		if state := mset.state(); state.FirstSeq != 2 {
+			return fmt.Errorf("first sequence %d, want 2", state.FirstSeq)
+		}
+		if !mset.cisrun.CompareAndSwap(false, true) {
+			return errors.New("an interest walk is running")
+		}
+		return nil
+	})
+	defer mset.cisrun.Store(false)
+
+	testInterestWalkReadSpan.Store(70)
+	defer testInterestWalkReadSpan.Store(0)
+	var checks atomic.Int32
+	lags := func(walked *stream) bool { return walked == mset && checks.Add(1) > 1 }
+	testInterestWalkApplyLags.Store(&lags)
+	defer testInterestWalkApplyLags.Store(nil)
+
+	fs := mset.store.(*fileStore)
+	fileStoreDropCaches(fs)
+	before := fs.cacheLoads()
+	var ss StreamState
+	mset.store.FastState(&ss)
+	_, ended := mset.checkInterestFloors(&ss, true)
+	loads, bound := fs.cacheLoads()-before, fileStoreBlocksTo(fs, 71)
+	if loads > bound {
+		t.Errorf("the walk loaded %d blocks before it tested the apply loop again, want at most %d", loads, bound)
+	}
+	require_True(t, ended)
 }
 
 func TestJetStreamInterestCheckRequestsDuringWalk(t *testing.T) {

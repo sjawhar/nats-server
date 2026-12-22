@@ -119,6 +119,71 @@ func TestStoreMsgLoadNextMsgMulti(t *testing.T) {
 	)
 }
 
+func TestStoreLoadNextMsgMultiUpTo(t *testing.T) {
+	testAllStoreAllPermutations(
+		t, false,
+		StreamConfig{Name: "zzz", Subjects: []string{"first", "big", "rare", "other"}},
+		func(t *testing.T, fs StreamStore) {
+			_, _, err := fs.StoreMsg("first", nil, nil, 0)
+			require_NoError(t, err)
+			for range 7000 {
+				_, _, err = fs.StoreMsg("big", nil, nil, 0)
+				require_NoError(t, err)
+			}
+			_, _, err = fs.StoreMsg("rare", nil, nil, 0)
+			require_NoError(t, err)
+
+			sublist := func(subjects ...string) *gsl.SimpleSublist {
+				sl := gsl.NewSublist[struct{}]()
+				for _, subj := range subjects {
+					require_NoError(t, sl.Insert(subj, struct{}{}))
+				}
+				return sl
+			}
+			var smv StoreMsg
+			for _, test := range []struct {
+				name        string
+				sl          *gsl.SimpleSublist
+				start, stop uint64
+				seq         uint64
+				err         error
+			}{
+				{"NoMatchUpToStop", sublist("rare"), 2, 100, 100, ErrStoreMsgNotFound},
+				{"MatchAtStop", sublist("rare"), 2, 7002, 7002, nil},
+				{"MultiMatch", sublist("rare", "big"), 2, 100, 2, nil},
+				{"MultiNoMatchUpToStop", sublist("rare", "other"), 2, 100, 100, ErrStoreMsgNotFound},
+				{"NoMatchToEnd", sublist("first"), 2, 9000, 7002, ErrStoreEOF},
+				{"StartPastEnd", sublist("rare"), 7003, 8000, 7002, ErrStoreEOF},
+				// A stop below the start reads only the start.
+				{"StopBelowStart", sublist("rare"), 50, 40, 50, ErrStoreMsgNotFound},
+			} {
+				t.Run(test.name, func(t *testing.T) {
+					sm, seq, err := fs.LoadNextMsgMultiUpTo(test.sl, test.start, test.stop, &smv)
+					if test.err == nil {
+						require_NoError(t, err)
+						require_Equal(t, sm.seq, test.seq)
+					} else {
+						require_Error(t, err, test.err)
+					}
+					require_Equal(t, seq, test.seq)
+				})
+			}
+
+			for seq := uint64(2); seq <= 200; seq++ {
+				_, err = fs.RemoveMsg(seq)
+				require_NoError(t, err)
+			}
+			_, seq, err := fs.LoadNextMsgMultiUpTo(nil, 2, 100, &smv)
+			require_Error(t, err, ErrStoreMsgNotFound)
+			require_Equal(t, seq, 100)
+			sm, seq, err := fs.LoadNextMsgMultiUpTo(nil, 2, 300, &smv)
+			require_NoError(t, err)
+			require_Equal(t, seq, 201)
+			require_Equal(t, sm.subj, "big")
+		},
+	)
+}
+
 func TestStoreLoadNextMsgWildcardStartBeforeFirstMatch(t *testing.T) {
 	testAllStoreAllPermutations(
 		t, false,

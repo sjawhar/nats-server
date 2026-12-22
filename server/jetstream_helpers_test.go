@@ -34,6 +34,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -2590,4 +2591,31 @@ func requireFileStoreStopped(t *testing.T, l *captureDebugLogger, name string) {
 			t.Fatalf("Filestore %q not stopped", name)
 		}
 	}
+}
+
+// fileStoreDropCaches drops every block's cache and per-subject state, so a later read of any block
+// counts in cacheLoads, whichever path reads it.
+func fileStoreDropCaches(fs *fileStore) {
+	fs.mu.RLock()
+	defer fs.mu.RUnlock()
+	for _, mb := range fs.blks {
+		mb.mu.Lock()
+		mb.fss, mb.lsts = nil, 0
+		mb.clearCache()
+		mb.mu.Unlock()
+	}
+}
+
+// fileStoreBlocksTo counts the blocks whose first sequence is at or below stop, plus one for the
+// block that spans stop: the most blocks a read of the sequences up to stop has to load.
+func fileStoreBlocksTo(fs *fileStore, stop uint64) uint64 {
+	fs.mu.RLock()
+	defer fs.mu.RUnlock()
+	n := uint64(1)
+	for _, mb := range fs.blks {
+		if atomic.LoadUint64(&mb.first.seq) <= stop {
+			n++
+		}
+	}
+	return n
 }
