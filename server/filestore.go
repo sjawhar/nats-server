@@ -1139,43 +1139,96 @@ func metaFilesMatch(meta, sum string, key []byte) (bool, error) {
 	return len(buf) > 0 && hex.EncodeToString(hh.Sum(hb[:0])) == string(checksum), nil
 }
 
-// Pools to recycle the blocks to help with memory pressure.
-var blkPoolTiny = &sync.Pool{
-	New: func() any {
-		b := [defaultTinyBlockSize]byte{}
-		return &b
-	},
+// blkPool is a pool of block buffers of one size. A sync.Pool keeps what is put in it until two
+// garbage collections have passed, so without a bound a burst of block loads keeps a burst's worth
+// of buffers live. bytes counts the buffers the pool holds: a put reserves the buffer's size before
+// it puts the buffer in, and drops the buffer for the GC instead when the reservation would take
+// bytes past max. The reservation is released when a get takes that buffer back out, or when the
+// GC drops it from the pool (a cleanup on the pooled entry). A get the pool cannot serve allocates
+// and changes nothing, so no get or collection releases a reservation it does not own.
+type blkPool struct {
+	pool  sync.Pool
+	size  int64
+	alloc func() any
+	bytes atomic.Int64
+	max   atomic.Int64
 }
-var blkPoolSmall = &sync.Pool{
-	New: func() any {
-		b := [defaultSmallBlockSize]byte{}
-		return &b
-	},
+
+// blkPoolEntry is a buffer in a blkPool, with the cleanup that releases its reservation if the GC
+// drops it from the pool.
+type blkPoolEntry struct {
+	buf     any
+	cleanup runtime.Cleanup
 }
-var blkPoolMedium = &sync.Pool{
-	New: func() any {
-		b := [defaultMediumBlockSize]byte{}
-		return &b
-	},
+
+func newBlkPool(size, limit int64, alloc func() any) *blkPool {
+	p := &blkPool{size: size, alloc: alloc}
+	p.max.Store(limit)
+	return p
 }
-var blkPoolBig = &sync.Pool{
-	New: func() any {
-		b := [defaultLargeBlockSize]byte{}
-		return &b
-	},
+
+// get returns a buffer from the pool, or a new one.
+func (p *blkPool) get() any {
+	e, _ := p.pool.Get().(*blkPoolEntry)
+	if e == nil {
+		return p.alloc()
+	}
+	e.cleanup.Stop()
+	p.bytes.Add(-p.size)
+	return e.buf
 }
+
+// put returns a buffer to the pool, unless the pool already holds its maximum.
+func (p *blkPool) put(b any) {
+	for {
+		n := p.bytes.Load()
+		if n+p.size > p.max.Load() {
+			return
+		}
+		if p.bytes.CompareAndSwap(n, n+p.size) {
+			break
+		}
+	}
+	e := &blkPoolEntry{buf: b}
+	e.cleanup = runtime.AddCleanup(e, p.release, p.size)
+	p.pool.Put(e)
+}
+
+// release releases the reservation of a buffer the GC dropped from the pool.
+func (p *blkPool) release(size int64) {
+	p.bytes.Add(-size)
+}
+
+// Pools to recycle the blocks to help with memory pressure. Each keeps a GC cycle's churn of
+// buffers at most, not a whole burst's.
+var blkPoolTiny = newBlkPool(defaultTinyBlockSize, 16*1024*1024, func() any {
+	b := [defaultTinyBlockSize]byte{}
+	return &b
+})
+var blkPoolSmall = newBlkPool(defaultSmallBlockSize, 32*1024*1024, func() any {
+	b := [defaultSmallBlockSize]byte{}
+	return &b
+})
+var blkPoolMedium = newBlkPool(defaultMediumBlockSize, 64*1024*1024, func() any {
+	b := [defaultMediumBlockSize]byte{}
+	return &b
+})
+var blkPoolBig = newBlkPool(defaultLargeBlockSize, 128*1024*1024, func() any {
+	b := [defaultLargeBlockSize]byte{}
+	return &b
+})
 
 // Get a new msg block based on sz estimate.
 func getMsgBlockBuf(sz int) (buf []byte) {
 	switch {
 	case sz <= defaultTinyBlockSize:
-		return blkPoolTiny.Get().(*[defaultTinyBlockSize]byte)[:0]
+		return blkPoolTiny.get().(*[defaultTinyBlockSize]byte)[:0]
 	case sz <= defaultSmallBlockSize:
-		return blkPoolSmall.Get().(*[defaultSmallBlockSize]byte)[:0]
+		return blkPoolSmall.get().(*[defaultSmallBlockSize]byte)[:0]
 	case sz <= defaultMediumBlockSize:
-		return blkPoolMedium.Get().(*[defaultMediumBlockSize]byte)[:0]
+		return blkPoolMedium.get().(*[defaultMediumBlockSize]byte)[:0]
 	case sz <= defaultLargeBlockSize:
-		return blkPoolBig.Get().(*[defaultLargeBlockSize]byte)[:0]
+		return blkPoolBig.get().(*[defaultLargeBlockSize]byte)[:0]
 	default:
 		// Ideally this should not happen, once we return a buffer that's
 		// larger than defaultLargeBlockSize then we will refuse to recycle
@@ -1220,16 +1273,16 @@ func recycleMsgBlockBuf(buf []byte) {
 	switch cap(buf) {
 	case defaultTinyBlockSize:
 		b := (*[defaultTinyBlockSize]byte)(buf[0:defaultTinyBlockSize])
-		blkPoolTiny.Put(b)
+		blkPoolTiny.put(b)
 	case defaultSmallBlockSize:
 		b := (*[defaultSmallBlockSize]byte)(buf[0:defaultSmallBlockSize])
-		blkPoolSmall.Put(b)
+		blkPoolSmall.put(b)
 	case defaultMediumBlockSize:
 		b := (*[defaultMediumBlockSize]byte)(buf[0:defaultMediumBlockSize])
-		blkPoolMedium.Put(b)
+		blkPoolMedium.put(b)
 	case defaultLargeBlockSize:
 		b := (*[defaultLargeBlockSize]byte)(buf[0:defaultLargeBlockSize])
-		blkPoolBig.Put(b)
+		blkPoolBig.put(b)
 	default:
 		// Too large, let the GC collect it instead.
 	}

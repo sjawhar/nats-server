@@ -19888,3 +19888,125 @@ func TestFileStoreBlockBufferPoolCapFreesTheBuffers(t *testing.T) {
 	after := liveHeap()
 	require_LessThan(t, after, before+192*1024*1024)
 }
+
+func TestFileStoreBlockBufferPoolRefillsAfterGets(t *testing.T) {
+	liveHeap := func() uint64 {
+		runtime.GC()
+		sample := []metrics.Sample{{Name: "/gc/heap/live:bytes"}}
+		metrics.Read(sample)
+		return sample[0].Value.Uint64()
+	}
+	burst := func() uint64 {
+		bufs := make([][]byte, 64)
+		for i := range bufs {
+			bufs[i] = getMsgBlockBuf(defaultLargeBlockSize)
+		}
+		for i := range bufs {
+			recycleMsgBlockBuf(bufs[i])
+			bufs[i] = nil
+		}
+		return liveHeap()
+	}
+	runtime.GC()
+	before := liveHeap()
+	burst()
+	// The second burst takes back what the first left pooled, so the pool takes buffers again.
+	after := burst()
+	require_LessThan(t, after, before+192*1024*1024)
+	require_LessThan(t, before+32*1024*1024, after)
+}
+
+func TestFileStoreBlockBufferPoolRefillsAfterTheGCEmptiesIt(t *testing.T) {
+	liveHeap := func() uint64 {
+		runtime.GC()
+		sample := []metrics.Sample{{Name: "/gc/heap/live:bytes"}}
+		metrics.Read(sample)
+		return sample[0].Value.Uint64()
+	}
+	burst := func() uint64 {
+		bufs := make([][]byte, 64)
+		for i := range bufs {
+			bufs[i] = getMsgBlockBuf(defaultLargeBlockSize)
+		}
+		for i := range bufs {
+			recycleMsgBlockBuf(bufs[i])
+			bufs[i] = nil
+		}
+		return liveHeap()
+	}
+	runtime.GC()
+	before := liveHeap()
+	burst()
+	// The collections drop what the pool holds, and it counts nothing pooled.
+	checkFor(t, 5*time.Second, 10*time.Millisecond, func() error {
+		runtime.GC()
+		if n := blkPoolBig.bytes.Load(); n != 0 {
+			return fmt.Errorf("the big pool counts %d bytes", n)
+		}
+		return nil
+	})
+	after := burst()
+	require_LessThan(t, before+32*1024*1024, after)
+}
+
+func TestFileStoreBlockBufferPoolCapChangesNothing(t *testing.T) {
+	pools := []*blkPool{blkPoolTiny, blkPoolSmall, blkPoolMedium, blkPoolBig}
+	setMax := func(limits []int64) {
+		for i, p := range pools {
+			p.max.Store(limits[i])
+		}
+	}
+	defaults := make([]int64, len(pools))
+	for i, p := range pools {
+		defaults[i] = p.max.Load()
+	}
+	t.Cleanup(func() { setMax(defaults) })
+
+	run := func(t *testing.T) (StreamState, []string) {
+		fs, err := newFileStore(
+			FileStoreConfig{StoreDir: t.TempDir(), BlockSize: 1024},
+			StreamConfig{Name: "zzz", Subjects: []string{"foo.*"}, Storage: FileStorage},
+		)
+		require_NoError(t, err)
+		defer fs.Stop()
+
+		for i := range 500 {
+			_, _, err = fs.StoreMsg(fmt.Sprintf("foo.%d", i%7), nil, []byte(fmt.Sprintf("msg-%d", i)), 0)
+			require_NoError(t, err)
+		}
+		for seq := uint64(1); seq <= 500; seq += 2 {
+			_, err = fs.RemoveMsg(seq)
+			require_NoError(t, err)
+		}
+		// Drop every block's cache, so each load below takes a buffer from the pools.
+		fs.mu.RLock()
+		for _, mb := range fs.blks {
+			mb.mu.Lock()
+			mb.clearCacheAndOffset()
+			mb.mu.Unlock()
+		}
+		fs.mu.RUnlock()
+
+		var state StreamState
+		fs.FastState(&state)
+		var msgs []string
+		var smv StoreMsg
+		for seq := uint64(1); seq <= 500; seq++ {
+			if sm, err := fs.LoadMsg(seq, &smv); err != nil {
+				msgs = append(msgs, fmt.Sprintf("%d: %v", seq, err))
+			} else {
+				msgs = append(msgs, fmt.Sprintf("%d: %s %s", seq, sm.subj, sm.msg))
+			}
+		}
+		return state, msgs
+	}
+
+	state, msgs := run(t)
+	require_Equal(t, state.Msgs, 250)
+	setMax(make([]int64, len(pools)))
+	zstate, zmsgs := run(t)
+	require_Equal(t, zstate.Msgs, state.Msgs)
+	require_Equal(t, zstate.FirstSeq, state.FirstSeq)
+	require_Equal(t, zstate.LastSeq, state.LastSeq)
+	require_True(t, slices.Equal(zmsgs, msgs))
+}

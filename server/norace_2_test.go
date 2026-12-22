@@ -28,6 +28,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"runtime/debug"
 	"slices"
 	"strconv"
 	"strings"
@@ -3675,6 +3676,35 @@ func TestNoRaceQuickMultipleConfigReloadRemoteLeafNoDuplicate(t *testing.T) {
 	}
 }
 
+// A pool miss that runs while another goroutine returns a buffer must not release that buffer's
+// reservation. Under the race detector sync.Pool randomly drops puts by design, so it cannot run
+// with -race.
+func TestNoRaceFileStoreBlockBufferPoolMissKeepsAConcurrentReturn(t *testing.T) {
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
+	defer debug.SetGCPercent(debug.SetGCPercent(-1))
+	type block struct{ id int }
+	entered, resume := make(chan struct{}), make(chan struct{})
+	var allocs atomic.Int32
+	p := newBlkPool(1, 1, func() any {
+		if allocs.Add(1) == 1 {
+			close(entered)
+			<-resume
+		}
+		return &block{}
+	})
+	done := make(chan any)
+	go func() { done <- p.get() }()
+	// The pool missed and is allocating when the first buffer comes back.
+	<-entered
+	p.put(&block{id: 1})
+	close(resume)
+	<-done
+	// The pool holds one buffer, its maximum, so it drops the second.
+	p.put(&block{id: 2})
+	require_Equal(t, p.get().(*block).id, 1)
+	require_Equal(t, p.get().(*block).id, 0)
+}
+
 // This test observes buffers being returned to the block buffer sync.Pools.
 // Under the race detector sync.Pool randomly drops puts by design, so it
 // cannot run with -race.
@@ -3701,7 +3731,7 @@ func TestNoRaceFileStoreWeakCacheGCRecyclesBuf(t *testing.T) {
 			// Poll without triggering more GCs so the pool isn't drained
 			// while we look for the buffer.
 			for range 20 {
-				if blkPoolTiny.Get().(*[defaultTinyBlockSize]byte) == arr {
+				if blkPoolTiny.get().(*[defaultTinyBlockSize]byte) == arr {
 					return
 				}
 				time.Sleep(5 * time.Millisecond)
@@ -3718,7 +3748,7 @@ func TestNoRaceFileStoreWeakCacheGCRecyclesBuf(t *testing.T) {
 			// triggering more GCs so we would reliably see its recycle.
 			time.Sleep(20 * time.Millisecond)
 			for range 20 {
-				if blkPoolTiny.Get().(*[defaultTinyBlockSize]byte) == arr {
+				if blkPoolTiny.get().(*[defaultTinyBlockSize]byte) == arr {
 					t.Fatalf("buffer was recycled into the pool, but should not have been")
 				}
 				time.Sleep(2 * time.Millisecond)
