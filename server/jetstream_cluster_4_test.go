@@ -9681,6 +9681,63 @@ func TestJetStreamClusterCatchupBadMsgStopsRetrying(t *testing.T) {
 	require_Equal(t, count.Load(), 1)
 }
 
+func TestJetStreamClusterPurgePastRecordThatFailsToRead(t *testing.T) {
+	c := createJetStreamClusterExplicit(t, "R3S", 3)
+	defer c.shutdown()
+
+	nc, js := jsClientConnect(t, c.randomServer())
+	defer nc.Close()
+
+	_, err := js.AddStream(&nats.StreamConfig{
+		Name:     "TEST",
+		Subjects: []string{"foo"},
+		Replicas: 3,
+	})
+	require_NoError(t, err)
+	for range 4 {
+		_, err = js.Publish("foo", nil)
+		require_NoError(t, err)
+	}
+	checkFor(t, 2*time.Second, 200*time.Millisecond, func() error {
+		return checkState(t, c, globalAccountName, "TEST")
+	})
+
+	// Message 1 fails to read on one replica only.
+	rs := c.randomNonStreamLeader(globalAccountName, "TEST")
+	mset, err := rs.globalAccount().lookupStream("TEST")
+	require_NoError(t, err)
+	flipRecordBitOnDisk(t, mset.store.(*fileStore), 1, -1, 0x10)
+
+	require_NoError(t, js.PurgeStream("TEST", &nats.StreamPurgeRequest{Sequence: 2}))
+	check := func() {
+		t.Helper()
+		checkFor(t, 5*time.Second, 200*time.Millisecond, func() error {
+			mset, err := rs.globalAccount().lookupStream("TEST")
+			if err != nil {
+				return err
+			}
+			if state := mset.state(); state.FirstSeq != 2 || state.Msgs != 3 {
+				return fmt.Errorf("first %d, msgs %d", state.FirstSeq, state.Msgs)
+			}
+			for seq := uint64(2); seq <= 4; seq++ {
+				if _, err := mset.store.LoadMsg(seq, nil); err != nil {
+					return fmt.Errorf("message %d: %v", seq, err)
+				}
+			}
+			return checkState(t, c, globalAccountName, "TEST")
+		})
+	}
+	check()
+
+	// Also after a restart of that replica, without its stream state file.
+	sd := rs.JetStreamConfig().StoreDir
+	rs.Shutdown()
+	require_NoError(t, os.Remove(filepath.Join(sd, globalAccountName, streamsDir, "TEST", msgDir, streamStreamStateFile)))
+	rs = c.restartServer(rs)
+	c.waitOnStreamCurrent(rs, globalAccountName, "TEST")
+	check()
+}
+
 func TestJetStreamClusterDecodeUpdatesRejectMalformed(t *testing.T) {
 	// binary.Uvarint/Varint return n == 0 when the buffer is too short to
 	// hold a full varint, so a truncated replicated update must be rejected

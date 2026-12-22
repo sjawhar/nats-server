@@ -27641,6 +27641,229 @@ func TestJetStreamHealthzConsumerCheckConcurrentMapRace(t *testing.T) {
 	wg.Wait()
 }
 
+// flipRecordBitOnDisk flips bit in the byte at off of the record of message seq in its block file, a negative off
+// counting from the end of the record, and drops the block's cache so that its next load reads the damaged record.
+func flipRecordBitOnDisk(t *testing.T, fs *fileStore, seq uint64, off int, bit byte) {
+	t.Helper()
+	require_NoError(t, fs.FlushAllPending())
+	fs.mu.RLock()
+	mb := fs.selectMsgBlock(seq)
+	fs.mu.RUnlock()
+	require_NotNil(t, mb)
+
+	mb.mu.Lock()
+	defer mb.mu.Unlock()
+	mb.clearCacheAndOffset()
+	require_NoError(t, mb.loadMsgsWithLock())
+	ri, rl, _, err := mb.slotInfo(int(seq - mb.cache.fseq))
+	require_NoError(t, err)
+	if off < 0 {
+		off += int(rl)
+	}
+	buf, err := os.ReadFile(mb.mfn)
+	require_NoError(t, err)
+	buf[int(ri)+off] ^= bit
+	require_NoError(t, os.WriteFile(mb.mfn, buf, defaultFilePerms))
+	mb.clearCacheAndOffset()
+}
+
+func TestJetStreamPurgePastRecordThatFailsToRead(t *testing.T) {
+	for _, test := range []struct {
+		title string
+		off   int
+		bit   byte
+	}{
+		{"Checksum", -1, 0x10},
+		{"Subject", msgHdrSize, 0x01}, // "foo" reads as "goo".
+	} {
+		t.Run(test.title, func(t *testing.T) {
+			s := RunBasicJetStreamServer(t)
+			defer func() { s.Shutdown() }()
+			sd := s.JetStreamConfig().StoreDir
+
+			nc, js := jsClientConnect(t, s)
+			defer func() { nc.Close() }()
+
+			_, err := js.AddStream(&nats.StreamConfig{Name: "TEST", Subjects: []string{"foo", "goo"}})
+			require_NoError(t, err)
+			subjs := []string{"foo", "goo", "foo", "goo"}
+			for _, subj := range subjs {
+				_, err = js.Publish(subj, nil)
+				require_NoError(t, err)
+			}
+			mset, err := s.GlobalAccount().lookupStream("TEST")
+			require_NoError(t, err)
+			flipRecordBitOnDisk(t, mset.store.(*fileStore), 1, test.off, test.bit)
+
+			require_NoError(t, js.PurgeStream("TEST", &nats.StreamPurgeRequest{Sequence: 2}))
+
+			check := func() {
+				t.Helper()
+				si, err := js.StreamInfo("TEST", &nats.StreamInfoRequest{SubjectsFilter: ">"})
+				require_NoError(t, err)
+				require_Equal(t, si.State.FirstSeq, 2)
+				require_Equal(t, si.State.Msgs, 3)
+				require_Equal(t, si.State.Subjects["foo"], 1)
+				require_Equal(t, si.State.Subjects["goo"], 2)
+				for seq := uint64(2); seq <= 4; seq++ {
+					rm, err := js.GetMsg("TEST", seq)
+					require_NoError(t, err)
+					require_Equal(t, rm.Subject, subjs[seq-1])
+				}
+				// Each message stays visible to its subject's filter.
+				mset, err := s.GlobalAccount().lookupStream("TEST")
+				require_NoError(t, err)
+				sm, _, err := mset.store.LoadNextMsg("goo", false, 0, nil)
+				require_NoError(t, err)
+				require_Equal(t, sm.seq, 2)
+				sm, _, err = mset.store.LoadNextMsg("foo", false, 0, nil)
+				require_NoError(t, err)
+				require_Equal(t, sm.seq, 3)
+			}
+			check()
+
+			// Also after a restart, with and without the stream state file.
+			restart := func(removeState bool) {
+				t.Helper()
+				nc.Close()
+				s.Shutdown()
+				if removeState {
+					require_NoError(t, os.Remove(filepath.Join(sd, globalAccountName, streamsDir, "TEST", msgDir, streamStreamStateFile)))
+				}
+				s = RunJetStreamServerOnPort(-1, sd)
+				nc, js = jsClientConnect(t, s)
+			}
+			restart(false)
+			check()
+			restart(true)
+			check()
+		})
+	}
+}
+
+func TestJetStreamPurgePastRecordThatFailsToReadAfterRestart(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer func() { s.Shutdown() }()
+	sd := s.JetStreamConfig().StoreDir
+
+	nc, js := jsClientConnect(t, s)
+	defer func() { nc.Close() }()
+
+	_, err := js.AddStream(&nats.StreamConfig{
+		Name:     "TEST",
+		Subjects: []string{"foo", "goo"},
+	})
+	require_NoError(t, err)
+	payload := bytes.Repeat([]byte("x"), 100)
+	for _, subj := range []string{"foo", "foo", "foo", "foo", "goo", "foo"} {
+		_, err = js.Publish(subj, payload)
+		require_NoError(t, err)
+	}
+
+	// Message 1's subject "foo" reads as "goo". After a restart the subject totals come from the
+	// stream state file, and the block's per-subject state from the damaged record.
+	nc.Close()
+	s.Shutdown()
+	blk := filepath.Join(sd, globalAccountName, streamsDir, "TEST", msgDir, fmt.Sprintf(blkScan, 1))
+	buf, err := os.ReadFile(blk)
+	require_NoError(t, err)
+	buf[msgHdrSize] ^= 'f' ^ 'g'
+	require_NoError(t, os.WriteFile(blk, buf, defaultFilePerms))
+	s = RunJetStreamServerOnPort(-1, sd)
+	nc, js = jsClientConnect(t, s)
+
+	require_NoError(t, js.PurgeStream("TEST", &nats.StreamPurgeRequest{Sequence: 2}))
+
+	si, err := js.StreamInfo("TEST", &nats.StreamInfoRequest{SubjectsFilter: ">"})
+	require_NoError(t, err)
+	require_Equal(t, si.State.FirstSeq, 2)
+	require_Equal(t, si.State.Msgs, 5)
+	require_Equal(t, si.State.Subjects["foo"], 4)
+	require_Equal(t, si.State.Subjects["goo"], 1)
+	rm, err := js.GetLastMsg("TEST", "goo")
+	require_NoError(t, err)
+	require_Equal(t, rm.Sequence, 5)
+
+	// A consumer on "goo" gets message 5, and a publish expecting no message on "goo" is refused.
+	sub, err := js.PullSubscribe("goo", "consumer", nats.DeliverAll())
+	require_NoError(t, err)
+	msgs := fetchMsgs(t, sub, 1, 5*time.Second)
+	meta, err := msgs[0].Metadata()
+	require_NoError(t, err)
+	require_Equal(t, meta.Sequence.Stream, 5)
+	_, err = js.Publish("goo", nil, nats.ExpectLastSequencePerSubject(0))
+	require_Error(t, err)
+}
+
+func TestJetStreamInterestCleanupPastRecordThatFailsToRead(t *testing.T) {
+	for _, test := range []struct {
+		title     string
+		delivered bool
+	}{
+		{"Delivered", true},
+		{"NotDelivered", false},
+	} {
+		t.Run(test.title, func(t *testing.T) {
+			s := RunBasicJetStreamServer(t)
+			defer s.Shutdown()
+			sd := s.JetStreamConfig().StoreDir
+
+			nc, js := jsClientConnect(t, s)
+			defer nc.Close()
+
+			_, err := js.AddStream(&nats.StreamConfig{
+				Name:      "TEST",
+				Subjects:  []string{"foo"},
+				Retention: nats.InterestPolicy,
+			})
+			require_NoError(t, err)
+			sub, err := js.PullSubscribe("foo", "consumer", nats.AckWait(time.Minute))
+			require_NoError(t, err)
+			for range 4 {
+				_, err = js.Publish("foo", nil)
+				require_NoError(t, err)
+			}
+			if test.delivered {
+				fetchMsgs(t, sub, 1, 5*time.Second)
+			}
+			mset, err := s.GlobalAccount().lookupStream("TEST")
+			require_NoError(t, err)
+			flipRecordBitOnDisk(t, mset.store.(*fileStore), 1, -1, 0x10)
+
+			// Message 1 fails to read, so messages 2 to 4 are delivered. Acking message 2
+			// lets the interest check remove messages 1 and 2.
+			msgs := fetchMsgs(t, sub, 3, 5*time.Second)
+			meta, err := msgs[0].Metadata()
+			require_NoError(t, err)
+			require_Equal(t, meta.Sequence.Stream, 2)
+			require_NoError(t, msgs[0].AckSync())
+			mset.checkInterestState()
+
+			check := func() {
+				t.Helper()
+				mset, err := s.GlobalAccount().lookupStream("TEST")
+				require_NoError(t, err)
+				state := mset.state()
+				require_Equal(t, state.FirstSeq, 3)
+				require_Equal(t, state.Msgs, 2)
+				for seq := uint64(3); seq <= 4; seq++ {
+					_, err := mset.store.LoadMsg(seq, nil)
+					require_NoError(t, err)
+				}
+			}
+			check()
+
+			// Also after a restart, without the stream state file.
+			nc.Close()
+			s.Shutdown()
+			require_NoError(t, os.Remove(filepath.Join(sd, globalAccountName, streamsDir, "TEST", msgDir, streamStreamStateFile)))
+			s = RunJetStreamServerOnPort(-1, sd)
+			defer s.Shutdown()
+			check()
+		})
+	}
+}
+
 // https://github.com/nats-io/nats-server/issues/7842
 func TestJetStreamJSAckSuffixCorruption(t *testing.T) {
 	const (
