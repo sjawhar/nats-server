@@ -13520,3 +13520,10 @@ func TestJetStreamClusterConsumerAssignmentNormalizedOnApply(t *testing.T) {
 		return nil
 	})
 }
+
+func TestJetStreamClusterConsumerClearedFilterKeepsInterest(t *testing.T) {
+	c := createJetStreamClusterExplicit(t, "R3S", 3)
+	defer c.shutdown()
+
+	testConsumerClearedFilterKeepsInterest(t, c.randomServer(), 3)
+}

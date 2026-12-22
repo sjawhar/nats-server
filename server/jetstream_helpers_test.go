@@ -2591,3 +2591,66 @@ func requireFileStoreStopped(t *testing.T, l *captureDebugLogger, name string) {
 		}
 	}
 }
+
+// testConsumerClearedFilterKeepsInterest checks that a consumer whose filters an update clears wants
+// every message of an interest stream, as one created without filters does.
+func testConsumerClearedFilterKeepsInterest(t *testing.T, s *Server, replicas int) {
+	nc, js := jsClientConnect(t, s)
+	defer nc.Close()
+
+	for i, variant := range []string{"unfiltered", "clear-single", "clear-multiple"} {
+		t.Run(variant, func(t *testing.T) {
+			stream := fmt.Sprintf("CLEAR%d", i)
+			a, b, c := fmt.Sprintf("clear%d.a", i), fmt.Sprintf("clear%d.b", i), fmt.Sprintf("clear%d.c", i)
+			_, err := js.AddStream(&nats.StreamConfig{
+				Name:      stream,
+				Subjects:  []string{a, b, c},
+				Retention: nats.InterestPolicy,
+				Replicas:  replicas,
+			})
+			require_NoError(t, err)
+			cfg := nats.ConsumerConfig{Durable: "A", AckPolicy: nats.AckExplicitPolicy}
+			switch variant {
+			case "clear-single":
+				cfg.FilterSubject = a
+			case "clear-multiple":
+				cfg.FilterSubjects = []string{a, c}
+			}
+			ci, err := js.AddConsumer(stream, &cfg)
+			require_NoError(t, err)
+
+			publish := func() (*nats.RawStreamMsg, error) {
+				t.Helper()
+				ack, err := js.Publish(b, nil)
+				require_NoError(t, err)
+				return js.GetMsg(stream, ack.Sequence)
+			}
+			if variant != "unfiltered" {
+				// No consumer wants b yet.
+				_, err = publish()
+				require_Error(t, err, nats.ErrMsgNotFound)
+
+				cfg = ci.Config
+				cfg.FilterSubject, cfg.FilterSubjects = _EMPTY_, nil
+				_, err = js.UpdateConsumer(stream, &cfg)
+				require_NoError(t, err)
+				ci, err = js.ConsumerInfo(stream, "A")
+				require_NoError(t, err)
+				require_Equal(t, ci.Config.FilterSubject, _EMPTY_)
+				require_Len(t, len(ci.Config.FilterSubjects), 0)
+			}
+
+			msg, err := publish()
+			require_NoError(t, err)
+			require_Equal(t, msg.Subject, b)
+
+			sub, err := js.PullSubscribe(_EMPTY_, "A", nats.Bind(stream, "A"))
+			require_NoError(t, err)
+			defer sub.Unsubscribe()
+			msgs, err := sub.Fetch(1, nats.MaxWait(time.Second))
+			require_NoError(t, err)
+			require_Len(t, len(msgs), 1)
+			require_Equal(t, msgs[0].Subject, b)
+		})
+	}
+}

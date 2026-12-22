@@ -8122,17 +8122,18 @@ func TestJetStreamConsumerFilterUpdate(t *testing.T) {
 	mset, err := s.GlobalAccount().lookupStream("TEST")
 	require_NoError(t, err)
 
-	checkNumFilter := func(expected int) {
+	// Counts the consumer sublist's entries, each a consumer's filter or the full wildcard.
+	checkNumSublistEntries := func(expected int) {
 		t.Helper()
 		mset.mu.RLock()
 		nf := int(mset.csl.Count())
 		mset.mu.RUnlock()
 		if nf != expected {
-			t.Fatalf("Expected stream's filters to be %d, got %d", expected, nf)
+			t.Fatalf("Expected stream's consumer sublist entries to be %d, got %d", expected, nf)
 		}
 	}
 
-	checkNumFilter(1)
+	checkNumSublistEntries(1)
 
 	// Update consumer once again, now not having any filters
 	_, err = js.UpdateConsumer("TEST", &nats.ConsumerConfig{
@@ -8142,8 +8143,15 @@ func TestJetStreamConsumerFilterUpdate(t *testing.T) {
 	})
 	require_NoError(t, err)
 
-	// and expect that it reports correctly.
-	checkNumFilter(0)
+	// and expect it under the full wildcard, as a consumer created without filters is.
+	checkNumSublistEntries(1)
+}
+
+func TestJetStreamConsumerClearedFilterKeepsInterest(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+
+	testConsumerClearedFilterKeepsInterest(t, s, 1)
 }
 
 func TestJetStreamConsumerAckFloorWithExpired(t *testing.T) {
