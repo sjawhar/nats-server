@@ -20160,6 +20160,37 @@ func TestFileStoreRemovalReadAheadOfARunNeverGuesses(t *testing.T) {
 	require_NoChanRead(t, reads, 250*time.Millisecond)
 }
 
+// A block a removal finds in memory, loaded or kept weakly, costs it no disk read, so the store
+// is not told to read it ahead: the read ahead's slots go to the blocks that need the disk.
+func TestFileStoreReadAheadForSkipsABlockInMemory(t *testing.T) {
+	fs, blks := newColdFileStoreOfBlocks(t, 6)
+	reads := reportReadAheads(fs, nil)
+
+	// The block of 21-30 is loaded; the block of 31-40 was loaded and is now held weakly.
+	_, err := fs.LoadMsg(21, nil)
+	require_NoError(t, err)
+	_, err = fs.LoadMsg(31, nil)
+	require_NoError(t, err)
+	weak := blks[3]
+	weak.mu.Lock()
+	cache := weak.cache
+	if cache == nil {
+		cache = weak.ecache.Value()
+	}
+	weak.ecache.Weaken()
+	weak.cache = nil
+	weak.mu.Unlock()
+	require_True(t, cache != nil)
+	require_True(t, weak.ecache.Value() != nil)
+
+	fs.ReadAheadFor([]uint64{21, 31, 41})
+	read := require_ChanRead(t, reads, 5*time.Second)
+	require_NoError(t, read.err)
+	require_Equal(t, read.name, blks[4].mfn)
+	require_NoChanRead(t, reads, 250*time.Millisecond)
+	runtime.KeepAlive(cache)
+}
+
 // Reading ahead changes no store state: the same removals with and without it leave the same
 // messages.
 func TestFileStoreRemovalReadAheadChangesNothing(t *testing.T) {
