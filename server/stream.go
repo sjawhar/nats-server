@@ -9302,11 +9302,14 @@ func (mset *stream) walkInterestState() {
 	store.FastState(&ss)
 
 	asflr := uint64(math.MaxUint64)
-	// A pass that ended early, because the apply loop fell behind, checked only part of the stream
-	// and finished no consumer's check floor: it compacts nothing and leaves its request queued, so
-	// a later pass, for the next request or the periodic check, covers the whole stream.
-	if _, ended := mset.checkInterestFloors(&ss, true); ended {
-		mset.cisreq[interestWalkState].Store(true)
+	// A pass that ended early, because the apply loop fell behind, a read failed or the stream
+	// stopped, finished no consumer's check floor it had not proven: it compacts nothing. One that
+	// ended for the apply loop leaves its request queued, so a later pass, for the next request or
+	// the periodic check, covers the whole stream; a failed read waits for the periodic check.
+	if _, ended, requeue := mset.checkInterestFloors(&ss, true); ended {
+		if requeue {
+			mset.cisreq[interestWalkState].Store(true)
+		}
 		return
 	}
 	// Each consumer's reset count when its floor was read: a reset since then lowers the floor
@@ -9360,11 +9363,12 @@ func interestFloorsReset(gens map[*consumer]uint64) bool {
 // the stored messages for all of them. Each consumer's own walk reads the blocks that hold its
 // messages, and with many consumers a block has left the cache before the next walk reaches it, so
 // the walks read the stream once for each consumer. It returns the consumers whose ack floor is
-// past the stream's last sequence. It stops early when the stream stops. It reads the store in
-// spans of interestWalkSpan sequences, releasing the store's lock between them. With yield set, it
-// ends early when the stream's apply loop lags (interestWalkApplyLags), checked before each read,
-// and reports so: an ended pass finishes no check floor.
-func (mset *stream) checkInterestFloors(ss *StreamState, yield bool) (ahead []*consumer, ended bool) {
+// past the stream's last sequence. It reads the store in spans of interestWalkSpan sequences,
+// releasing the store's lock between them. With yield set, it ends early when the stream's apply
+// loop lags (interestWalkApplyLags), checked before each read, and reports requeue. It also ends
+// when the stream stops or a read fails, since a span it could not read proves nothing. An ended
+// pass finishes no check floor it has not proven, and its caller compacts nothing.
+func (mset *stream) checkInterestFloors(ss *StreamState, yield bool) (ahead []*consumer, ended, requeue bool) {
 	store := mset.Store()
 	var n RaftNode
 	if yield {
@@ -9409,10 +9413,10 @@ func (mset *stream) checkInterestFloors(ss *StreamState, yield bool) (ahead []*c
 	reachedEnd := false
 	for seq := lo; seq <= hi; seq++ {
 		if mset.closed.Load() {
-			return ahead, false
+			return ahead, true, false
 		}
 		if yield && mset.interestWalkApplyLags(n) {
-			return ahead, true
+			return ahead, true, true
 		}
 		stop := min(hi, seq+interestWalkSpan()-1)
 		sm, nseq, err := store.LoadNextMsgMultiUpTo(sl, seq, stop, &smv)
@@ -9422,8 +9426,10 @@ func (mset *stream) checkInterestFloors(ss *StreamState, yield bool) (ahead []*c
 		if err == ErrStoreEOF {
 			reachedEnd = true
 			break
-		} else if err != nil || seq > hi {
+		} else if err == ErrStoreMsgNotFound || seq > hi {
 			continue
+		} else if err != nil {
+			return ahead, true, false
 		}
 		// The consumers whose filters match, from the consumer sublist that also decides whether
 		// a published message is stored. A consumer with several filters can match more than once.
@@ -9474,7 +9480,7 @@ func (mset *stream) checkInterestFloors(ss *StreamState, yield bool) (ahead []*c
 
 	for _, f := range floors {
 		if mset.closed.Load() {
-			return ahead, false
+			return ahead, true, false
 		}
 		switch {
 		case f.retry != 0:
@@ -9485,19 +9491,55 @@ func (mset *stream) checkInterestFloors(ss *StreamState, yield bool) (ahead []*c
 			f.finish(ss.LastSeq + 1)
 		default:
 			// The pass saw no message above this consumer's ack floor that its filters match up to
-			// hi, or did not cover its messages: look for the first one as its own check would.
-			start := f.asflr + 1
+			// hi, or did not cover its messages: look for the first one past what is proven, in
+			// spans, so that no read holds the store's lock for more than a span.
+			start := max(f.asflr+1, f.fseq)
 			if f.walks() {
 				start = max(start, hi+1)
 			}
-			if _, nseq, err := f.loadNext(start, &smv); err == nil {
-				f.finish(nseq)
-			} else if err == ErrStoreEOF {
-				f.finish(ss.LastSeq + 1)
+			next, err := mset.interestFloorFrom(store, f, start, ss, yield, n)
+			if err == errInterestWalkLags {
+				return ahead, true, true
+			} else if err != nil {
+				return ahead, true, false
 			}
+			f.finish(next)
 		}
 	}
-	return ahead, false
+	return ahead, false, false
+}
+
+// errInterestWalkLags ends a pass when the stream's apply loop lags or the stream stops.
+var errInterestWalkLags = errors.New("interest walk ended early")
+
+// interestFloorFrom finds the first stored message at or after start that the consumer's filters
+// match, or the sequence after the stream's last one when there is none: the consumer's check floor.
+// It reads spans of interestWalkSpan sequences, releasing the store's lock between them, and ends
+// with errInterestWalkLags when the stream stops or, with yield set, its apply loop lags.
+func (mset *stream) interestFloorFrom(store StreamStore, f *interestFloor, start uint64, ss *StreamState, yield bool, n RaftNode) (uint64, error) {
+	sl, err := f.sublist()
+	if err != nil {
+		return 0, err
+	}
+	var smv StoreMsg
+	for seq := start; seq <= ss.LastSeq; {
+		if mset.closed.Load() || (yield && mset.interestWalkApplyLags(n)) {
+			return 0, errInterestWalkLags
+		}
+		stop := min(ss.LastSeq, seq+interestWalkSpan()-1)
+		sm, _, err := store.LoadNextMsgMultiUpTo(sl, seq, stop, &smv)
+		switch err {
+		case nil:
+			return sm.seq, nil
+		case ErrStoreEOF:
+			return ss.LastSeq + 1, nil
+		case ErrStoreMsgNotFound:
+			seq = stop + 1
+		default:
+			return 0, err
+		}
+	}
+	return ss.LastSeq + 1, nil
 }
 
 func (mset *stream) isInterestRetention() bool {
@@ -10172,7 +10214,7 @@ func (mset *stream) walkForOrphanMsgs() {
 	var ss StreamState
 	mset.store.FastState(&ss)
 	mset.mu.RUnlock()
-	ahead, _ := mset.checkInterestFloors(&ss, false)
+	ahead, _, _ := mset.checkInterestFloors(&ss, false)
 	for _, o := range ahead {
 		o.mu.RLock()
 		s, consumer := o.srv, o.name

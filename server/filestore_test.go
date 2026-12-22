@@ -12610,15 +12610,15 @@ func TestFileStoreFirstMatchingMultiExpiry(t *testing.T) {
 		sl := gsl.NewSublist[struct{}]()
 		sl.Insert("foo.foo", struct{}{})
 
-		_, didLoad, err := mb.firstMatchingMulti(sl, 1, nil)
+		_, didLoad, err := mb.firstMatchingMulti(sl, 1, math.MaxUint64, nil)
 		require_NoError(t, err)
 		require_False(t, didLoad)
 
-		_, didLoad, err = mb.firstMatchingMulti(sl, 2, nil)
+		_, didLoad, err = mb.firstMatchingMulti(sl, 2, math.MaxUint64, nil)
 		require_NoError(t, err)
 		require_False(t, didLoad)
 
-		_, didLoad, err = mb.firstMatchingMulti(sl, 3, nil)
+		_, didLoad, err = mb.firstMatchingMulti(sl, 3, math.MaxUint64, nil)
 		require_NoError(t, err)
 		require_True(t, didLoad) // last message, should expire
 	})

@@ -15934,7 +15934,7 @@ func TestJetStreamInterestWalkStoreReadIsBounded(t *testing.T) {
 	before := fs.cacheLoads()
 	var ss StreamState
 	mset.store.FastState(&ss)
-	_, ended := mset.checkInterestFloors(&ss, true)
+	_, ended, _ := mset.checkInterestFloors(&ss, true)
 	loads, bound := fs.cacheLoads()-before, fileStoreBlocksTo(fs, 71)
 	if loads > bound {
 		t.Errorf("the walk loaded %d blocks before it tested the apply loop again, want at most %d", loads, bound)
@@ -16003,7 +16003,7 @@ func TestJetStreamInterestWalkLiteralFiltersLoadNoEmptyBlock(t *testing.T) {
 	before := fs.cacheLoads()
 	var ss StreamState
 	mset.store.FastState(&ss)
-	_, ended := mset.checkInterestFloors(&ss, true)
+	_, ended, _ := mset.checkInterestFloors(&ss, true)
 	require_False(t, ended)
 	// A's floor is its first message, in the first block.
 	if loads := fs.cacheLoads() - before; loads > 2 {

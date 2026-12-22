@@ -180,6 +180,31 @@ func (s *GenericSublist[T]) MatchesFullWildcard() bool {
 	return s.root.fwc != nil
 }
 
+// HasWildcards reports whether any subject in the sublist has a wildcard token.
+func (s *GenericSublist[T]) HasWildcards() bool {
+	if s == nil {
+		return false
+	}
+	s.RLock()
+	defer s.RUnlock()
+	return levelHasWildcards(s.root)
+}
+
+func levelHasWildcards[T comparable](l *level[T]) bool {
+	if l == nil {
+		return false
+	}
+	if l.pwc != nil || l.fwc != nil {
+		return true
+	}
+	for _, n := range l.nodes {
+		if levelHasWildcards(n.next) {
+			return true
+		}
+	}
+	return false
+}
+
 // MatchesSingleFilter returns the filter when the sublist contains exactly one unique subject.
 func (s *GenericSublist[T]) MatchesSingleFilter() (string, bool) {
 	if s == nil {

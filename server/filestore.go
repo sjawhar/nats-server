@@ -3187,8 +3187,8 @@ loop:
 	return seq
 }
 
-// Find the first matching message against a sublist.
-func (mb *msgBlock) firstMatchingMulti(sl *gsl.SimpleSublist, start uint64, sm *StoreMsg) (*StoreMsg, bool, error) {
+// Find the first matching message against a sublist, up to stop.
+func (mb *msgBlock) firstMatchingMulti(sl *gsl.SimpleSublist, start, stop uint64, sm *StoreMsg) (*StoreMsg, bool, error) {
 	mb.mu.Lock()
 	var didLoad bool
 	var updateLLTS bool
@@ -3216,13 +3216,21 @@ func (mb *msgBlock) firstMatchingMulti(sl *gsl.SimpleSublist, start uint64, sm *
 	}
 
 	fseq := start
-	lseq := atomic.LoadUint64(&mb.last.seq)
+	// blast is the block's last sequence; the scan stops at lseq, which a read up to stop lowers.
+	blast := atomic.LoadUint64(&mb.last.seq)
+	lseq := min(blast, stop)
+	// A read that stops inside the block scans only its range: refreshing a subject's index entry
+	// can read records past the stop, and its miss must not drop the cache the next span reads.
+	partial := lseq < blast
+	if fseq > lseq {
+		return nil, didLoad && !partial, ErrStoreMsgNotFound
+	}
 
 	// If the FSS state has fewer entries than sequences in the linear scan,
 	// then use intersection instead as likely going to be cheaper. This will
 	// often be the case with high numbers of deletes, as well as a smaller
 	// number of subjects in the block.
-	useIndex := uint64(mb.fss.Size()) < min(mb.msgs, lseq-start)
+	useIndex := !partial && uint64(mb.fss.Size()) < min(mb.msgs, lseq-start)
 	if useIndex {
 		// If there are no subject matches then this is effectively no-op.
 		fseq = uint64(math.MaxUint64)
@@ -3274,9 +3282,13 @@ func (mb *msgBlock) firstMatchingMulti(sl *gsl.SimpleSublist, start uint64, sm *
 		mb.fs.countRecordRead(seq)
 		fsm, err := mb.cacheLookupNoCopy(seq, &scanMsg)
 		if err != nil {
+			// A read up to stop cannot pass over a record it could not read.
+			if stop != math.MaxUint64 && (err == errPartialCache || err == errNoCache) {
+				return nil, false, err
+			}
 			continue
 		}
-		expireOk := !useIndex && seq == lseq && mb.llseq != llseq && mb.llseq == seq
+		expireOk := !useIndex && seq == blast && mb.llseq != llseq && mb.llseq == seq
 		updateLLTS = false // cacheLookup already updated it.
 		if sl.HasInterest(fsm.subj) {
 			fsm.deepCopy(sm)
@@ -3286,12 +3298,12 @@ func (mb *msgBlock) firstMatchingMulti(sl *gsl.SimpleSublist, start uint64, sm *
 		mb.llseq = llseq
 	}
 
-	return nil, didLoad, ErrStoreMsgNotFound
+	return nil, didLoad && !partial, ErrStoreMsgNotFound
 }
 
-// Find the first matching message.
+// Find the first matching message, up to stop.
 // fs lock should be held.
-func (mb *msgBlock) firstMatching(filter string, wc bool, start uint64, sm *StoreMsg) (*StoreMsg, bool, error) {
+func (mb *msgBlock) firstMatching(filter string, wc bool, start, stop uint64, sm *StoreMsg) (*StoreMsg, bool, error) {
 	mb.mu.Lock()
 	var updateLLTS bool
 	defer func() {
@@ -3337,7 +3349,12 @@ func (mb *msgBlock) firstMatching(filter string, wc bool, start uint64, sm *Stor
 	}
 	// Make sure to start at mb.first.seq if fseq < mb.first.seq
 	fseq = max(fseq, atomic.LoadUint64(&mb.first.seq))
-	lseq := atomic.LoadUint64(&mb.last.seq)
+	// blast is the block's last sequence; the scan stops at lseq, which a read up to stop lowers.
+	// A read that stops inside the block scans only its range: refreshing a subject's index entry
+	// can read records past the stop, and its miss must not drop the cache the next span reads.
+	blast := atomic.LoadUint64(&mb.last.seq)
+	lseq := min(blast, stop)
+	partial := lseq < blast
 
 	// Optionally build the isMatch for wildcard filters.
 	var isMatch func(subj string) bool
@@ -3353,7 +3370,7 @@ func (mb *msgBlock) firstMatching(filter string, wc bool, start uint64, sm *Stor
 
 	subjs := mb.fs.cfg.Subjects
 	// If isAll or our single filter matches the filter arg do linear scan.
-	doLinearScan := isAll || (wc && len(subjs) == 1 && subjs[0] == filter)
+	doLinearScan := partial || isAll || (wc && len(subjs) == 1 && subjs[0] == filter)
 	// If we do not think we should do a linear scan check how many fss we
 	// would need to scan vs the full range of the linear walk. Optimize for
 	// 25th quantile of a match in a linear walk. Filter should be a wildcard.
@@ -3395,7 +3412,7 @@ func (mb *msgBlock) firstMatching(filter string, wc bool, start uint64, sm *Stor
 	}
 
 	if fseq > lseq {
-		return nil, didLoad, ErrStoreMsgNotFound
+		return nil, didLoad && !partial, ErrStoreMsgNotFound
 	}
 
 	// Need messages loaded from here on out.
@@ -3435,7 +3452,7 @@ func (mb *msgBlock) firstMatching(filter string, wc bool, start uint64, sm *Stor
 			continue
 		}
 		updateLLTS = false // cacheLookup already updated it.
-		expireOk := seq == lseq && mb.llseq != llseq && mb.llseq == seq
+		expireOk := seq == blast && mb.llseq != llseq && mb.llseq == seq
 		if isAll {
 			return sm, expireOk, nil
 		}
@@ -3447,7 +3464,7 @@ func (mb *msgBlock) firstMatching(filter string, wc bool, start uint64, sm *Stor
 		mb.llseq = llseq
 	}
 
-	return nil, didLoad, ErrStoreMsgNotFound
+	return nil, didLoad && !partial, ErrStoreMsgNotFound
 }
 
 // Find the previous matching message against a sublist, working BACKWARDS from start.
@@ -6375,7 +6392,7 @@ func (fs *fileStore) enforceMsgPerSubjectLimit(fireCallback bool) error {
 				}
 			}
 			for first := ss.First; *total > maxMsgsPer && first <= ss.Last; {
-				m, _, err := mb.firstMatching(bytesToString(subj), false, first, &sm)
+				m, _, err := mb.firstMatching(bytesToString(subj), false, first, math.MaxUint64, &sm)
 				if err != nil {
 					break
 				}
@@ -10205,10 +10222,14 @@ func (fs *fileStore) loadNextMsgMultiLocked(sl *gsl.SimpleSublist, start, stop u
 		start = fs.state.FirstSeq
 	}
 	stop = max(stop, start)
+	// A read that ends before the stream does reads only its span, unless its filters are all
+	// literal: walking the store's whole subject index to skip ahead is work beyond the span, done
+	// under the store's lock, while a literal subject's entry is found without that walk.
+	useIndex := stop >= fs.state.LastSeq || !sl.HasWildcards()
 
 	// If start is less than or equal to beginning of our stream, meaning our first call,
 	// let's check the psim to see if we can skip ahead.
-	if start <= fs.state.FirstSeq {
+	if start <= fs.state.FirstSeq && useIndex {
 		var total uint64
 		blkStart := uint32(math.MaxUint32)
 		fs.countIndexWalk()
@@ -10243,7 +10264,7 @@ func (fs *fileStore) loadNextMsgMultiLocked(sl *gsl.SimpleSublist, start, stop u
 			if atomic.LoadUint64(&mb.first.seq) > stop {
 				break
 			}
-			if sm, expireOk, err := mb.firstMatchingMulti(sl, start, smp); err == nil {
+			if sm, expireOk, err := mb.firstMatchingMulti(sl, start, stop, smp); err == nil {
 				if expireOk {
 					mb.tryForceExpireCache()
 				}
@@ -10263,7 +10284,9 @@ func (fs *fileStore) loadNextMsgMultiLocked(sl *gsl.SimpleSublist, start, stop u
 				// TODO(dlc) - For v2 track these by filter subject since they will represent filtered consumers.
 				// We should not do this at all if we are already on the last block.
 				// Nor if the next block is the last one, since we can simply skip to it.
-				if i == bi && i < len(fs.blks)-2 {
+				// Nor if a read up to stop scanned only part of this block: the psim's last block
+				// for the filters can be this one, and that shows nothing past stop.
+				if useIndex && i == bi && i < len(fs.blks)-2 && atomic.LoadUint64(&mb.last.seq) <= stop {
 					nbi, err := fs.checkSkipFirstBlockMulti(sl, bi)
 					// Nothing available.
 					if err == ErrStoreEOF {
@@ -10321,7 +10344,7 @@ func (fs *fileStore) loadNextMsgLocked(filter string, wc bool, start, stop uint6
 			if ss.First > start {
 				start = ss.First
 			}
-		} else if fs.numFilteredTotalLocked(filter) == 0 {
+		} else if !wc && fs.numFilteredTotalLocked(filter) == 0 {
 			// A read up to stop only tests whether anything matches. Finding the first match can
 			// read every block up to it when psim's first block for the filter is stale, which
 			// removals leave it.
@@ -10335,7 +10358,7 @@ func (fs *fileStore) loadNextMsgLocked(filter string, wc bool, start, stop uint6
 			if atomic.LoadUint64(&mb.first.seq) > stop {
 				break
 			}
-			if sm, expireOk, err := mb.firstMatching(filter, wc, start, sm); err == nil {
+			if sm, expireOk, err := mb.firstMatching(filter, wc, start, stop, sm); err == nil {
 				if expireOk {
 					mb.tryForceExpireCache()
 				}
@@ -10356,8 +10379,10 @@ func (fs *fileStore) loadNextMsgLocked(filter string, wc bool, start, stop uint6
 				// We should not do this at all if we are already on the last block.
 				// Nor if the next block is the last one, since we can simply skip to it.
 				// Also if we are a wildcard do not check if large subject space.
+				// Nor if a read up to stop scanned only part of this block, as above.
 				const wcMaxSizeToCheck = 64 * 1024
-				if i == bi && i < len(fs.blks)-2 && (!wc || fs.psim.Size() < wcMaxSizeToCheck) {
+				if (stop >= fs.state.LastSeq || !wc) && i == bi && i < len(fs.blks)-2 && (!wc || fs.psim.Size() < wcMaxSizeToCheck) &&
+					atomic.LoadUint64(&mb.last.seq) <= stop {
 					nbi, err := fs.checkSkipFirstBlock(filter, wc, bi)
 					// Nothing available.
 					if err == ErrStoreEOF {

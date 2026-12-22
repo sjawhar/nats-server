@@ -7510,6 +7510,18 @@ func (f *interestFloor) loadNext(start uint64, smv *StoreMsg) (*StoreMsg, uint64
 	return f.store.LoadNextMsg(f.filter, f.wc, start, smv)
 }
 
+// sublist is the consumer's filters as the sublist a read up to a sequence takes, nil for all.
+func (f *interestFloor) sublist() (*gsl.SimpleSublist, error) {
+	if f.filters != nil || f.filter == _EMPTY_ {
+		return f.filters, nil
+	}
+	sl := gsl.NewSublist[struct{}]()
+	if err := sl.Insert(f.filter, struct{}{}); err != nil {
+		return nil, err
+	}
+	return sl, nil
+}
+
 // matches reports whether the filters match subj.
 func (f *interestFloor) matches(subj string) bool {
 	switch {
