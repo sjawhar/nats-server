@@ -7715,6 +7715,476 @@ func TestFileStoreCompactAndPSIMWhenDeletingBlocks(t *testing.T) {
 	require_Equal(t, psi.lblk, 4)
 }
 
+func TestFileStoreCompactPastRecordThatFailsToRead(t *testing.T) {
+	// A record is 22 header bytes, the subject, "hello" and an 8 byte checksum.
+	const rl = 22 + 3 + 5 + 8
+	for _, test := range []struct {
+		title string
+		flip  int // The byte of the first record to flip a bit in.
+		bit   byte
+	}{
+		{"Checksum", rl - 1, 0x10},
+		{"Subject", 22, 0x01}, // "foo" reads as "goo".
+		{"HeaderBit", 3, 0x80},
+	} {
+		t.Run(test.title, func(t *testing.T) {
+			testFileStoreAllPermutations(t, func(t *testing.T, fcfg FileStoreConfig) {
+				cfg := StreamConfig{Name: "zzz", Subjects: []string{"foo", "goo"}, Storage: FileStorage}
+				fs, err := newFileStoreWithCreated(fcfg, cfg, time.Now(), prf(&fcfg), nil)
+				require_NoError(t, err)
+				defer func() { fs.Stop() }()
+
+				subjs := []string{"foo", "goo", "foo", "goo"}
+				for _, subj := range subjs {
+					_, _, err = fs.StoreMsg(subj, nil, []byte("hello"), 0)
+					require_NoError(t, err)
+				}
+				fs.mu.RLock()
+				mb := fs.blks[0]
+				fs.mu.RUnlock()
+				require_NoError(t, mb.flushPendingMsgs())
+
+				// Damage the first record on disk, and load the block again. The last block is not
+				// compressed, and is encrypted with a stream cipher, so a flipped bit stays in place.
+				buf, err := os.ReadFile(mb.mfn)
+				require_NoError(t, err)
+				require_Equal(t, len(buf), 4*rl)
+				buf[test.flip] ^= test.bit
+				require_NoError(t, os.WriteFile(mb.mfn, buf, defaultFilePerms))
+				mb.mu.Lock()
+				mb.clearCacheAndOffset()
+				mb.mu.Unlock()
+				_, err = fs.LoadMsg(1, nil)
+				require_Error(t, err)
+
+				n, err := fs.Compact(2)
+				require_NoError(t, err)
+				require_Equal(t, n, 1)
+				fs.mu.RLock()
+				werr := fs.werr
+				fs.mu.RUnlock()
+				require_NoError(t, werr)
+				lost := fs.State().Lost
+				require_NotNil(t, lost)
+				require_Len(t, len(lost.Msgs), 1)
+				require_Equal(t, lost.Msgs[0], 1)
+
+				check := func() {
+					t.Helper()
+					var state StreamState
+					fs.FastState(&state)
+					require_Equal(t, state.FirstSeq, 2)
+					require_Equal(t, state.Msgs, 3)
+					require_Equal(t, state.Bytes, 3*rl)
+					totals := fs.SubjectsTotals(fwcs)
+					require_Equal(t, totals["foo"], 1)
+					require_Equal(t, totals["goo"], 2)
+					for seq := uint64(2); seq <= 4; seq++ {
+						sm, err := fs.LoadMsg(seq, nil)
+						require_NoError(t, err)
+						require_Equal(t, sm.subj, subjs[seq-1])
+					}
+					// Each intact message stays visible to its filter.
+					sm, _, err := fs.LoadNextMsg("goo", false, 0, nil)
+					require_NoError(t, err)
+					require_Equal(t, sm.seq, 2)
+					sm, _, err = fs.LoadNextMsg("foo", false, 0, nil)
+					require_NoError(t, err)
+					require_Equal(t, sm.seq, 3)
+				}
+				check()
+
+				// Also after a restart, with and without the stream state file.
+				require_NoError(t, fs.Stop())
+				fs, err = newFileStoreWithCreated(fcfg, cfg, time.Now(), prf(&fcfg), nil)
+				require_NoError(t, err)
+				check()
+				require_NoError(t, fs.Stop())
+				require_NoError(t, os.Remove(filepath.Join(fcfg.StoreDir, msgDir, streamStreamStateFile)))
+				fs, err = newFileStoreWithCreated(fcfg, cfg, time.Now(), prf(&fcfg), nil)
+				require_NoError(t, err)
+				check()
+			})
+		})
+	}
+}
+
+func TestFileStoreCompactPastRecordThatFailsToReadWithoutSubjects(t *testing.T) {
+	// No subjects, as in a raft log. A record is 22 header bytes, "hello" and an 8 byte checksum.
+	const rl = 22 + 5 + 8
+	for _, test := range []struct {
+		title      string
+		eraseFails bool
+	}{
+		{"Erased", false},
+		{"EraseFails", true},
+	} {
+		t.Run(test.title, func(t *testing.T) {
+			// The last block has room for one more record only.
+			fcfg := FileStoreConfig{StoreDir: t.TempDir(), BlockSize: 4*rl + 10}
+			cfg := StreamConfig{Name: "zzz", Storage: FileStorage}
+			fs, err := newFileStore(fcfg, cfg)
+			require_NoError(t, err)
+			defer func() { fs.Stop() }()
+
+			for range 4 {
+				_, _, err = fs.StoreMsg(_EMPTY_, nil, []byte("hello"), 0)
+				require_NoError(t, err)
+			}
+			fs.mu.RLock()
+			mb := fs.blks[0]
+			fs.mu.RUnlock()
+			require_NoError(t, mb.flushPendingMsgs())
+
+			buf, err := os.ReadFile(mb.mfn)
+			require_NoError(t, err)
+			require_Equal(t, len(buf), 4*rl)
+			buf[rl-1] ^= 0x10
+			require_NoError(t, os.WriteFile(mb.mfn, buf, defaultFilePerms))
+			mb.mu.Lock()
+			mb.clearCacheAndOffset()
+			mb.mu.Unlock()
+			nextBlk := filepath.Join(fcfg.StoreDir, msgDir, fmt.Sprintf(blkScan, 2))
+			if test.eraseFails {
+				// Neither the block's replacement nor a new block can be created.
+				require_NoError(t, os.Mkdir(mb.mfn+blkTmpSuffix, 0755))
+				require_NoError(t, os.Mkdir(nextBlk, 0755))
+			}
+
+			n, err := fs.Compact(2)
+			require_NoError(t, err)
+			fs.mu.RLock()
+			werr := fs.werr
+			fs.mu.RUnlock()
+			require_NoError(t, werr)
+
+			if test.eraseFails {
+				// Nothing is removed: the compaction stops below the record, and the block's file is
+				// left as it was, also after a restart that keeps the stream state file.
+				require_Equal(t, n, 0)
+				after, err := os.ReadFile(mb.mfn)
+				require_NoError(t, err)
+				require_True(t, bytes.Equal(after, buf))
+				fi, err := os.Stat(nextBlk)
+				require_NoError(t, err)
+				require_True(t, fi.IsDir())
+				check := func() {
+					t.Helper()
+					var state StreamState
+					fs.FastState(&state)
+					require_Equal(t, state.FirstSeq, 1)
+					require_Equal(t, state.Msgs, 4)
+					require_Equal(t, state.Bytes, 4*rl)
+					for seq := uint64(2); seq <= 4; seq++ {
+						_, err := fs.LoadMsg(seq, nil)
+						require_NoError(t, err)
+					}
+				}
+				check()
+				require_NoError(t, fs.Stop())
+				require_NoError(t, os.Remove(mb.mfn+blkTmpSuffix))
+				require_NoError(t, os.Remove(nextBlk))
+				fs, err = newFileStore(fcfg, cfg)
+				require_NoError(t, err)
+				check()
+				return
+			}
+			require_Equal(t, n, 1)
+
+			check := func() {
+				t.Helper()
+				var state StreamState
+				fs.FastState(&state)
+				require_Equal(t, state.FirstSeq, 2)
+				require_Equal(t, state.Msgs, 3)
+				require_Equal(t, state.Bytes, 3*rl)
+				for seq := uint64(2); seq <= 4; seq++ {
+					_, err := fs.LoadMsg(seq, nil)
+					require_NoError(t, err)
+				}
+			}
+			check()
+			require_NoError(t, fs.Stop())
+			require_NoError(t, os.Remove(filepath.Join(fcfg.StoreDir, msgDir, streamStreamStateFile)))
+			fs, err = newFileStore(fcfg, cfg)
+			require_NoError(t, err)
+			check()
+		})
+	}
+}
+
+func TestFileStoreCompactPastRecordThatFailsToReadInRolledBlock(t *testing.T) {
+	// A record is 22 header bytes, the subject, "hello" and an 8 byte checksum.
+	const rl = 22 + 3 + 5 + 8
+	testFileStoreAllPermutations(t, func(t *testing.T, fcfg FileStoreConfig) {
+		fcfg.BlockSize = 4 * rl
+		cfg := StreamConfig{Name: "zzz", Subjects: []string{"foo"}, Storage: FileStorage}
+		fs, err := newFileStoreWithCreated(fcfg, cfg, time.Now(), prf(&fcfg), nil)
+		require_NoError(t, err)
+		defer func() { fs.Stop() }()
+
+		for range 4 {
+			_, _, err = fs.StoreMsg("foo", nil, []byte("hello"), 0)
+			require_NoError(t, err)
+		}
+		fs.mu.RLock()
+		mb := fs.blks[0]
+		fs.mu.RUnlock()
+		require_NoError(t, mb.flushPendingMsgs())
+
+		// Damage message 1 while its block is the last one, so not compressed yet.
+		buf, err := os.ReadFile(mb.mfn)
+		require_NoError(t, err)
+		require_Equal(t, len(buf), 4*rl)
+		buf[rl-1] ^= 0x10
+		require_NoError(t, os.WriteFile(mb.mfn, buf, defaultFilePerms))
+		mb.mu.Lock()
+		mb.clearCacheAndOffset()
+		mb.mu.Unlock()
+
+		// Messages 5 to 8 go to a new block, after which the first one is compressed if configured.
+		for range 4 {
+			_, _, err = fs.StoreMsg("foo", nil, []byte("hello"), 0)
+			require_NoError(t, err)
+		}
+		checkFor(t, 5*time.Second, 50*time.Millisecond, func() error {
+			mb.mu.Lock()
+			defer mb.mu.Unlock()
+			if mb.cmp != fcfg.Compression {
+				return fmt.Errorf("block compression %v, want %v", mb.cmp, fcfg.Compression)
+			}
+			return nil
+		})
+
+		n, err := fs.Compact(2)
+		require_NoError(t, err)
+		require_Equal(t, n, 1)
+
+		check := func() {
+			t.Helper()
+			var state StreamState
+			fs.FastState(&state)
+			require_Equal(t, state.FirstSeq, 2)
+			require_Equal(t, state.Msgs, 7)
+			require_Equal(t, state.Bytes, 7*rl)
+			for seq := uint64(2); seq <= 8; seq++ {
+				_, err := fs.LoadMsg(seq, nil)
+				require_NoError(t, err)
+			}
+		}
+		check()
+		// The rebuild without the stream state file reads past the erased record.
+		require_NoError(t, fs.Stop())
+		require_NoError(t, os.Remove(filepath.Join(fcfg.StoreDir, msgDir, streamStreamStateFile)))
+		fs, err = newFileStoreWithCreated(fcfg, cfg, time.Now(), prf(&fcfg), nil)
+		require_NoError(t, err)
+		check()
+	})
+}
+
+func TestFileStoreCompactPastRecordThatFailsToReadAfterRestart(t *testing.T) {
+	// A record is 22 header bytes, a one letter subject, "hello" and an 8 byte checksum.
+	const rl = 22 + 1 + 5 + 8
+	fcfg := FileStoreConfig{StoreDir: t.TempDir()}
+	cfg := StreamConfig{Name: "zzz", Subjects: []string{"a", "b", "c"}, Storage: FileStorage}
+	fs, err := newFileStore(fcfg, cfg)
+	require_NoError(t, err)
+	defer func() { fs.Stop() }()
+
+	for _, subj := range []string{"a", "c", "b"} {
+		_, _, err = fs.StoreMsg(subj, nil, []byte("hello"), 0)
+		require_NoError(t, err)
+	}
+	require_NoError(t, fs.FlushAllPending())
+	fs.mu.RLock()
+	mfn := fs.blks[0].mfn
+	fs.mu.RUnlock()
+
+	// Message 1's subject "a" reads as "c". After a restart the subject totals come from the
+	// stream state file, and the block's per-subject state from the damaged record.
+	require_NoError(t, fs.Stop())
+	buf, err := os.ReadFile(mfn)
+	require_NoError(t, err)
+	require_Equal(t, len(buf), 3*rl)
+	buf[msgHdrSize] ^= 'a' ^ 'c'
+	require_NoError(t, os.WriteFile(mfn, buf, defaultFilePerms))
+	fs, err = newFileStore(fcfg, cfg)
+	require_NoError(t, err)
+
+	n, err := fs.Compact(2)
+	require_NoError(t, err)
+	require_Equal(t, n, 1)
+
+	totals := fs.SubjectsTotals(fwcs)
+	require_Equal(t, totals["a"], 0)
+	require_Equal(t, totals["b"], 1)
+	require_Equal(t, totals["c"], 1)
+	sm, err := fs.LoadLastMsg("c", nil)
+	require_NoError(t, err)
+	require_Equal(t, sm.seq, 2)
+}
+
+func TestFileStoreCompactKeepsSubjectTotalsWithAnotherRecordThatFailsToRead(t *testing.T) {
+	// A record is 22 header bytes, a one letter subject, "hello" and an 8 byte checksum.
+	const rl = 22 + 1 + 5 + 8
+	fcfg := FileStoreConfig{StoreDir: t.TempDir()}
+	cfg := StreamConfig{Name: "zzz", Subjects: []string{"a", "b", "c"}, Storage: FileStorage}
+	fs, err := newFileStore(fcfg, cfg)
+	require_NoError(t, err)
+	defer func() { fs.Stop() }()
+
+	for _, subj := range []string{"a", "c", "b"} {
+		_, _, err = fs.StoreMsg(subj, nil, []byte("hello"), 0)
+		require_NoError(t, err)
+	}
+	require_NoError(t, fs.FlushAllPending())
+	fs.mu.RLock()
+	mfn := fs.blks[0].mfn
+	fs.mu.RUnlock()
+
+	// Message 1's "a" and message 3's "b" both read as "c". Message 3 stays in the stream.
+	require_NoError(t, fs.Stop())
+	buf, err := os.ReadFile(mfn)
+	require_NoError(t, err)
+	require_Equal(t, len(buf), 3*rl)
+	buf[msgHdrSize] ^= 'a' ^ 'c'
+	buf[2*rl+msgHdrSize] ^= 'b' ^ 'c'
+	require_NoError(t, os.WriteFile(mfn, buf, defaultFilePerms))
+	fs, err = newFileStore(fcfg, cfg)
+	require_NoError(t, err)
+
+	n, err := fs.Compact(2)
+	require_NoError(t, err)
+	require_Equal(t, n, 1)
+
+	// Rebuilding the totals stops at message 3, so the old ones stay: message 3 is not moved to "c".
+	totals := fs.SubjectsTotals(fwcs)
+	// The fallback keeps the old totals, including the stale count for removed subject a; a later fix to subject accounting may change these two checks.
+	require_Equal(t, totals["a"], 1)
+	require_Equal(t, totals["b"], 1)
+	require_Equal(t, totals["c"], 1)
+	require_Len(t, len(totals), 3)
+	sm, err := fs.LoadMsg(2, nil)
+	require_NoError(t, err)
+	require_Equal(t, sm.subj, "c")
+}
+
+func TestFileStoreCompactPastRecordWithDamagedSequence(t *testing.T) {
+	// A record is 22 header bytes, the subject, "hello" and an 8 byte checksum.
+	const rl = 22 + 3 + 5 + 8
+	fcfg := FileStoreConfig{StoreDir: t.TempDir()}
+	cfg := StreamConfig{Name: "zzz", Subjects: []string{"foo"}, Storage: FileStorage}
+	fs, err := newFileStore(fcfg, cfg)
+	require_NoError(t, err)
+	defer func() { fs.Stop() }()
+
+	for range 4 {
+		_, _, err = fs.StoreMsg("foo", nil, []byte("hello"), 0)
+		require_NoError(t, err)
+	}
+	fs.mu.RLock()
+	mb := fs.blks[0]
+	fs.mu.RUnlock()
+	require_NoError(t, mb.flushPendingMsgs())
+
+	// Message 2's record carries sequence 3.
+	buf, err := os.ReadFile(mb.mfn)
+	require_NoError(t, err)
+	require_Equal(t, len(buf), 4*rl)
+	buf[rl+4] ^= 0x01
+	require_NoError(t, os.WriteFile(mb.mfn, buf, defaultFilePerms))
+	mb.mu.Lock()
+	mb.clearCacheAndOffset()
+	mb.mu.Unlock()
+
+	_, err = fs.Compact(4)
+	require_NoError(t, err)
+	fs.mu.RLock()
+	werr := fs.werr
+	fs.mu.RUnlock()
+	require_NoError(t, werr)
+
+	check := func() {
+		t.Helper()
+		var state StreamState
+		fs.FastState(&state)
+		require_Equal(t, state.FirstSeq, 4)
+		require_Equal(t, state.LastSeq, 4)
+		sm, err := fs.LoadMsg(4, nil)
+		require_NoError(t, err)
+		require_Equal(t, sm.seq, 4)
+		for seq := uint64(1); seq <= 3; seq++ {
+			_, err := fs.LoadMsg(seq, nil)
+			require_Error(t, err)
+		}
+	}
+	check()
+	require_NoError(t, fs.Stop())
+	require_NoError(t, os.Remove(filepath.Join(fcfg.StoreDir, msgDir, streamStreamStateFile)))
+	fs, err = newFileStore(fcfg, cfg)
+	require_NoError(t, err)
+	check()
+}
+
+// Compacts past many blocks, with their caches loaded, or with only their per-subject state in memory.
+// And compacts past one record that fails to read in the first of many blocks that aren't loaded.
+func Benchmark_FileStoreCompactManyBlocks(b *testing.B) {
+	msg := make([]byte, 1024)
+	const blocks, perBlock = 200, 60
+	rl := fileStoreMsgSize("foo.00", nil, msg)
+	for _, test := range []struct {
+		title      string
+		dropCache  bool
+		unreadable bool
+	}{
+		{"CacheLoaded", false, false},
+		{"SubjectStateOnly", true, false},
+		{"UnreadableRecordColdBlocks", true, true},
+	} {
+		b.Run(test.title, func(b *testing.B) {
+			for range b.N {
+				b.StopTimer()
+				fs, err := newFileStore(
+					FileStoreConfig{StoreDir: b.TempDir(), BlockSize: perBlock * rl},
+					StreamConfig{Name: "zzz", Subjects: []string{"foo.*"}, Storage: FileStorage})
+				require_NoError(b, err)
+				for j := range blocks * perBlock {
+					_, _, err = fs.StoreMsg(fmt.Sprintf("foo.%02d", j%100), nil, msg, 0)
+					require_NoError(b, err)
+				}
+				require_NoError(b, fs.FlushAllPending())
+				var state StreamState
+				fs.FastState(&state)
+				seq := state.LastSeq
+				fs.mu.RLock()
+				if test.unreadable {
+					buf, err := os.ReadFile(fs.blks[0].mfn)
+					require_NoError(b, err)
+					buf[rl-1] ^= 0x10
+					require_NoError(b, os.WriteFile(fs.blks[0].mfn, buf, defaultFilePerms))
+					seq = 2
+				}
+				if test.dropCache {
+					for _, mb := range fs.blks {
+						mb.mu.Lock()
+						if test.unreadable {
+							mb.fss = nil
+						}
+						mb.clearCacheAndOffset()
+						mb.mu.Unlock()
+					}
+				}
+				fs.mu.RUnlock()
+				b.StartTimer()
+				_, err = fs.Compact(seq)
+				b.StopTimer()
+				require_NoError(b, err)
+				fs.Stop()
+			}
+		})
+	}
+}
+
 func TestFileStoreTrackSubjLenForPSIM(t *testing.T) {
 	sd := t.TempDir()
 	fs, err := newFileStore(
