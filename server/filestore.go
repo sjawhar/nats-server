@@ -223,6 +223,11 @@ type fileStore struct {
 	ttls        *thw.HashWheel
 	scheduling  *MsgScheduling
 	sdm         *SDMMeta
+	// Read aheads of a removal's next block (readAheadForRemove): how many read the block's file,
+	// whether one is in flight, and a test hook called as each finishes (nil outside tests).
+	rmReadAhead atomic.Uint64
+	rmAheadOn   atomic.Bool
+	rmAheadDone func(name string, err error)
 	lpex        time.Time // Last PurgeEx call.
 	dios        *diskIOSemaphore
 	sources     map[string]*StreamSourceState
@@ -9277,6 +9282,10 @@ func (mb *msgBlock) loadBlock(buf []byte) ([]byte, error) {
 	}
 	return buf[:n], err
 }
+
+// A read ahead holds no lock, so the block it reads can be removed meanwhile. Windows refuses to
+// remove a file that is open, which would fail that removal, so there a removal reads no block ahead.
+const canReadAheadForRemove = runtime.GOOS != "windows"
 
 // Lock should be held.
 func (mb *msgBlock) loadMsgsWithLock() error {

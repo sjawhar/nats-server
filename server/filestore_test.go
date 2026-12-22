@@ -19839,6 +19839,246 @@ func TestFileStoreLogBackedFollowsWriteMode(t *testing.T) {
 	})
 }
 
+// newColdFileStoreForReadAhead returns a store of seven blocks of ten messages each, the last holding
+// five, none of them in memory.
+func newColdFileStoreForReadAhead(t *testing.T) (*fileStore, []*msgBlock) {
+	t.Helper()
+	if !canReadAheadForRemove {
+		t.Skip("A removal reads no block ahead on this platform")
+	}
+	fs, err := newFileStore(
+		FileStoreConfig{StoreDir: t.TempDir(), BlockSize: 1024},
+		StreamConfig{Name: "zzz", Subjects: []string{"foo.*"}, Storage: FileStorage})
+	require_NoError(t, err)
+	t.Cleanup(func() { fs.Stop() })
+
+	msg := bytes.Repeat([]byte("Z"), 64)
+	for range 65 {
+		_, _, err = fs.StoreMsg("foo.a", nil, msg, 0)
+		require_NoError(t, err)
+	}
+	fs.mu.RLock()
+	blks := append([]*msgBlock(nil), fs.blks...)
+	fs.mu.RUnlock()
+	require_Len(t, len(blks), 7)
+	for _, mb := range blks {
+		require_NoError(t, mb.flushPendingMsgs())
+		mb.mu.Lock()
+		mb.lwts = 0
+		mb.tryForceExpireCacheLocked()
+		require_True(t, mb.cacheNotLoaded())
+		mb.mu.Unlock()
+	}
+	return fs, blks
+}
+
+type fileStoreReadAhead struct {
+	name string
+	err  error
+}
+
+// reportReadAheads makes each read ahead of fs report on the returned channel, then wait for release
+// to be closed, if not nil.
+func reportReadAheads(fs *fileStore, release chan struct{}) chan fileStoreReadAhead {
+	reads := make(chan fileStoreReadAhead, 10)
+	fs.rmAheadDone = func(name string, err error) {
+		reads <- fileStoreReadAhead{name, err}
+		if release != nil {
+			<-release
+		}
+	}
+	return reads
+}
+
+func waitNoReadAheadInFlight(t *testing.T, fs *fileStore) {
+	t.Helper()
+	checkFor(t, 5*time.Second, 10*time.Millisecond, func() error {
+		if fs.rmAheadOn.Load() {
+			return errors.New("a read ahead is in flight")
+		}
+		return nil
+	})
+}
+
+// Removals on an interest stream arrive in sequence order and each reads its block from disk on
+// every server that does not have it in memory. A removal that read its block reads the next one
+// into the OS page cache, so the next removal's read does not wait for the disk.
+func TestFileStoreRemovalReadsAheadNextBlock(t *testing.T) {
+	fs, blks := newColdFileStoreForReadAhead(t)
+	reads := reportReadAheads(fs, nil)
+
+	removed, err := fs.RemoveMsg(1)
+	require_NoError(t, err)
+	require_True(t, removed)
+	select {
+	case read := <-reads:
+		require_Equal(t, read.name, blks[1].mfn)
+		require_NoError(t, read.err)
+	case <-time.After(5 * time.Second):
+		t.Fatalf("No read ahead of the next block finished, rmReadAhead=%d", fs.rmReadAhead.Load())
+	}
+	require_Equal(t, fs.rmReadAhead.Load(), 1)
+
+	// Only the OS page cache holds the next block: the read ahead left the block itself untouched.
+	next := blks[1]
+	next.mu.Lock()
+	defer next.mu.Unlock()
+	require_True(t, next.cacheNotLoaded())
+}
+
+func TestFileStoreRemovalReadsAheadOnlyAfterDiskRead(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		revived bool
+	}{
+		{"held", false},
+		{"revived", true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			fs, blks := newColdFileStoreForReadAhead(t)
+			reads := reportReadAheads(fs, nil)
+
+			mb := blks[0]
+			mb.mu.Lock()
+			require_NoError(t, mb.loadMsgsWithLock())
+			cache, cloads := mb.cache, mb.cloads
+			if test.revived {
+				// Only the weak pointer holds the cache now, which the removal revives.
+				mb.cache = nil
+			}
+			mb.mu.Unlock()
+
+			removed, err := fs.RemoveMsg(1)
+			require_NoError(t, err)
+			require_True(t, removed)
+			mb.mu.RLock()
+			require_Equal(t, mb.cloads, cloads)
+			mb.mu.RUnlock()
+			require_False(t, fs.rmAheadOn.Load())
+			require_Equal(t, fs.rmReadAhead.Load(), 0)
+			require_Len(t, len(reads), 0)
+			runtime.KeepAlive(cache)
+		})
+	}
+}
+
+func TestFileStoreRemovalReadsAheadOneAtATime(t *testing.T) {
+	fs, blks := newColdFileStoreForReadAhead(t)
+	release := make(chan struct{})
+	releaseOnce := sync.OnceFunc(func() { close(release) })
+	defer releaseOnce()
+	reads := reportReadAheads(fs, release)
+	remove := func(seq uint64) {
+		t.Helper()
+		removed, err := fs.RemoveMsg(seq)
+		require_NoError(t, err)
+		require_True(t, removed)
+	}
+
+	remove(1)
+	require_Equal(t, require_ChanRead(t, reads, 5*time.Second).name, blks[1].mfn)
+	// The third block is read from disk too, while the first read ahead is in flight.
+	remove(21)
+	require_NoChanRead(t, reads, 250*time.Millisecond)
+	releaseOnce()
+	waitNoReadAheadInFlight(t, fs)
+
+	remove(41)
+	require_Equal(t, require_ChanRead(t, reads, 5*time.Second).name, blks[5].mfn)
+	waitNoReadAheadInFlight(t, fs)
+	require_Equal(t, fs.rmReadAhead.Load(), 2)
+}
+
+func TestFileStoreRemovalReadAheadHoldsNoLock(t *testing.T) {
+	fs, blks := newColdFileStoreForReadAhead(t)
+	release := make(chan struct{})
+	defer close(release)
+	reads := reportReadAheads(fs, release)
+
+	removed := make(chan error, 1)
+	go func() {
+		_, err := fs.RemoveMsg(1)
+		removed <- err
+	}()
+	require_Equal(t, require_ChanRead(t, reads, 5*time.Second).name, blks[1].mfn)
+	require_NoError(t, require_ChanRead(t, removed, 5*time.Second))
+
+	// With the read ahead in flight: a store, a load from the block it read, and a removal from the
+	// block before it.
+	done := make(chan error, 1)
+	go func() {
+		_, _, err := fs.StoreMsg("foo.b", nil, []byte("ok"), 0)
+		if err == nil {
+			_, err = fs.LoadMsg(11, nil)
+		}
+		if err == nil {
+			_, err = fs.RemoveMsg(2)
+		}
+		done <- err
+	}()
+	require_NoError(t, require_ChanRead(t, done, 5*time.Second))
+}
+
+func TestFileStoreRemovalReadAheadWithoutNextBlockOrStore(t *testing.T) {
+	t.Run("last", func(t *testing.T) {
+		fs, blks := newColdFileStoreForReadAhead(t)
+		reads := reportReadAheads(fs, nil)
+		lmb := blks[len(blks)-1]
+		lmb.mu.RLock()
+		cloads := lmb.cloads
+		lmb.mu.RUnlock()
+
+		removed, err := fs.RemoveMsg(61)
+		require_NoError(t, err)
+		require_True(t, removed)
+		lmb.mu.RLock()
+		require_True(t, lmb.cloads > cloads)
+		lmb.mu.RUnlock()
+		require_False(t, fs.rmAheadOn.Load())
+		require_Equal(t, fs.rmReadAhead.Load(), 0)
+		require_Len(t, len(reads), 0)
+	})
+
+	t.Run("deleted", func(t *testing.T) {
+		fs, blks := newColdFileStoreForReadAhead(t)
+		reads := reportReadAheads(fs, nil)
+		require_NoError(t, os.Remove(blks[1].mfn))
+
+		removed, err := fs.RemoveMsg(1)
+		require_NoError(t, err)
+		require_True(t, removed)
+		read := require_ChanRead(t, reads, 5*time.Second)
+		require_Equal(t, read.name, blks[1].mfn)
+		require_True(t, os.IsNotExist(read.err))
+		waitNoReadAheadInFlight(t, fs)
+		require_Equal(t, fs.rmReadAhead.Load(), 0)
+	})
+
+	t.Run("stopped", func(t *testing.T) {
+		fs, blks := newColdFileStoreForReadAhead(t)
+		release := make(chan struct{})
+		releaseOnce := sync.OnceFunc(func() { close(release) })
+		defer releaseOnce()
+		reads := reportReadAheads(fs, release)
+
+		removed, err := fs.RemoveMsg(1)
+		require_NoError(t, err)
+		require_True(t, removed)
+		require_Equal(t, require_ChanRead(t, reads, 5*time.Second).name, blks[1].mfn)
+		stopped := make(chan error, 1)
+		go func() { stopped <- fs.Stop() }()
+		require_NoError(t, require_ChanRead(t, stopped, 5*time.Second))
+		releaseOnce()
+		waitNoReadAheadInFlight(t, fs)
+
+		_, err = fs.RemoveMsg(11)
+		require_Error(t, err, ErrStoreClosed)
+		require_False(t, fs.rmAheadOn.Load())
+		require_Equal(t, fs.rmReadAhead.Load(), 1)
+		require_Len(t, len(reads), 0)
+	})
+}
+
 // Removing a message whose block is not in memory reads the block from disk. A store must not wait
 // for that read: an interest stream removes acknowledged messages from all over the stream, and
 // every publish waited on each such read.
