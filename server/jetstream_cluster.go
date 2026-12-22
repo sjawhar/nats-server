@@ -4678,7 +4678,8 @@ func (js *jetStream) monitorStream(mset *stream, sa *streamAssignment, sendSnaps
 		pclfs := mset.getCLFS()
 
 		ces := aq.pop()
-		for _, ce := range ces {
+		ahead := 0
+		for i, ce := range ces {
 			// No special processing needed for when we are caught up on restart.
 			if ce == nil {
 				if !isRecovering {
@@ -4718,6 +4719,11 @@ func (js *jetStream) monitorStream(mset *stream, sa *streamAssignment, sendSnaps
 						break
 					}
 				}
+			}
+
+			// Read ahead the blocks of the removals in the next committed entries, while these apply.
+			if mset != nil {
+				ahead = mset.readAheadQueued(ces, i, ahead)
 			}
 
 			// Apply our entries.

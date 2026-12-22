@@ -3308,6 +3308,49 @@ func (mset *stream) deleteMsg(seq uint64) (bool, error) {
 	return removed, err
 }
 
+// readAheadQueuedCes is how many committed entries after the one being applied readAheadQueued
+// looks at for removals.
+const readAheadQueuedCes = 4
+
+// readAheadQueued asks a store that can read blocks ahead (ReadAheadFor) to read the blocks of the
+// removals in the committed entries that follow ces[i], up to readAheadQueuedCes of them, starting
+// at ces[ahead] so each entry is looked at once. It returns where the next call starts. Only
+// removals already committed are named, so no block is read that the removals will not reach,
+// and the reads start while the entries before them are applied.
+func (mset *stream) readAheadQueued(ces []*CommittedEntry, i, ahead int) int {
+	ahead = max(ahead, i+1)
+	ra, ok := mset.store.(interface{ ReadAheadFor([]uint64) })
+	if !ok {
+		return ahead
+	}
+	var buf [rmReadAheadQueuedSeqs]uint64
+	for ; ahead < len(ces) && ahead <= i+readAheadQueuedCes; ahead++ {
+		ce := ces[ahead]
+		if ce == nil {
+			continue
+		}
+		seqs := buf[:0]
+		for _, e := range ce.Entries {
+			if len(seqs) == cap(seqs) {
+				break
+			}
+			if e.Type != EntryNormal || len(e.Data) == 0 || entryOp(e.Data[0]) != deleteMsgOp {
+				continue
+			}
+			if md, err := decodeMsgDelete(e.Data[1:]); err == nil && md.NoErase {
+				seqs = append(seqs, md.Seq)
+			}
+		}
+		if len(seqs) > 0 {
+			ra.ReadAheadFor(seqs)
+		}
+	}
+	return ahead
+}
+
+// rmReadAheadQueuedSeqs is the most removals readAheadQueued names per committed entry.
+const rmReadAheadQueuedSeqs = 64
+
 // removeMsgs removes each of seqs, in order, as removeMsg would one at a time, and returns each
 // result in the same order. A file store takes its lock once for a run of them (RemoveMsgs), and
 // the isolation lock is held for each run of at most removeMsgsMaxRun; any other store removes them
