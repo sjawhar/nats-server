@@ -9307,43 +9307,77 @@ const canReadAheadForRemove = runtime.GOOS != "windows"
 const (
 	// rmReadAheadDepth is the most read aheads of one store in flight at once.
 	rmReadAheadDepth = 4
-	// rmReadAheadRuns is the most sequences ReadAheadFor maps to blocks.
+	// rmReadAheadRuns is the most blocks one ReadAheadFor names.
 	rmReadAheadRuns = 64
 	// rmReadAheadRecent is how many of the last blocks read ahead are not read ahead again.
 	rmReadAheadRecent = 16
 )
 
-// ReadAheadFor reads ahead (readAheadForRemove) the files of the blocks holding the first
-// rmReadAheadRuns of seqs, which removals are about to reach: in the order of seqs, each block
-// once, until rmReadAheadDepth are in flight. It maps the sequences to blocks under the store's read
-// lock, and reads no block itself. The removals up to the highest of seqs then read no block ahead
-// on their own (loadBlockForRemove): the caller named the blocks the run needs.
-func (fs *fileStore) ReadAheadFor(seqs []uint64) {
+// ReadAheadFor reads ahead (readAheadForRemove) the files of the blocks holding seqs, which
+// removals are about to reach: in the order of seqs, each block once, skipping a block in memory
+// (inMemoryForReadAhead), whose removal reads no file, until rmReadAheadDepth are in flight or
+// rmReadAheadRuns blocks are named. It returns how many of seqs it took: all of them, or those
+// before the first whose block it could not start a read of; the caller names the rest again
+// later. It maps the sequences to blocks under the store's read lock, and reads no block itself.
+// The removals up to the highest sequence it took then read no block ahead on their own
+// (loadBlockForRemove): the caller named the blocks the run needs.
+func (fs *fileStore) ReadAheadFor(seqs []uint64) int {
 	if !canReadAheadForRemove || len(seqs) == 0 || fs.isClosed() {
-		return
-	}
-	hint := slices.Max(seqs)
-	for {
-		if cur := fs.rmAheadHint.Load(); cur >= hint || fs.rmAheadHint.CompareAndSwap(cur, hint) {
-			break
-		}
+		return len(seqs)
 	}
 	var index [rmReadAheadRuns]uint32
-	n := 0
+	var at [rmReadAheadRuns]int
+	n, taken := 0, len(seqs)
+	var last *msgBlock
 	fs.mu.RLock()
-	for _, seq := range seqs[:min(len(seqs), rmReadAheadRuns)] {
-		if mb := fs.selectMsgBlock(seq); mb != nil && (n == 0 || index[n-1] != mb.index) {
-			index[n] = mb.index
-			n++
+	for k, seq := range seqs {
+		mb := fs.selectMsgBlock(seq)
+		if mb == nil || mb == last {
+			continue
 		}
+		last = mb
+		if mb.inMemoryForReadAhead() {
+			continue
+		}
+		if n == len(index) {
+			taken = k
+			break
+		}
+		index[n], at[n] = mb.index, k
+		n++
 	}
 	dios := fs.dios
 	fs.mu.RUnlock()
-	for _, i := range index[:n] {
+	for j, i := range index[:n] {
 		if !fs.readAheadForRemove(i, dios) {
-			return
+			taken = at[j]
+			break
 		}
 	}
+	if taken > 0 {
+		hint := slices.Max(seqs[:taken])
+		for {
+			if cur := fs.rmAheadHint.Load(); cur >= hint || fs.rmAheadHint.CompareAndSwap(cur, hint) {
+				break
+			}
+		}
+	}
+	return taken
+}
+
+// inMemoryForReadAhead reports whether the block's cache is loaded or still held weakly, so a
+// removal reaching it reads no file. It does not wait for the block's lock: a block whose lock is
+// held is not known to be in memory.
+func (mb *msgBlock) inMemoryForReadAhead() bool {
+	if !mb.mu.TryRLock() {
+		return false
+	}
+	defer mb.mu.RUnlock()
+	c := mb.cache
+	if c == nil {
+		c = mb.ecache.Value()
+	}
+	return c != nil && len(c.buf) > 0
 }
 
 // readAheadForRemove reads the file of the block with the given index into the OS page cache, in a

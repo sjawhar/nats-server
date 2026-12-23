@@ -20101,7 +20101,7 @@ func TestFileStoreRemovalReadAheadWithoutNextBlockOrStore(t *testing.T) {
 
 // readAheadFor calls fs.ReadAheadFor(seqs) when the store has it.
 func readAheadFor(fs *fileStore, seqs []uint64) {
-	if ra, ok := any(fs).(interface{ ReadAheadFor([]uint64) }); ok {
+	if ra, ok := any(fs).(interface{ ReadAheadFor([]uint64) int }); ok {
 		ra.ReadAheadFor(seqs)
 	}
 }
@@ -20189,6 +20189,25 @@ func TestFileStoreReadAheadForSkipsABlockInMemory(t *testing.T) {
 	require_Equal(t, read.name, blks[4].mfn)
 	require_NoChanRead(t, reads, 250*time.Millisecond)
 	runtime.KeepAlive(cache)
+}
+
+// With rmReadAheadDepth reads in flight, ReadAheadFor takes the sequences before the first block it
+// cannot start, so the caller can name the rest again once a read ends.
+func TestFileStoreReadAheadForReturnsWhatItTook(t *testing.T) {
+	fs, _ := newColdFileStoreOfBlocks(t, 8)
+	release := make(chan struct{})
+	releaseOnce := sync.OnceFunc(func() { close(release) })
+	defer releaseOnce()
+	reportReadAheads(fs, release)
+
+	// Two sequences in each of blocks 2-7: blocks 2-5 fill the four slots.
+	seqs := []uint64{11, 12, 21, 22, 31, 32, 41, 42, 51, 52, 61, 62}
+	require_Equal(t, fs.ReadAheadFor(seqs), 8)
+	require_Equal(t, fs.rmAheadHint.Load(), 42)
+	require_Equal(t, fs.ReadAheadFor(seqs[8:]), 0)
+	releaseOnce()
+	waitNoReadAheadInFlight(t, fs)
+	require_Equal(t, fs.ReadAheadFor(seqs[8:]), 4)
 }
 
 // Reading ahead changes no store state: the same removals with and without it leave the same
