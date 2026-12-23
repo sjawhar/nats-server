@@ -14753,6 +14753,102 @@ func TestJetStreamAckDrainReadsSubjectsInSequenceOrder(t *testing.T) {
 	require_True(t, slices.Equal(probe.seqs, []uint64{1, 2, 4, 7, 9}))
 }
 
+// subjectLockProbe counts the file store's subject reads that take its lock for one sequence.
+type subjectLockProbe struct {
+	*fileStore
+	single atomic.Int32
+}
+
+func (p *subjectLockProbe) SubjectForSeq(seq uint64) (string, error) {
+	p.single.Add(1)
+	return p.fileStore.SubjectForSeq(seq)
+}
+
+// newSubjectLockProbe returns a file store of n messages on foo.<seq>, in blocks of about ten, each
+// block loaded in memory until the test ends, and a probe over it.
+func newSubjectLockProbe(t *testing.T, n int) (*fileStore, *subjectLockProbe) {
+	t.Helper()
+	fs, err := newFileStore(
+		FileStoreConfig{StoreDir: t.TempDir(), BlockSize: 1024},
+		StreamConfig{Name: "zzz", Subjects: []string{"foo.*"}, Storage: FileStorage})
+	require_NoError(t, err)
+	t.Cleanup(func() { fs.Stop() })
+	msg := bytes.Repeat([]byte("Z"), 64)
+	for i := 1; i <= n; i++ {
+		_, _, err = fs.StoreMsg(fmt.Sprintf("foo.%d", i), nil, msg, 0)
+		require_NoError(t, err)
+	}
+	// A block's cache, once read, is held weakly; the test holds each strongly, so no collection
+	// takes one out of memory while it runs.
+	fs.mu.RLock()
+	blks := append([]*msgBlock(nil), fs.blks...)
+	fs.mu.RUnlock()
+	var caches []*cache
+	for _, mb := range blks {
+		mb.mu.Lock()
+		err = mb.loadMsgsWithLock()
+		c := mb.cache
+		mb.mu.Unlock()
+		require_NoError(t, err)
+		require_True(t, c != nil)
+		caches = append(caches, c)
+	}
+	t.Cleanup(func() { runtime.KeepAlive(caches) })
+	return fs, &subjectLockProbe{fileStore: fs}
+}
+
+// A drain leader reads the subjects of up to 256 acks a turn while the apply loop removes messages
+// under the store's write lock. A read lock taken for each subject waits behind each queued writer,
+// which on run 19 of the hub capacity rig made the pre-read cost 26-51 µs a subject. The turn's
+// subjects are read under one acquisition of the store's lock.
+func TestJetStreamAckDrainReadsATurnsSubjectsUnderOneStoreLock(t *testing.T) {
+	_, probe := newSubjectLockProbe(t, 300)
+	var d ackDrain
+	for seq := uint64(256); seq >= 1; seq-- {
+		d.acks = append(d.acks, drainAck{consumerAck: consumerAck{seq: seq}})
+	}
+	// The 2 ms budget can end the read early (under -race it does): what was read is all read
+	// under the one lock.
+	d.readAcks(probe)
+	require_True(t, d.read > 0)
+	require_Equal(t, probe.single.Load(), 0)
+	for _, a := range d.acks[:d.read] {
+		require_Equal(t, a.read, ackSubject)
+		require_Equal(t, a.subj, fmt.Sprintf("foo.%d", a.seq))
+	}
+}
+
+// A block that is not in memory is loaded without the store's lock, as one subject read does, so
+// the turn's hold of that lock stays short; the subjects after it are read under the lock again.
+func TestJetStreamAckDrainLoadsAColdBlockOutsideTheStoreLock(t *testing.T) {
+	fs, probe := newSubjectLockProbe(t, 60)
+	fs.mu.RLock()
+	blks := append([]*msgBlock(nil), fs.blks...)
+	fs.mu.RUnlock()
+	require_True(t, len(blks) >= 3)
+	cold := blks[1]
+	require_NoError(t, cold.flushPendingMsgs())
+	cold.mu.Lock()
+	cold.lwts = 0
+	cold.tryForceExpireCacheLocked()
+	notLoaded := cold.cacheNotLoaded()
+	last := cold.last.seq
+	cold.mu.Unlock()
+	require_True(t, notLoaded)
+
+	var d ackDrain
+	for seq := uint64(1); seq <= last+1; seq++ {
+		d.acks = append(d.acks, drainAck{consumerAck: consumerAck{seq: seq}})
+	}
+	d.readAcks(probe)
+	require_Equal(t, d.read, len(d.acks))
+	require_Equal(t, probe.single.Load(), 1)
+	for _, a := range d.acks {
+		require_Equal(t, a.read, ackSubject)
+		require_Equal(t, a.subj, fmt.Sprintf("foo.%d", a.seq))
+	}
+}
+
 // A check that finds a consumer busy decides nothing. The drain checks that ack again in its next
 // turn and goes on with the other acks in the same hold: one busy consumer costs neither a hold nor
 // a wait per ack, which on a drain leader with many busy consumers kept the queue from draining.
