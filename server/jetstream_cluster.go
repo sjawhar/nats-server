@@ -4678,7 +4678,7 @@ func (js *jetStream) monitorStream(mset *stream, sa *streamAssignment, sendSnaps
 		pclfs := mset.getCLFS()
 
 		ces := aq.pop()
-		ahead := 0
+		var ahead queuedReadAhead
 		for i, ce := range ces {
 			// No special processing needed for when we are caught up on restart.
 			if ce == nil {

@@ -3308,32 +3308,44 @@ func (mset *stream) deleteMsg(seq uint64) (bool, error) {
 	return removed, err
 }
 
-// readAheadQueuedCes is how many committed entries after the one being applied readAheadQueued
-// looks at for removals.
-const readAheadQueuedCes = 4
+// readAheadQueuedSeqs is how many removals after the committed entry being applied
+// readAheadQueued names: about a quarter of a second of a follower's apply far behind, ten times a
+// block's read from disk.
+const readAheadQueuedSeqs = 4096
+
+// queuedReadAhead is where readAheadQueued is in a batch of committed entries: the next entry it
+// names the removals of, and how many removals the entries it named after the one being applied
+// hold.
+type queuedReadAhead struct {
+	next  int
+	named int
+}
 
 // readAheadQueued asks a store that can read blocks ahead (ReadAheadFor) to read the blocks of the
-// removals in the committed entries that follow ces[i], up to readAheadQueuedCes of them, starting
-// at ces[ahead] so each entry is looked at once. It returns where the next call starts. Only
-// removals already committed are named, so no block is read that the removals will not reach,
-// and the reads start while the entries before them are applied.
-func (mset *stream) readAheadQueued(ces []*CommittedEntry, i, ahead int) int {
-	ahead = max(ahead, i+1)
-	ra, ok := mset.store.(interface{ ReadAheadFor([]uint64) })
+// removals in the committed entries after ces[i], in order, until those entries hold
+// readAheadQueuedSeqs removals or the store takes no more of an entry's removals (all its reads in
+// flight); that entry is named again at the next call. Each entry is otherwise named once. Only
+// removals already committed are named, so no block is read that the removals will not reach, and
+// the reads start while the entries before them apply.
+func (mset *stream) readAheadQueued(ces []*CommittedEntry, i int, ahead queuedReadAhead) queuedReadAhead {
+	ra, ok := mset.store.(interface{ ReadAheadFor([]uint64) int })
 	if !ok {
 		return ahead
 	}
-	var buf [rmReadAheadQueuedSeqs]uint64
-	for ; ahead < len(ces) && ahead <= i+readAheadQueuedCes; ahead++ {
-		ce := ces[ahead]
+	if i < ahead.next {
+		// The entry being applied was named: its removals are no longer ahead.
+		ahead.named -= queuedRemovals(ces[i])
+	} else {
+		ahead = queuedReadAhead{next: i + 1}
+	}
+	var seqs []uint64
+	for ; ahead.next < len(ces) && ahead.named < readAheadQueuedSeqs; ahead.next++ {
+		ce := ces[ahead.next]
 		if ce == nil {
 			continue
 		}
-		seqs := buf[:0]
+		seqs = seqs[:0]
 		for _, e := range ce.Entries {
-			if len(seqs) == cap(seqs) {
-				break
-			}
 			if e.Type != EntryNormal || len(e.Data) == 0 || entryOp(e.Data[0]) != deleteMsgOp {
 				continue
 			}
@@ -3341,15 +3353,26 @@ func (mset *stream) readAheadQueued(ces []*CommittedEntry, i, ahead int) int {
 				seqs = append(seqs, md.Seq)
 			}
 		}
-		if len(seqs) > 0 {
-			ra.ReadAheadFor(seqs)
+		if len(seqs) > 0 && ra.ReadAheadFor(seqs) < len(seqs) {
+			break
 		}
+		ahead.named += queuedRemovals(ce)
 	}
 	return ahead
 }
 
-// rmReadAheadQueuedSeqs is the most removals readAheadQueued names per committed entry.
-const rmReadAheadQueuedSeqs = 64
+// queuedRemovals is how many removals ce holds.
+func queuedRemovals(ce *CommittedEntry) int {
+	var n int
+	if ce != nil {
+		for _, e := range ce.Entries {
+			if e.Type == EntryNormal && len(e.Data) > 0 && entryOp(e.Data[0]) == deleteMsgOp {
+				n++
+			}
+		}
+	}
+	return n
+}
 
 // removeMsgs removes each of seqs, in order, as removeMsg would one at a time, and returns each
 // result in the same order. A file store takes its lock once for a run of them (RemoveMsgs), and
@@ -3357,7 +3380,7 @@ const rmReadAheadQueuedSeqs = 64
 // one at a time. A store that can read blocks ahead is first asked to, for the removals after the
 // first, so their blocks are in the page cache when the removals reach them.
 func (mset *stream) removeMsgs(seqs []uint64) []removeResult {
-	if ra, ok := mset.store.(interface{ ReadAheadFor([]uint64) }); ok && len(seqs) > 1 {
+	if ra, ok := mset.store.(interface{ ReadAheadFor([]uint64) int }); ok && len(seqs) > 1 {
 		ra.ReadAheadFor(seqs[1:])
 	}
 	results := make([]removeResult, 0, len(seqs))
