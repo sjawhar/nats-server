@@ -14849,6 +14849,35 @@ func TestJetStreamAckDrainLoadsAColdBlockOutsideTheStoreLock(t *testing.T) {
 	}
 }
 
+// subjectBudgetProbe makes each subject the file store reads under its lock take 100 µs.
+type subjectBudgetProbe struct {
+	*fileStore
+	calls int
+}
+
+func (p *subjectBudgetProbe) SubjectsForSeqs(seqs []uint64, fn func(int, string, error) bool) int {
+	return p.fileStore.SubjectsForSeqs(seqs, func(i int, subj string, err error) bool {
+		p.calls++
+		time.Sleep(100 * time.Microsecond)
+		return fn(i, subj, err)
+	})
+}
+
+// The turn's one hold of the store's lock ends at the pre-read's budget, so it cannot become a long
+// reader that holds off the store's writers.
+func TestJetStreamAckDrainEndsItsStoreHoldAtTheBudget(t *testing.T) {
+	fs, _ := newSubjectLockProbe(t, 300)
+	probe := &subjectBudgetProbe{fileStore: fs}
+	var d ackDrain
+	for seq := uint64(1); seq <= 256; seq++ {
+		d.acks = append(d.acks, drainAck{consumerAck: consumerAck{seq: seq}})
+	}
+	d.readAcks(probe)
+	require_True(t, d.read > 0)
+	require_Equal(t, probe.calls, d.read)
+	require_LessThan(t, probe.calls, 64)
+}
+
 // A check that finds a consumer busy decides nothing. The drain checks that ack again in its next
 // turn and goes on with the other acks in the same hold: one busy consumer costs neither a hold nor
 // a wait per ack, which on a drain leader with many busy consumers kept the queue from draining.

@@ -8880,6 +8880,8 @@ type ackDrain struct {
 	later       []drainAck  // Acks retried ackDrainRetries times, with what was read for them.
 	proposals   []uint64    // The removals this hold's checks decided, proposed after the hold.
 	proposed    ackProposed
+	subjSeqs    []uint64 // The sequences whose subjects readAcks reads, in the order of acks.
+	subjAcks    []int    // The index in acks of each of subjSeqs.
 }
 
 // consumersPast reports whether every consumer of d.consumers, of which there is at least one, is
@@ -9054,20 +9056,20 @@ func (mset *stream) drainAcks(ackq *ipQueue[consumerAck], d *ackDrain) bool {
 // readAcks reads, holding no stream lock, what the checks of the acks taken need: the store's first
 // and last sequences, then each message's subject, for at most ackDrainReadMax. The subject of a
 // message every consumer of d.consumers is past, by their published floors, is not read
-// (ackFloored).
+// (ackFloored). A store that can (SubjectsForSeqs) reads the subjects under one acquisition of its
+// lock, at most the turn's acks and stopping at ackDrainReadMax, so that lock is not taken once a
+// subject behind each of the store's queued writers; a block it does not have in memory is read on
+// its own (SubjectForSeq), which loads it without holding the store's lock.
 func (d *ackDrain) readAcks(store StreamStore) {
 	var state StreamState
 	store.FastState(&state)
 	d.first, d.last = state.FirstSeq, state.LastSeq
 	start := time.Now()
+	d.subjSeqs, d.subjAcks = d.subjSeqs[:0], d.subjAcks[:0]
 	for i := range d.acks {
-		if i > 0 && time.Since(start) >= ackDrainReadMax {
-			break
-		}
 		a := &d.acks[i]
 		if a.kept {
 			// Read in an earlier turn, and checked again.
-			d.read = i + 1
 			continue
 		}
 		switch {
@@ -9078,16 +9080,47 @@ func (d *ackDrain) readAcks(store StreamStore) {
 		case !a.subjNeeded && d.consumersPast(a.seq):
 			a.read = ackFloored
 		default:
-			switch subj, err := store.SubjectForSeq(a.seq); err {
-			case nil:
-				a.subj, a.read = subj, ackSubject
-			case ErrStoreMsgNotFound:
-				a.read = ackGone
-			default:
-				a.read = ackUnknown
+			d.subjSeqs, d.subjAcks = append(d.subjSeqs, a.seq), append(d.subjAcks, i)
+		}
+	}
+	batch, _ := store.(interface {
+		SubjectsForSeqs([]uint64, func(int, string, error) bool) int
+	})
+	k := 0
+	for k < len(d.subjSeqs) && (k == 0 || time.Since(start) < ackDrainReadMax) {
+		if batch != nil {
+			from := k
+			// The callback runs holding the store's read lock and a block's lock. It only sets the
+			// ack's read fields (setRead) and reads the clock: it takes no other lock, not a
+			// consumer's lock, preAckMu or the stream's lock.
+			k += batch.SubjectsForSeqs(d.subjSeqs[from:], func(j int, subj string, err error) bool {
+				d.acks[d.subjAcks[from+j]].setRead(subj, err)
+				return time.Since(start) < ackDrainReadMax
+			})
+			if k == len(d.subjSeqs) || time.Since(start) >= ackDrainReadMax {
+				break
 			}
 		}
-		d.read = i + 1
+		subj, err := store.SubjectForSeq(d.subjSeqs[k])
+		d.acks[d.subjAcks[k]].setRead(subj, err)
+		k++
+	}
+	d.read = len(d.acks)
+	if k < len(d.subjSeqs) {
+		d.read = d.subjAcks[k]
+	}
+}
+
+// setRead sets what the subject read of the ack's message found: its subject, that it is gone, or,
+// on another error, that it is unknown.
+func (a *drainAck) setRead(subj string, err error) {
+	switch err {
+	case nil:
+		a.subj, a.read = subj, ackSubject
+	case ErrStoreMsgNotFound:
+		a.read = ackGone
+	default:
+		a.read = ackUnknown
 	}
 }
 

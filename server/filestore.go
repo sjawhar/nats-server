@@ -9766,6 +9766,65 @@ func (fs *fileStore) SubjectForSeq(seq uint64) (string, error) {
 	return _EMPTY_, ErrStoreMsgNotFound
 }
 
+// SubjectsForSeqs reads the subject of each of seqs, in order, as SubjectForSeq would, under one
+// acquisition of the store's read lock, and calls fn with each until fn returns false. It stops
+// before a sequence whose block is not in memory, or whose block's lock is held: SubjectForSeq
+// loads or waits for a block without holding the store's lock, and doing either under it would
+// hold off the store's writers. It returns how many of seqs it read. fn runs holding the store's
+// read lock and a block's lock, and must take no lock.
+func (fs *fileStore) SubjectsForSeqs(seqs []uint64, fn func(i int, subj string, err error) bool) int {
+	var smv StoreMsg
+	var mb *msgBlock // The block whose lock is held.
+	fs.mu.RLock()
+	defer func() {
+		if mb != nil {
+			mb.finishedWithCache()
+			mb.mu.Unlock()
+		}
+		fs.mu.RUnlock()
+	}()
+	for i, seq := range seqs {
+		var next *msgBlock
+		if seq >= fs.state.FirstSeq {
+			next = fs.selectMsgBlock(seq)
+		}
+		if next == nil {
+			if !fn(i, _EMPTY_, ErrStoreMsgNotFound) {
+				return i + 1
+			}
+			continue
+		}
+		if next != mb {
+			if mb != nil {
+				mb.finishedWithCache()
+				mb.mu.Unlock()
+				mb = nil
+			}
+			if !next.mu.TryLock() {
+				return i
+			}
+			if next.cacheNotLoaded() {
+				next.mu.Unlock()
+				return i
+			}
+			mb = next
+		}
+		sm, _, err := mb.fetchMsgNoCopyLocked(seq, &smv)
+		var subj string
+		if sm != nil {
+			// Copy the subject, as it's used elsewhere, and the backing cache could be reused in the meantime.
+			subj, err = copyString(sm.subj), nil
+		} else if err == nil || err == errDeletedMsg {
+			// A deleted message is not found, other errors mean we couldn't read it.
+			err = ErrStoreMsgNotFound
+		}
+		if !fn(i, subj, err) {
+			return i + 1
+		}
+	}
+	return len(seqs)
+}
+
 // LoadMsg will lookup the message by sequence number and return it if found.
 func (fs *fileStore) LoadMsg(seq uint64, sm *StoreMsg) (*StoreMsg, error) {
 	return fs.msgForSeq(seq, sm)
