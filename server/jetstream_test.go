@@ -30057,17 +30057,23 @@ func TestJetStreamDirectGetGenHeader(t *testing.T) {
 	}
 }
 
-// readAheadRecorder records the sequences a stream asks its store to read ahead.
+// readAheadRecorder records the sequences a stream asks its store to read ahead. With take set, it
+// takes at most that many of each call's sequences, as a store with all its reads in flight does.
 type readAheadRecorder struct {
 	StreamStore
 	mu   sync.Mutex
 	seqs [][]uint64
+	take int
 }
 
-func (s *readAheadRecorder) ReadAheadFor(seqs []uint64) {
+func (s *readAheadRecorder) ReadAheadFor(seqs []uint64) int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.seqs = append(s.seqs, slices.Clone(seqs))
+	if s.take > 0 && s.take < len(seqs) {
+		return s.take
+	}
+	return len(seqs)
 }
 
 // A run of applied deletes names the removals after its first, so the stream asks a store that
@@ -30122,12 +30128,9 @@ func TestJetStreamApplyReadsTheQueuedRemovalsAhead(t *testing.T) {
 		{Entries: []*Entry{del(41, true), del(42, true)}},
 		{Entries: []*Entry{del(51, true)}},
 	}
-	// Applying the first entry names the removals of the next four.
-	ahead := mset.readAheadQueued(ces, 0, 0)
-	require_Equal(t, ahead, 5)
-	rec.mu.Lock()
-	require_Len(t, len(rec.seqs), 3)
-	rec.mu.Unlock()
+	// Applying the first entry names the removals of all the entries after it.
+	var ahead queuedReadAhead
+	ahead = mset.readAheadQueued(ces, 0, ahead)
 	for i := 1; i < len(ces); i++ {
 		ahead = mset.readAheadQueued(ces, i, ahead)
 	}
@@ -30137,4 +30140,82 @@ func TestJetStreamApplyReadsTheQueuedRemovalsAhead(t *testing.T) {
 	for i, want := range [][]uint64{{11}, {21}, {41, 42}, {51}} {
 		require_True(t, slices.Equal(rec.seqs[i], want))
 	}
+}
+
+// On a follower far behind, one committed entry's removals apply in about a millisecond, and a
+// block read from disk takes about 25. The removals are named as far ahead as readAheadQueuedSeqs
+// removals, so a block's read ahead starts while many entries before it apply.
+func TestJetStreamApplyReadsAheadByRemovalsNotEntries(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+
+	mset, err := s.globalAccount().addStream(&StreamConfig{Name: "TEST", Subjects: []string{"foo"}})
+	require_NoError(t, err)
+	rec := &readAheadRecorder{StreamStore: mset.store}
+	mset.mu.Lock()
+	mset.store = rec
+	mset.mu.Unlock()
+
+	del := func(seq uint64) *Entry {
+		return newEntry(EntryNormal, encodeMsgDelete(&streamMsgDelete{Seq: seq, NoErase: true, Stream: "TEST"}))
+	}
+	// 100 entries of 64 removals each: the first entry's apply names the next 64 entries' removals
+	// (4,096), and each later apply the one entry that comes into reach.
+	ces := make([]*CommittedEntry, 100)
+	for i := range ces {
+		ce := &CommittedEntry{}
+		for k := range 64 {
+			ce.Entries = append(ce.Entries, del(uint64(i*64+k+1)))
+		}
+		ces[i] = ce
+	}
+	var ahead queuedReadAhead
+	ahead = mset.readAheadQueued(ces, 0, ahead)
+	rec.mu.Lock()
+	require_Len(t, len(rec.seqs), readAheadQueuedSeqs/64)
+	require_Equal(t, rec.seqs[len(rec.seqs)-1][63], uint64(readAheadQueuedSeqs+64))
+	rec.mu.Unlock()
+	mset.readAheadQueued(ces, 1, ahead)
+	rec.mu.Lock()
+	defer rec.mu.Unlock()
+	require_Len(t, len(rec.seqs), readAheadQueuedSeqs/64+1)
+}
+
+// A store that takes only some of an entry's removals has all its reads in flight. The stream names
+// no entry past it, and names that entry again at the next apply, so no block is skipped.
+func TestJetStreamApplyReadAheadWaitsForAFullStore(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+
+	mset, err := s.globalAccount().addStream(&StreamConfig{Name: "TEST", Subjects: []string{"foo"}})
+	require_NoError(t, err)
+	rec := &readAheadRecorder{StreamStore: mset.store, take: 1}
+	mset.mu.Lock()
+	mset.store = rec
+	mset.mu.Unlock()
+
+	del := func(seq uint64) *Entry {
+		return newEntry(EntryNormal, encodeMsgDelete(&streamMsgDelete{Seq: seq, NoErase: true, Stream: "TEST"}))
+	}
+	ces := []*CommittedEntry{
+		{Entries: []*Entry{del(1)}},
+		{Entries: []*Entry{del(11)}},
+		{Entries: []*Entry{del(21), del(22)}},
+		{Entries: []*Entry{del(31)}},
+	}
+	// The store takes one of the third entry's two removals: the fourth is not named.
+	var ahead queuedReadAhead
+	ahead = mset.readAheadQueued(ces, 0, ahead)
+	rec.mu.Lock()
+	require_Len(t, len(rec.seqs), 2)
+	require_True(t, slices.Equal(rec.seqs[1], []uint64{21, 22}))
+	rec.take = 0
+	rec.mu.Unlock()
+	// At the next apply the store takes all: the third entry is named again, then the fourth.
+	mset.readAheadQueued(ces, 1, ahead)
+	rec.mu.Lock()
+	defer rec.mu.Unlock()
+	require_Len(t, len(rec.seqs), 4)
+	require_True(t, slices.Equal(rec.seqs[2], []uint64{21, 22}))
+	require_True(t, slices.Equal(rec.seqs[3], []uint64{31}))
 }
