@@ -14129,6 +14129,13 @@ var (
 
 // Process a stream snapshot.
 func (mset *stream) processSnapshot(snap *StreamReplicatedState, index uint64) (e error) {
+	mqch := mset.monitorQuitC()
+	select {
+	case <-mqch:
+		return errCatchupStreamStopped
+	default:
+	}
+
 	// Adopt the leader's sourcing state, we can't always derive it locally.
 	mset.store.ApplySourcesState(snap.Sources)
 
@@ -14150,6 +14157,7 @@ func (mset *stream) processSnapshot(snap *StreamReplicatedState, index uint64) (
 	s, js, subject, n, st := mset.srv, mset.js, mset.sa.Sync, mset.node, mset.cfg.Storage
 	qname := fmt.Sprintf("[ACC:%s] stream '%s' snapshot", mset.acc.Name, mset.cfg.Name)
 	mset.mu.Unlock()
+	qch := n.QuitC()
 
 	// Always try to resume applies, we might be paused already if we timed out of processing the snapshot previously.
 	defer func() {
@@ -14259,7 +14267,17 @@ RETRY:
 		// We wait a bit to check if a leader has come online in the meantime, if so we can continue.
 		var canContinue bool
 		if numRetries == 0 {
-			time.Sleep(startInterval)
+			timer := time.NewTimer(startInterval)
+			defer timer.Stop()
+			select {
+			case <-mqch:
+				return errCatchupStreamStopped
+			case <-s.quitCh:
+				return ErrServerNotRunning
+			case <-qch:
+				return errCatchupStreamStopped
+			case <-timer.C:
+			}
 			canContinue = !n.Leaderless()
 		}
 		if !canContinue {
@@ -14284,7 +14302,15 @@ RETRY:
 	}
 
 	// Block here if we have too many requests in flight.
-	<-s.syncOutSem
+	select {
+	case <-mqch:
+		return errCatchupStreamStopped
+	case <-s.quitCh:
+		return ErrServerNotRunning
+	case <-qch:
+		return errCatchupStreamStopped
+	case <-s.syncOutSem:
+	}
 	releaseSem = true
 
 	// We may have been blocked for a bit, so the reset needs to ensure that we
@@ -14350,13 +14376,19 @@ RETRY:
 	sreq = nil
 
 	// Run our own select loop here.
-	for qch := n.QuitC(); ; {
+	for {
 		select {
 		case <-msgsQ.ch:
 			notActive.Reset(activityInterval)
 
 			mrecs := msgsQ.pop()
 			for _, mrec := range mrecs {
+				select {
+				case <-mqch:
+					msgsQ.recycle(&mrecs)
+					return notifyLeaderStopCatchup(lastReply, errCatchupStreamStopped)
+				default:
+				}
 				msg := mrec.msg
 				if mrec.reply != _EMPTY_ {
 					lastReply = mrec.reply
@@ -14388,6 +14420,8 @@ RETRY:
 						select {
 						case <-s.quitCh:
 							return notifyLeaderStopCatchup(lastReply, ErrServerNotRunning)
+						case <-mqch:
+							return notifyLeaderStopCatchup(lastReply, errCatchupStreamStopped)
 						case <-qch:
 							return notifyLeaderStopCatchup(lastReply, errCatchupStreamStopped)
 						case <-time.After(minRetryWait - elapsed):
@@ -14432,6 +14466,8 @@ RETRY:
 						select {
 						case <-s.quitCh:
 							return ErrServerNotRunning
+						case <-mqch:
+							return notifyLeaderStopCatchup(lastReply, errCatchupStreamStopped)
 						case <-qch:
 							return errCatchupStreamStopped
 						case <-time.After(minRetryWait - elapsed):
@@ -14457,6 +14493,8 @@ RETRY:
 			goto RETRY
 		case <-s.quitCh:
 			return notifyLeaderStopCatchup(lastReply, ErrServerNotRunning)
+		case <-mqch:
+			return notifyLeaderStopCatchup(lastReply, errCatchupStreamStopped)
 		case <-qch:
 			return notifyLeaderStopCatchup(lastReply, errCatchupStreamStopped)
 		}
