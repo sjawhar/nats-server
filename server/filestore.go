@@ -6025,6 +6025,12 @@ func (fs *fileStore) FlushAllPending() error {
 		return fs.werr
 	}
 	if fs.syncOnFlush.Load() {
+		flushBegan := time.Now()
+		defer func() {
+			if took := time.Since(flushBegan); took > time.Millisecond {
+				fmt.Printf("FLUSH %s stream=%s total_ms=%d\n", time.Now().UTC().Format(time.RFC3339Nano), fs.cfg.Name, took.Milliseconds())
+			}
+		}()
 		fs.mu.Unlock()
 		fs.syncChangedBlocks()
 		fs.mu.Lock()
@@ -8579,6 +8585,15 @@ func (fs *fileStore) syncBlocks() {
 	fs.firstMoved = false
 	fs.mu.Unlock()
 
+	passBegan := time.Now()
+	var compacted, removed int
+	var before, after uint64
+	var holding, longest, syncing time.Duration
+	defer func() {
+		if total := time.Since(passBegan); total > time.Millisecond {
+			fmt.Printf("PASS %s stream=%s blocks=%d compacted=%d from_kb=%d to_kb=%d removed=%d total_ms=%d compact_ms=%d compact_max_ms=%d sync_ms=%d\n", time.Now().UTC().Format(time.RFC3339Nano), fs.cfg.Name, len(blks), compacted, before/1024, after/1024, removed, total.Milliseconds(), holding.Milliseconds(), longest.Milliseconds(), syncing.Milliseconds())
+		}
+	}()
 	var fsDmap *interiorDeletes
 
 	var markDirty bool
@@ -8644,7 +8659,13 @@ func (fs *fileStore) syncBlocks() {
 				continue
 			}
 			fs.mu.RUnlock()
+			compactBegan := time.Now()
+			before += mb.rbytes
 			err := mb.compactWithFloor(firstSeq, fsDmap)
+			after += mb.rbytes
+			compacted++
+			held := time.Since(compactBegan)
+			holding, longest = holding+held, max(longest, held)
 			// If this compact removed all raw bytes due to tombstone cleanup, schedule to remove.
 			shouldRemove := mb.rbytes == 0
 			needSync := mb.needSync
@@ -8657,6 +8678,7 @@ func (fs *fileStore) syncBlocks() {
 
 			// Check if we should remove. This will not be common, so we take the fs write lock here and not above.
 			if shouldRemove {
+				removed++
 				fs.mu.Lock()
 				mb.mu.Lock()
 				err = fs.removeMsgBlock(mb)
@@ -8673,9 +8695,11 @@ func (fs *fileStore) syncBlocks() {
 		// Hold mb.mu so concurrent block removal cannot race with open file handles.
 		mb.mu.Lock()
 		var err error
+		syncBegan := time.Now()
 		if !mb.closed {
 			err = mb.syncIfNeeded()
 		}
+		syncing += time.Since(syncBegan)
 		mb.mu.Unlock()
 		if err != nil {
 			fs.setSyncErr(err)
