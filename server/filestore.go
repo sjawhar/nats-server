@@ -190,7 +190,8 @@ type fileStore struct {
 	ageChkTime  int64       // When the message expiration is scheduled to run.
 	recovering  bool        // Timers, schedules, TTLs etc won't fire while set.
 	syncTmr     *time.Timer
-	syncMu      sync.Mutex // Serializes background and explicit block syncs.
+	syncMu      sync.Mutex // Serializes explicit block syncs, which must not wait for a pass of syncBlocks.
+	passMu      sync.Mutex // Serializes the passes of syncBlocks.
 	cfg         FileStreamInfo
 	fcfg        FileStoreConfig
 	syncAlways  atomic.Bool // Effective SyncAlways behavior for lock-free reads.
@@ -6025,11 +6026,61 @@ func (fs *fileStore) FlushAllPending() error {
 	}
 	if fs.syncOnFlush.Load() {
 		fs.mu.Unlock()
-		fs.syncBlocks()
+		fs.syncChangedBlocks()
 		fs.mu.Lock()
 		return fs.werr
 	}
 	return fs.checkAndFlushLastBlock()
+}
+
+// syncChangedBlocks writes out and syncs each block that changed since its last sync, and then the state
+// file and the directory, whose entries change without a sync when a block is removed or compressed.
+// The stream applies no write until it returns, so it leaves compaction to syncBlocks. It also leaves
+// the sync timer alone, which would never fire if calls that come more often set it again each time.
+// Lock should not be held.
+func (fs *fileStore) syncChangedBlocks() {
+	fs.syncMu.Lock()
+	defer fs.syncMu.Unlock()
+
+	if fs.isClosed() {
+		return
+	}
+	fs.mu.RLock()
+	blks := append([]*msgBlock(nil), fs.blks...)
+	fs.mu.RUnlock()
+
+	for _, mb := range blks {
+		mb.mu.Lock()
+		if mb.closed {
+			mb.mu.Unlock()
+			continue
+		}
+		_, err := mb.flushPendingMsgsLocked()
+		if err == nil {
+			err = mb.syncIfNeeded()
+		}
+		mb.mu.Unlock()
+		if err != nil {
+			fs.setSyncErr(err)
+		}
+	}
+	if err := fs.syncFileAndDir(filepath.Join(fs.fcfg.StoreDir, msgDir, streamStreamStateFile)); err != nil {
+		fs.setSyncErr(err)
+	}
+}
+
+// setSyncErr records an error from syncing a file or directory without the store lock.
+// Lock should not be held.
+func (fs *fileStore) setSyncErr(err error) {
+	// A file or directory that no longer exists was removed by a
+	// concurrent purge, compact or delete. Syncing it is moot, not a
+	// write failure.
+	if os.IsNotExist(err) {
+		return
+	}
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	fs.setWriteErr(err)
 }
 
 // Lock should be held.
@@ -8489,10 +8540,30 @@ func (mb *msgBlock) syncFile() error {
 	return nil
 }
 
+// syncIfNeeded syncs the block's key and message file if they changed since their last sync.
+// A mark is cleared only after the sync and under the same lock, so whoever holds the lock and
+// finds no mark knows that the file is on disk.
+// Lock should be held.
+func (mb *msgBlock) syncIfNeeded() error {
+	if mb.needKeySync && mb.kfn != _EMPTY_ {
+		if err := mb.fs.syncFileAndDir(mb.kfn); err != nil {
+			return err
+		}
+	}
+	mb.needKeySync = false
+	if mb.needSync {
+		if err := mb.syncFile(); err != nil {
+			return err
+		}
+	}
+	mb.needSync = false
+	return nil
+}
+
 // Sync msg and index files as needed. This is called from a timer.
 func (fs *fileStore) syncBlocks() {
-	fs.syncMu.Lock()
-	defer fs.syncMu.Unlock()
+	fs.passMu.Lock()
+	defer fs.passMu.Unlock()
 
 	if fs.isClosed() {
 		return
@@ -8508,18 +8579,6 @@ func (fs *fileStore) syncBlocks() {
 	fs.firstMoved = false
 	fs.mu.Unlock()
 
-	storeFsWerr := func(err error) {
-		// A file or directory that no longer exists was removed by a
-		// concurrent purge, compact or delete. Syncing it is moot, not a
-		// write failure.
-		if os.IsNotExist(err) {
-			return
-		}
-		fs.mu.Lock()
-		defer fs.mu.Unlock()
-		fs.setWriteErr(err)
-	}
-
 	var fsDmap *interiorDeletes
 
 	var markDirty bool
@@ -8534,14 +8593,14 @@ func (fs *fileStore) syncBlocks() {
 		// Bubble up an individual block error into the broader filestore.
 		if err := mb.werr; err != nil {
 			mb.mu.Unlock()
-			storeFsWerr(err)
+			fs.setSyncErr(err)
 			continue
 		}
 		// See if we can close FDs due to being idle.
 		if mb.mfd != nil && mb.sinceLastWriteActivity() > closeFDsIdle && mb.pendingWriteSizeLocked() == 0 {
 			if err := mb.dirtyCloseWithRemove(false); err != nil {
 				mb.mu.Unlock()
-				storeFsWerr(err)
+				fs.setSyncErr(err)
 				continue
 			}
 		}
@@ -8561,21 +8620,14 @@ func (fs *fileStore) syncBlocks() {
 		// Flush anything that may be pending.
 		if _, err := mb.flushPendingMsgsLocked(); err != nil {
 			mb.mu.Unlock()
-			storeFsWerr(err)
+			fs.setSyncErr(err)
 			continue
 		}
-		// Check if we need to sync.
-		needSync := mb.needSync
-		needKeySync := mb.needKeySync
-
-		// Reset. Because we let go of the lock, we could write new data to this mb which might or
-		// might not be synced later if we would've reset after letting go of the lock.
-		mb.needSync = false
-		mb.needKeySync = false
 		mb.mu.Unlock()
 
 		// Check if we should compact here.
-		// Need to hold fs lock in case we reference psim when loading in the mb and we may remove this block if truly empty.
+		// The fs lock is held until we have the block's, so that no writer is halfway through a change to
+		// the block. It is not held while we compact, which would stop all writes for as long as the disk takes.
 		if needsCompact {
 			// Load a delete map containing only interior deletes.
 			// This is used when compacting to know if tombstones are still relevant,
@@ -8591,29 +8643,27 @@ func (fs *fileStore) syncBlocks() {
 				fs.mu.RUnlock()
 				continue
 			}
+			fs.mu.RUnlock()
 			err := mb.compactWithFloor(firstSeq, fsDmap)
 			// If this compact removed all raw bytes due to tombstone cleanup, schedule to remove.
 			shouldRemove := mb.rbytes == 0
-			needSync = mb.needSync
+			needSync := mb.needSync
 			mb.mu.Unlock()
-			fs.mu.RUnlock()
 			if err != nil {
-				storeFsWerr(err)
+				fs.setSyncErr(err)
 				continue
 			}
 			needDirSync = needDirSync || needSync || shouldRemove
 
-			// Check if we should remove. This will not be common, so we will re-take fs write lock here vs changing
-			//  it above which we would prefer to be a readlock such that other lookups can occur while compacting this block.
+			// Check if we should remove. This will not be common, so we take the fs write lock here and not above.
 			if shouldRemove {
 				fs.mu.Lock()
 				mb.mu.Lock()
 				err = fs.removeMsgBlock(mb)
 				mb.mu.Unlock()
 				fs.mu.Unlock()
-				needSync = false
 				if err != nil {
-					storeFsWerr(err)
+					fs.setSyncErr(err)
 					continue
 				}
 			}
@@ -8621,25 +8671,15 @@ func (fs *fileStore) syncBlocks() {
 
 		// Check if we need to sync this block's key file and/or message file.
 		// Hold mb.mu so concurrent block removal cannot race with open file handles.
-		if needKeySync || needSync {
-			mb.mu.Lock()
-			var err error
-			if !mb.closed {
-				if needKeySync && mb.kfn != _EMPTY_ {
-					err = fs.syncFileAndDir(mb.kfn)
-				}
-				if err == nil && needSync {
-					err = mb.syncFile()
-					if err == nil {
-						mb.needSync = false
-					}
-				}
-			}
-			mb.mu.Unlock()
-			if err != nil {
-				storeFsWerr(err)
-				continue
-			}
+		mb.mu.Lock()
+		var err error
+		if !mb.closed {
+			err = mb.syncIfNeeded()
+		}
+		mb.mu.Unlock()
+		if err != nil {
+			fs.setSyncErr(err)
+			continue
 		}
 	}
 	if needDirSync && canFsyncDirectories {
@@ -8647,7 +8687,7 @@ func (fs *fileStore) syncBlocks() {
 		err := syncDir(filepath.Join(fs.fcfg.StoreDir, msgDir))
 		fs.dios.release()
 		if err != nil {
-			storeFsWerr(err)
+			fs.setSyncErr(err)
 		}
 	}
 
@@ -13203,13 +13243,15 @@ func (fs *fileStore) stop(delete, writeState bool) error {
 	cb, bytes := fs.scb, int64(fs.state.Bytes)
 	fs.mu.Unlock()
 
-	// Wait for any in-flight syncBlocks to finish now that we are marked
-	// closed. This ensures a Delete can't remove or rename directories from
-	// underneath a running sync. Any sync starting after this sees closed and
-	// returns immediately. Must not hold fs.mu here, syncBlocks acquires
-	// syncMu before fs.mu.
+	// Wait for any in-flight syncBlocks and syncChangedBlocks to finish now that
+	// we are marked closed. This ensures a Delete can't remove or rename directories
+	// from underneath a running sync. Any sync starting after this sees closed and
+	// returns immediately. Must not hold fs.mu here, both acquire their own lock
+	// before fs.mu.
+	fs.passMu.Lock()
+	fs.passMu.Unlock() //nolint:staticcheck // Only waiting for in-flight syncBlocks.
 	fs.syncMu.Lock()
-	fs.syncMu.Unlock() //nolint:staticcheck // Only waiting for in-flight syncBlocks.
+	fs.syncMu.Unlock() //nolint:staticcheck // Only waiting for in-flight syncChangedBlocks.
 
 	fs.cmu.Lock()
 	var _cfs [256]ConsumerStore
@@ -15212,22 +15254,21 @@ func writeAtomicallyWithTemp(dios *diskIOSemaphore, tmp, name string, data []byt
 	return nil
 }
 
+// syncFileAndDir syncs the named file, if there is one, and its directory.
 func (fs *fileStore) syncFileAndDir(name string) error {
 	fs.dios.acquire()
 	defer fs.dios.release()
 	f, err := os.OpenFile(name, os.O_RDWR, defaultFilePerms)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil
+	if err == nil {
+		if err = f.Sync(); err != nil {
+			// Close fd, but ignore its error since sync takes precedence.
+			_ = f.Close()
+			return err
 		}
-		return err
-	}
-	if err = f.Sync(); err != nil {
-		// Close fd, but ignore its error since sync takes precedence.
-		_ = f.Close()
-		return err
-	}
-	if err = f.Close(); err != nil {
+		if err = f.Close(); err != nil {
+			return err
+		}
+	} else if !os.IsNotExist(err) {
 		return err
 	}
 	if canFsyncDirectories {
