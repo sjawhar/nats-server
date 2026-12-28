@@ -10333,6 +10333,101 @@ func TestJetStreamClusterConsumerFilterUpdateDoesNotBlockAPIRequests(t *testing.
 	require_Equal(t, o.info().NumPending, 2)
 }
 
+// A stream that has caught up has each consumer count its pending messages again. With one of them busy that waits,
+// and neither a new consumer nor anything else that needs the stream waits behind it.
+func TestJetStreamClusterStreamCatchupDoesNotBlockNewConsumers(t *testing.T) {
+	c := createJetStreamClusterExplicit(t, "R3S", 3)
+	defer c.shutdown()
+	nc, js := jsClientConnect(t, c.randomServer())
+	defer nc.Close()
+
+	_, err := js.AddStream(&nats.StreamConfig{Name: "TEST", Subjects: []string{"foo"}, Replicas: 3})
+	require_NoError(t, err)
+	_, err = js.AddConsumer("TEST", &nats.ConsumerConfig{Durable: "C", AckPolicy: nats.AckExplicitPolicy})
+	require_NoError(t, err)
+	const stored = 10
+	for range stored {
+		_, err = js.Publish("foo", nil)
+		require_NoError(t, err)
+	}
+	checkFor(t, 5*time.Second, 50*time.Millisecond, func() error {
+		return checkState(t, c, globalAccountName, "TEST")
+	})
+
+	// Have a stream follower lead the consumer, and empty its stream.
+	s := c.randomNonStreamLeader(globalAccountName, "TEST")
+	c.stepDownConsumerLeader(nc, globalAccountName, "TEST", "C", s)
+	mset, err := s.globalAccount().lookupStream("TEST")
+	require_NoError(t, err)
+	o := mset.lookupConsumer("C")
+	require_NotNil(t, o)
+	snap, err := DecodeStreamState(mset.stateSnapshot())
+	require_NoError(t, err)
+	_, _, applied := mset.raftNode().Progress()
+	require_NoError(t, mset.store.Truncate(0))
+
+	o.mu.Lock()
+	unlock := sync.OnceFunc(o.mu.Unlock)
+	defer unlock()
+	caughtUp := make(chan error, 1)
+	go func() { caughtUp <- mset.processSnapshot(snap, applied) }()
+	checkFor(t, 10*time.Second, time.Millisecond, func() error {
+		var state StreamState
+		mset.store.FastState(&state)
+		if state.LastSeq != stored {
+			return fmt.Errorf("the stream has caught up to %d of %d", state.LastSeq, stored)
+		}
+		return nil
+	})
+	// Give the recount time to take the stream's lock, if it does.
+	_ = checkForErr(500*time.Millisecond, time.Millisecond, func() error {
+		if mset.mu.TryLock() {
+			mset.mu.Unlock()
+			return errors.New("the stream's lock is free")
+		}
+		return nil
+	})
+
+	added := make(chan error, 1)
+	go func() {
+		_, err := js.AddConsumer("TEST", &nats.ConsumerConfig{Durable: "OTHER", AckPolicy: nats.AckExplicitPolicy})
+		added <- err
+	}()
+	if err = checkForErr(2*time.Second, 10*time.Millisecond, func() error {
+		if mset.lookupConsumer("OTHER") == nil {
+			return errors.New("the consumer is not there")
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("a new consumer waited for another one: %v", err)
+	}
+	require_NoError(t, require_ChanRead(t, added, 5*time.Second))
+	// The other servers store a message meanwhile.
+	_, err = js.Publish("foo", nil)
+	require_NoError(t, err)
+	unlock()
+	require_NoError(t, require_ChanRead(t, caughtUp, 5*time.Second))
+
+	// The messages of the catch-up and the one after it are pending, each once.
+	checkFor(t, 5*time.Second, 10*time.Millisecond, func() error {
+		if np := o.info().NumPending; np != stored+1 {
+			return fmt.Errorf("%d messages are pending, want %d", np, stored+1)
+		}
+		return nil
+	})
+	sub, err := js.PullSubscribe(_EMPTY_, "C", nats.Bind("TEST", "C"))
+	require_NoError(t, err)
+	msgs, err := sub.Fetch(stored+1, nats.MaxWait(5*time.Second))
+	require_NoError(t, err)
+	require_Len(t, len(msgs), stored+1)
+	for i, msg := range msgs {
+		meta, err := msg.Metadata()
+		require_NoError(t, err)
+		require_Equal(t, meta.Sequence.Stream, uint64(i+1))
+		require_Equal(t, meta.NumPending, uint64(stored-i))
+	}
+}
+
 func TestJetStreamClusterDurableStreamMirror(t *testing.T) {
 	test := func(t *testing.T, replicas int, retention RetentionPolicy) {
 		var s *Server
