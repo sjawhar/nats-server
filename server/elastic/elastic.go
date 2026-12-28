@@ -58,3 +58,12 @@ func (e *Pointer[T]) Value() *T {
 	}
 	return e.weak.Value()
 }
+
+// Strong returns the pointer when it is held strongly, and nil when it is held only weakly, without
+// taking a weakly held one back: that can wait for a garbage collection's mark phase to end.
+func (e *Pointer[T]) Strong() *T {
+	if e == nil {
+		return nil
+	}
+	return e.strong
+}
