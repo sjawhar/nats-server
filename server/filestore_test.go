@@ -8150,6 +8150,18 @@ func TestFileStoreNumPendingDoesNotHoldStoreLockWhileLoadingBlocks(t *testing.T)
 	}
 }
 
+// waitForBlockWaiter waits until something waits for the write lock of a block that the test holds for reading.
+func waitForBlockWaiter(t *testing.T, mb *msgBlock) {
+	t.Helper()
+	checkFor(t, 5*time.Second, time.Millisecond, func() error {
+		if mb.mu.TryRLock() {
+			mb.mu.RUnlock()
+			return errors.New("nothing waits for the block")
+		}
+		return nil
+	})
+}
+
 // numPendingStall is a count of the pending messages on "foo.x", the odd sequences of 1 to 200 in blocks of seven. It
 // has counted one block, and waits for a later one until the test calls release. The first 16 messages are two hours
 // old.
@@ -8157,9 +8169,11 @@ type numPendingStall struct {
 	fs      *fileStore
 	sseq    uint64
 	counted *msgBlock
-	next    *msgBlock // The block after the one that the count waits for.
+	held    *msgBlock // The block that the count waits for.
+	next    *msgBlock // The block after that one.
 	last    *msgBlock // The last block that the count reads.
 	release func()
+	done    func() bool
 	result  func() (total, validThrough uint64)
 }
 
@@ -8233,7 +8247,8 @@ func forEachNumPendingStall(t *testing.T, sseqs []uint64, test func(t *testing.T
 						}
 						return nil
 					})
-					test(t, numPendingStall{fs, sseq, counted, blks[held.index-blks[0].index+1], last, release, func() (uint64, uint64) {
+					counting := func() bool { return len(done) > 0 }
+					test(t, numPendingStall{fs, sseq, counted, held, blks[held.index-blks[0].index+1], last, release, counting, func() (uint64, uint64) {
 						r := require_ChanRead(t, done, 5*time.Second)
 						require_NoError(t, r.err)
 						return r.total, r.validThrough
@@ -8279,30 +8294,8 @@ func TestFileStoreNumPendingIsExactWhenBlocksChangeMeanwhile(t *testing.T) {
 			c.release()
 		}},
 		{"stored", func(t *testing.T, c numPendingStall) {
-			// Stored when every block is counted, and the count waits for the store's lock. It passes through that lock
-			// before each block, so take the lock when the count is at its last block.
-			c.last.mu.RLock()
-			unlock := sync.OnceFunc(c.last.mu.RUnlock)
+			unlock := c.lockStoreWhenAllCounted(t)
 			defer unlock()
-			c.release()
-			checkFor(t, 5*time.Second, time.Millisecond, func() error {
-				if c.last.mu.TryRLock() {
-					c.last.mu.RUnlock()
-					return errors.New("the count has not reached its last block")
-				}
-				return nil
-			})
-			c.fs.mu.Lock()
-			defer c.fs.mu.Unlock()
-			unlock()
-			checkFor(t, 5*time.Second, time.Millisecond, func() error {
-				c.last.mu.RLock()
-				defer c.last.mu.RUnlock()
-				if c.last.fss == nil {
-					return errors.New("the count has not read its last block")
-				}
-				return nil
-			})
 			for seq := uint64(201); seq <= 210; seq++ {
 				require_NoError(t, c.fs.storeRawMsg("foo.x", nil, []byte("new"), seq, time.Now().UnixNano(), 0, false))
 			}
@@ -8365,7 +8358,22 @@ func TestFileStoreNumPendingFromTheMiddleReadsOneHalf(t *testing.T) {
 		c.fs.mu.RUnlock()
 		require_True(t, middle > len(below))
 
+		other := below[len(below)-1]
+		other.mu.RLock()
+		releaseOther := sync.OnceFunc(other.mu.RUnlock)
+		defer releaseOther()
 		c.release()
+		checkFor(t, 5*time.Second, time.Millisecond, func() error {
+			if other.mu.TryRLock() {
+				other.mu.RUnlock()
+				if !c.done() {
+					return errors.New("the count is not done, and does not wait for the other half")
+				}
+			}
+			return nil
+		})
+		c.requireStoreLock(t, "a block of the other half")
+		releaseOther()
 		total, _ := c.result()
 		require_Equal(t, total, 50)
 		require_Equal(t, loads(), before)
@@ -8379,10 +8387,11 @@ func TestFileStoreNumPendingLetsAWriterPassBetweenBlocks(t *testing.T) {
 		c.fs.mu.RLock()
 		unlock := sync.OnceFunc(c.fs.mu.RUnlock)
 		defer unlock()
+		locked := make(chan struct{})
 		go func() {
 			c.fs.mu.Lock()
-			//lint:ignore SA2001 only that it waits counts
-			c.fs.mu.Unlock()
+			c.fs.mu.Unlock() //nolint:staticcheck // Only the wait counts.
+			close(locked)
 		}()
 		checkFor(t, 5*time.Second, time.Millisecond, func() error {
 			if c.fs.mu.TryRLock() {
@@ -8391,18 +8400,43 @@ func TestFileStoreNumPendingLetsAWriterPassBetweenBlocks(t *testing.T) {
 			}
 			return nil
 		})
-		c.next.mu.RLock()
-		loads := c.next.cloads
-		c.next.mu.RUnlock()
 
+		// The count reads the block that it waited for, and the disk is slow from the next one on.
+		c.next.mu.RLock()
+		releaseNext := sync.OnceFunc(c.next.mu.RUnlock)
+		defer releaseNext()
 		c.release()
-		time.Sleep(100 * time.Millisecond)
-		c.next.mu.RLock()
-		read := c.next.cloads - loads
-		c.next.mu.RUnlock()
-		require_Equal(t, read, 0)
+		checkFor(t, 5*time.Second, time.Millisecond, func() error {
+			c.held.mu.RLock()
+			defer c.held.mu.RUnlock()
+			if c.held.fss == nil {
+				return errors.New("the count has not read its block")
+			}
+			return nil
+		})
+		free := c.takeDisk()
+		defer free()
+		releaseNext()
+		// Give the count time to read the next block, if it does.
+		_ = checkForErr(500*time.Millisecond, time.Millisecond, func() error {
+			if c.fs.dios.waiters.Load() == 0 {
+				return errors.New("the count does not wait for the disk")
+			}
+			return nil
+		})
 
-		unlock()
+		// The holder of the store's lock comes to that block.
+		go func() {
+			c.next.mu.RLock()
+			c.next.mu.RUnlock() //nolint:staticcheck // Only the wait counts.
+			unlock()
+		}()
+		select {
+		case <-locked:
+		case <-time.After(2 * time.Second):
+			t.Fatal("a writer waited for the store's lock, whose holder waits for a block that the count reads")
+		}
+		free()
 		total, _ := c.result()
 		require_Equal(t, total, (200-c.sseq+1)/2)
 	})
@@ -20825,4 +20859,83 @@ func TestFileStoreLoadLastSeqKVCreateAfterTruncate(t *testing.T) {
 	entry, err := kv.Get("k1")
 	require_NoError(t, err)
 	require_Equal(t, string(entry.Value()), "v2")
+}
+
+// lockStoreWhenAllCounted takes the store's lock when the count has counted every block and waits for that lock. The
+// count passes through the lock before each block, so take it when the count is at its last block.
+func (c numPendingStall) lockStoreWhenAllCounted(t *testing.T) (unlock func()) {
+	t.Helper()
+	c.last.mu.RLock()
+	releaseLast := sync.OnceFunc(c.last.mu.RUnlock)
+	defer releaseLast()
+	c.release()
+	waitForBlockWaiter(t, c.last)
+	c.fs.mu.Lock()
+	unlock = sync.OnceFunc(c.fs.mu.Unlock)
+	t.Cleanup(unlock)
+	releaseLast()
+	checkFor(t, 5*time.Second, time.Millisecond, func() error {
+		c.last.mu.RLock()
+		defer c.last.mu.RUnlock()
+		if c.last.fss == nil {
+			return errors.New("the count has not read its last block")
+		}
+		return nil
+	})
+	return unlock
+}
+
+// takeDisk lets the store read nothing from the disk until the test calls release.
+func (c numPendingStall) takeDisk() (release func()) {
+	n := c.fs.dios.cap()
+	for range n {
+		c.fs.dios.acquire()
+	}
+	return sync.OnceFunc(func() {
+		for range n {
+			c.fs.dios.release()
+		}
+	})
+}
+
+// requireStoreLock fails when the count is not done, and a writer of the store waits for the lock that it holds.
+func (c numPendingStall) requireStoreLock(t *testing.T, held string) {
+	t.Helper()
+	locked := make(chan struct{})
+	go func() {
+		c.fs.mu.Lock()
+		c.fs.mu.Unlock() //nolint:staticcheck // Only the wait counts.
+		close(locked)
+	}()
+	select {
+	case <-locked:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("a writer waited for the store's lock, which the count holds while it waits for %s", held)
+	}
+}
+
+// A block's per-subject state can expire once it is counted. The count that holds the store's lock does not read it in
+// again, so no writer of the store waits for the disk.
+func TestFileStoreNumPendingWaitsForNoDiskWithStoreLock(t *testing.T) {
+	// The first message of a block, since the count reads the messages of a block that it starts inside.
+	forEachNumPendingStall(t, []uint64{148}, func(t *testing.T, c numPendingStall) {
+		unlock := c.lockStoreWhenAllCounted(t)
+		defer unlock()
+		c.counted.mu.Lock()
+		c.counted.fss = nil
+		c.counted.clearCacheAndOffset()
+		c.counted.mu.Unlock()
+		free := c.takeDisk()
+		defer free()
+		unlock()
+		checkFor(t, 5*time.Second, time.Millisecond, func() error {
+			if !c.done() && c.fs.dios.waiters.Load() == 0 {
+				return errors.New("the count is not done, and does not wait for the disk")
+			}
+			return nil
+		})
+		c.requireStoreLock(t, "the disk")
+		total, _ := c.result()
+		require_Equal(t, total, 26)
+	})
 }
