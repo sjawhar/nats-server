@@ -4456,15 +4456,42 @@ func (fs *fileStore) multiLastSeqsByLastBlockLocked(subs map[string]*psi, seqs *
 	return nil
 }
 
-// warmPerSubjectInfo reads in the per-subject state of each block that does not have it, holding
-// only the block's lock, as a count of pending messages would under the store's read lock. A count
-// that reads the blocks first holds the store's lock only to count, so a writer of the store, such
-// as a new stream leader's ResetState, waits for at most one block's read, not for all of them.
-// A block that loses its state again before the count is read in by the count, as before. A cache
-// held only weakly is taken back holding no lock: a revival can wait for a garbage collection's mark
-// phase to end, and a count holding the store's lock may wait for the block's lock.
+// blockVersion tells one state of a block's messages from every other: a removal lowers their number, and what is
+// stored changes the last one, by its timestamp when a truncated block grows back to the same sequence.
+type blockVersion struct {
+	msgs, lseq uint64
+	lts        int64
+}
+
+// Lock should be held.
+func (mb *msgBlock) version() blockVersion {
+	return blockVersion{mb.msgs, atomic.LoadUint64(&mb.last.seq), mb.last.ts}
+}
+
+// blockCount is how many messages of a block match a filter, and the version of the block that was counted.
+type blockCount struct {
+	blockVersion
+	matches uint64
+}
+
+type blockCounts map[*msgBlock]blockCount
+
+// matches returns the count of a block that has not changed since.
+// Block's lock should be held.
+func (c blockCounts) matches(mb *msgBlock) (uint64, bool) {
+	n, ok := c[mb]
+	return n.matches, ok && n.blockVersion == mb.version()
+}
+
+// countBlocks counts the matching messages of each block, holding only the block's lock. A count of pending messages
+// that counts its blocks first holds the store's lock only to add them up, and to count again those that changed
+// meanwhile, so a writer of the store waits for at most one block's read, not for all of them.
+// The per-subject state that is read in here stays for a while, for that and for the next count. A cache held only
+// weakly is taken back holding no lock: a revival can wait for a garbage collection's mark phase to end, and a count
+// holding the store's lock may wait for the block's lock.
 // Lock should not be held.
-func warmPerSubjectInfo(blks []*msgBlock) {
+func countBlocks(blks []*msgBlock, matching func(fss *stree.SubjectTree[SimpleState]) uint64) blockCounts {
+	counts := make(blockCounts, len(blks))
 	for _, mb := range blks {
 		mb.mu.Lock()
 		need, ptr := !mb.closed && mb.fssNotLoaded() && mb.cache == nil, mb.ecache
@@ -4478,12 +4505,14 @@ func warmPerSubjectInfo(blks []*msgBlock) {
 			mb.cache = revived
 		}
 		hc := mb.hideWeakCache()
-		if !mb.closed && mb.fssNotLoaded() {
-			loaded := mb.cacheAlreadyLoaded()
-			// An error is the count's to report, when it reads the block in again.
-			_ = mb.ensurePerSubjectInfoLoaded()
-			// As the count does, keep the per-subject state only of a block it read in.
-			if !loaded {
+		if !mb.closed {
+			// Keep only the per-subject state of a block that is read in here.
+			shouldExpire := mb.fssNotLoaded() && !mb.cacheAlreadyLoaded()
+			// An error is for the count that holds the store's lock to report, when it reads the block in again.
+			if err := mb.ensurePerSubjectInfoLoaded(); err == nil {
+				counts[mb] = blockCount{mb.version(), matching(mb.fss)}
+			}
+			if shouldExpire {
 				mb.tryForceExpireCacheLocked()
 			} else {
 				mb.finishedWithCache()
@@ -4492,6 +4521,7 @@ func warmPerSubjectInfo(blks []*msgBlock) {
 		mb.restoreWeakCache(hc)
 		mb.mu.Unlock()
 	}
+	return counts
 }
 
 // numPendingBlocksBefore returns the blocks up to the count's first block (seqStart) whose
@@ -4600,8 +4630,10 @@ func (fs *fileStore) numPendingMultiBlocks(sseq uint64, sl *gsl.SimpleSublist, l
 // NumPending will return the number of pending messages matching the filter subject starting at sequence.
 // Optimized for stream num pending calculations for consumers.
 func (fs *fileStore) NumPending(sseq uint64, filter string, lastPerSubject bool) (total, validThrough uint64, err error) {
-	// Read in the per-subject state the count needs before it takes the store's lock.
-	warmPerSubjectInfo(fs.numPendingBlocks(sseq, filter, lastPerSubject))
+	counts := countBlocks(fs.numPendingBlocks(sseq, filter, lastPerSubject), func(fss *stree.SubjectTree[SimpleState]) (n uint64) {
+		fss.Match(stringToBytes(filter), func(_ []byte, ss *SimpleState) { n += ss.Msgs })
+		return n
+	})
 
 	fs.mu.RLock()
 	defer fs.mu.RUnlock()
@@ -4812,6 +4844,11 @@ func (fs *fileStore) NumPending(sseq uint64, filter string, lastPerSubject bool)
 				mb.mu.Unlock()
 				continue
 			}
+			if n, ok := counts.matches(mb); ok && sseq <= atomic.LoadUint64(&mb.first.seq) {
+				total += n
+				mb.mu.Unlock()
+				continue
+			}
 			hc := mb.hideWeakCache()
 			shouldExpire := mb.fssNotLoaded()
 			n, _, _, err := mb.filteredPendingLocked(filter, wc, sseq)
@@ -4874,6 +4911,8 @@ func (fs *fileStore) NumPending(sseq uint64, filter string, lastPerSubject bool)
 		if sseq > atomic.LoadUint64(&mb.last.seq) {
 			if isAll {
 				adjust += mb.msgs
+			} else if n, ok := counts.matches(mb); ok {
+				adjust += n
 			} else {
 				// We need to adjust for all matches in this block.
 				// Make sure we have fss loaded. This loads whole block now.
@@ -4955,8 +4994,13 @@ func (fs *fileStore) NumPending(sseq uint64, filter string, lastPerSubject bool)
 // Optimized for stream num pending calculations for consumers with lots of filtered subjects.
 // Subjects should not overlap, this property is held when doing multi-filtered consumers.
 func (fs *fileStore) NumPendingMulti(sseq uint64, sl *gsl.SimpleSublist, lastPerSubject bool) (total, validThrough uint64, err error) {
-	// Read in the per-subject state the count needs before it takes the store's lock.
-	warmPerSubjectInfo(fs.numPendingMultiBlocks(sseq, sl, lastPerSubject))
+	counts := countBlocks(fs.numPendingMultiBlocks(sseq, sl, lastPerSubject), func(fss *stree.SubjectTree[SimpleState]) (n uint64) {
+		stree.IntersectGSL(fss, sl, func(_ []byte, ss *SimpleState) bool {
+			n += ss.Msgs
+			return true
+		})
+		return n
+	})
 
 	fs.mu.RLock()
 	defer fs.mu.RUnlock()
@@ -5165,6 +5209,11 @@ func (fs *fileStore) NumPendingMulti(sseq uint64, sl *gsl.SimpleSublist, lastPer
 				mb.mu.Unlock()
 				continue
 			}
+			if n, ok := counts.matches(mb); ok && sseq <= atomic.LoadUint64(&mb.first.seq) {
+				total += n
+				mb.mu.Unlock()
+				continue
+			}
 			hc := mb.hideWeakCache()
 			// If we are here we need to at least scan the subject fss.
 			// Make sure we have fss loaded.
@@ -5289,6 +5338,8 @@ func (fs *fileStore) NumPendingMulti(sseq uint64, sl *gsl.SimpleSublist, lastPer
 		if sseq > atomic.LoadUint64(&mb.last.seq) {
 			if isAll {
 				adjust += mb.msgs
+			} else if n, ok := counts.matches(mb); ok {
+				adjust += n
 			} else {
 				// We need to adjust for all matches in this block.
 				// Make sure we have fss loaded. This loads whole block now.
