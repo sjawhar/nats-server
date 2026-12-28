@@ -11028,22 +11028,42 @@ func TestJetStreamConsumerRecountAfterBlockRemovalDoesNotBlockWriters(t *testing
 	nc, js := jsClientConnect(t, s)
 	defer nc.Close()
 
-	mset, blks := addStreamInBlocks(t, s)
+	mset, _ := addStreamInBlocks(t, s)
 	all, err := mset.addConsumer(&ConsumerConfig{Durable: "ALL", FilterSubject: "foo", AckPolicy: AckExplicit})
 	require_NoError(t, err)
 	require_Equal(t, all.info().NumPending, 16)
-	added, release := addStalledConsumer(t, mset, blks[6], 16)
-	defer release()
+	far, err := mset.addConsumer(&ConsumerConfig{
+		Durable:       "FAR",
+		FilterSubject: "foo",
+		DeliverPolicy: DeliverByStartSequence,
+		OptStartSeq:   16,
+		AckPolicy:     AckExplicit,
+	})
+	require_NoError(t, err)
+	require_Equal(t, far.info().NumPending, 6)
+
+	// FAR counts or searches, so it holds its lock. No block is held for that: before the recount, Compact writes the
+	// store's full state, which waits for each block with the store's lock held.
+	far.mu.Lock()
+	unlock := sync.OnceFunc(far.mu.Unlock)
+	defer unlock()
 	compacted := make(chan error, 1)
 	go func() {
 		_, err := mset.store.Compact(4)
 		compacted <- err
 	}()
+	// The recount comes to FAR last.
+	checkFor(t, 5*time.Second, time.Millisecond, func() error {
+		if np := all.info().NumPending; np != 14 {
+			return fmt.Errorf("%d messages are pending, want 14", np)
+		}
+		return nil
+	})
 	requireWriteBesideNewConsumer(t, mset, js)
-	release()
+	unlock()
 
 	require_NoError(t, require_ChanRead(t, compacted, 5*time.Second))
-	require_Equal(t, require_ChanRead(t, added, 5*time.Second).info().NumPending, 6)
+	require_Equal(t, far.info().NumPending, 6)
 	require_Equal(t, all.info().NumPending, 14)
 }
 
