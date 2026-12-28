@@ -8089,6 +8089,182 @@ func TestFileStoreNumPendingDoesNotHoldStoreLockWhileLoadingBlocks(t *testing.T)
 	}
 }
 
+// numPendingStall is a count of the pending messages on "foo.x", the odd sequences of 1 to 200 in blocks of seven. It
+// has counted one block, and waits for a later one until the test calls release. The first 16 messages are two hours
+// old.
+type numPendingStall struct {
+	fs      *fileStore
+	sseq    uint64
+	counted *msgBlock
+	last    *msgBlock // The last block that the count reads.
+	release func()
+	result  func() (total, validThrough uint64)
+}
+
+// forEachNumPendingStall runs a test for each form of count.
+func forEachNumPendingStall(t *testing.T, test func(t *testing.T, c numPendingStall)) {
+	for _, sseq := range []uint64{60, 150} {
+		for _, filter := range []string{"foo.x", "foo.*"} {
+			for _, multi := range []bool{false, true} {
+				t.Run(fmt.Sprintf("from=%d/filter=%s/multi=%v", sseq, filter, multi), func(t *testing.T) {
+					fs, err := newFileStore(
+						FileStoreConfig{StoreDir: t.TempDir(), BlockSize: 1024},
+						StreamConfig{Name: "TEST", Subjects: []string{"foo.x", "bar.x"}, Storage: FileStorage})
+					require_NoError(t, err)
+					t.Cleanup(func() { fs.Stop() })
+					msg, now := bytes.Repeat([]byte("A"), 100), time.Now()
+					for seq := uint64(1); seq <= 200; seq++ {
+						subj, ts := "bar.x", now
+						if seq%2 == 1 {
+							subj = "foo.x"
+						}
+						if seq <= 16 {
+							ts = now.Add(-2 * time.Hour)
+						}
+						require_NoError(t, fs.StoreRawMsg(subj, nil, msg, seq, ts.UnixNano(), 0, false))
+					}
+					require_NoError(t, fs.FlushAllPending())
+					fs.mu.RLock()
+					blks := slices.Clone(fs.blks)
+					seqStart, _ := fs.selectMsgBlockWithIndex(sseq)
+					fs.mu.RUnlock()
+					for _, mb := range blks {
+						mb.mu.Lock()
+						mb.fss = nil
+						mb.clearCacheAndOffset()
+						mb.mu.Unlock()
+					}
+					// The count reads the blocks after the starting one, or the blocks below it.
+					counted, held, last := blks[2], blks[4], blks[seqStart-1]
+					if seqStart >= len(blks)/2 {
+						counted, held, last = blks[seqStart+1], blks[seqStart+3], blks[len(blks)-1]
+					}
+					require_True(t, held.index < last.index)
+					counted.mu.RLock()
+					loads := counted.cloads
+					counted.mu.RUnlock()
+
+					sl := gsl.NewSublist[struct{}]()
+					require_NoError(t, sl.Insert(filter, struct{}{}))
+					held.mu.Lock()
+					release := sync.OnceFunc(held.mu.Unlock)
+					t.Cleanup(release)
+					type result struct {
+						total, validThrough uint64
+						err                 error
+					}
+					done := make(chan result, 1)
+					go func() {
+						var r result
+						if multi {
+							r.total, r.validThrough, r.err = fs.NumPendingMulti(sseq, sl, false)
+						} else {
+							r.total, r.validThrough, r.err = fs.NumPending(sseq, filter, false)
+						}
+						done <- r
+					}()
+					checkFor(t, 5*time.Second, time.Millisecond, func() error {
+						counted.mu.RLock()
+						defer counted.mu.RUnlock()
+						if counted.cloads == loads {
+							return errors.New("the count has not read the block before the held one")
+						}
+						return nil
+					})
+					test(t, numPendingStall{fs, sseq, counted, last, release, func() (uint64, uint64) {
+						r := require_ChanRead(t, done, 5*time.Second)
+						require_NoError(t, r.err)
+						return r.total, r.validThrough
+					}})
+				})
+			}
+		}
+	}
+}
+
+// A count adds up what it found in each block. It does not go over the blocks once more when it holds the store's
+// lock, which takes long with many filters, and longer when their per-subject state has expired since.
+func TestFileStoreNumPendingCountsEachBlockOnce(t *testing.T) {
+	forEachNumPendingStall(t, func(t *testing.T, c numPendingStall) {
+		c.counted.mu.Lock()
+		c.counted.fss = nil
+		c.counted.clearCacheAndOffset()
+		loads := c.counted.cloads
+		c.counted.mu.Unlock()
+
+		c.release()
+		total, _ := c.result()
+		require_Equal(t, total, (200-c.sseq+1)/2)
+		c.counted.mu.RLock()
+		defer c.counted.mu.RUnlock()
+		require_Equal(t, c.counted.cloads, loads)
+	})
+}
+
+// Whatever is stored, removed or expired while a count reads its blocks, the answer is the number of pending messages
+// at the one moment that the count names.
+func TestFileStoreNumPendingIsExactWhenBlocksChangeMeanwhile(t *testing.T) {
+	for _, change := range []struct {
+		name  string
+		apply func(t *testing.T, c numPendingStall)
+	}{
+		{"removed", func(t *testing.T, c numPendingStall) {
+			seq := atomic.LoadUint64(&c.counted.last.seq)
+			require_Equal(t, seq%2, 1)
+			removed, err := c.fs.RemoveMsg(seq)
+			require_NoError(t, err)
+			require_True(t, removed)
+			c.release()
+		}},
+		{"stored", func(t *testing.T, c numPendingStall) {
+			// Stored when every block is counted, and the count waits for the store's lock.
+			c.fs.mu.Lock()
+			defer c.fs.mu.Unlock()
+			c.release()
+			checkFor(t, 5*time.Second, time.Millisecond, func() error {
+				c.last.mu.RLock()
+				defer c.last.mu.RUnlock()
+				if c.last.fss == nil {
+					return errors.New("the count has not read its last block")
+				}
+				return nil
+			})
+			for seq := uint64(201); seq <= 210; seq++ {
+				require_NoError(t, c.fs.storeRawMsg("foo.x", nil, []byte("new"), seq, time.Now().UnixNano(), 0, false))
+			}
+		}},
+		{"expired", func(t *testing.T, c numPendingStall) {
+			c.fs.mu.Lock()
+			c.fs.cfg.MaxAge = time.Hour
+			c.fs.mu.Unlock()
+			c.fs.expireMsgs()
+			var state StreamState
+			c.fs.FastState(&state)
+			require_Equal(t, state.FirstSeq, 17)
+			c.release()
+		}},
+	} {
+		t.Run(change.name, func(t *testing.T) {
+			forEachNumPendingStall(t, func(t *testing.T, c numPendingStall) {
+				change.apply(t, c)
+				total, validThrough := c.result()
+
+				var state StreamState
+				c.fs.FastState(&state)
+				require_Equal(t, validThrough, state.LastSeq)
+				var want uint64
+				var smv StoreMsg
+				for seq := max(c.sseq, state.FirstSeq); seq <= state.LastSeq; seq++ {
+					if sm, err := c.fs.LoadMsg(seq, &smv); err == nil && sm.subj == "foo.x" {
+						want++
+					}
+				}
+				require_Equal(t, total, want)
+			})
+		})
+	}
+}
+
 // Since 2.10 we no longer have fss, and the approach for calculating NumPending would branch
 // based on the old fss metadata being present. This meant that calculating NumPending in >= 2.10.x
 // would load all blocks to complete. This test makes sure we do not do that anymore.
