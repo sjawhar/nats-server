@@ -17214,6 +17214,298 @@ func TestFileStoreLoadNextMsgWithConcurrentBlockRemoval(t *testing.T) {
 	}
 }
 
+// forEachLoadNextMsg runs a test for the search by one filter and for the search by several.
+func forEachLoadNextMsg(t *testing.T, fn func(t *testing.T, load func(fs *fileStore, start uint64) (*StoreMsg, uint64, error))) {
+	t.Run("Single", func(t *testing.T) {
+		fn(t, func(fs *fileStore, start uint64) (*StoreMsg, uint64, error) {
+			return fs.LoadNextMsg("bar", false, start, nil)
+		})
+	})
+	t.Run("Multi", func(t *testing.T) {
+		sl := gsl.NewSublist[struct{}]()
+		require_NoError(t, sl.Insert("bar", struct{}{}))
+		require_NoError(t, sl.Insert("baz", struct{}{}))
+		fn(t, func(fs *fileStore, start uint64) (*StoreMsg, uint64, error) {
+			return fs.LoadNextMsgMulti(sl, start, nil)
+		})
+	})
+}
+
+// newBlocksOf makes a store with a block for each list of subjects, and an empty last block.
+func newBlocksOf(t *testing.T, blocks ...[]string) *fileStore {
+	t.Helper()
+	fs, err := newFileStore(
+		FileStoreConfig{StoreDir: t.TempDir()},
+		StreamConfig{Name: "zzz", Subjects: []string{">"}, Storage: FileStorage})
+	require_NoError(t, err)
+	t.Cleanup(func() { fs.Stop() })
+	for _, subjs := range blocks {
+		for _, subj := range subjs {
+			_, _, err = fs.StoreMsg(subj, nil, nil, 0)
+			require_NoError(t, err)
+		}
+		fs.mu.Lock()
+		_, err = fs.newMsgBlockForWrite()
+		fs.mu.Unlock()
+		require_NoError(t, err)
+	}
+	return fs
+}
+
+// A search scans the last block without the store's lock. A message stored in that block right after must be
+// found, also when so many blocks follow by the time the search looks whether it can skip ahead that the
+// scanned block looks like an old one without a match.
+func TestFileStoreLoadNextMsgFindsMessageStoredInScannedBlock(t *testing.T) {
+	for _, more := range []int{0, 3} {
+		t.Run(fmt.Sprintf("NewBlocks=%d", more), func(t *testing.T) {
+			forEachLoadNextMsg(t, func(t *testing.T, load func(fs *fileStore, start uint64) (*StoreMsg, uint64, error)) {
+				fs, err := newFileStore(
+					FileStoreConfig{StoreDir: t.TempDir()},
+					StreamConfig{Name: "zzz", Subjects: []string{">"}, Storage: FileStorage})
+				require_NoError(t, err)
+				defer fs.Stop()
+				for range 3 {
+					_, _, err = fs.StoreMsg("foo", nil, nil, 0)
+					require_NoError(t, err)
+				}
+				require_NoError(t, fs.FlushAllPending())
+				fs.mu.RLock()
+				mb := fs.lmb
+				fs.mu.RUnlock()
+
+				// The search has chosen the block and waits for it.
+				mb.mu.Lock()
+				mb.lsts = 0
+				mb.mu.Unlock()
+				mb.mu.RLock()
+				type result struct {
+					sm   *StoreMsg
+					skip uint64
+					err  error
+				}
+				loaded := make(chan result, 1)
+				go func() {
+					sm, skip, err := load(fs, 2)
+					loaded <- result{sm, skip, err}
+				}()
+				waitForBlockWaiter(t, mb)
+
+				// It scans the block, and then waits for the store's lock.
+				fs.mu.Lock()
+				unlock := sync.OnceFunc(fs.mu.Unlock)
+				defer unlock()
+				mb.mu.RUnlock()
+				checkFor(t, 5*time.Second, time.Millisecond, func() error {
+					mb.mu.RLock()
+					defer mb.mu.RUnlock()
+					if mb.lsts == 0 {
+						return errors.New("the block is not scanned")
+					}
+					return nil
+				})
+				seq := fs.state.LastSeq + 1
+				require_NoError(t, fs.storeRawMsg("bar", nil, nil, seq, time.Now().UnixNano(), 0, false))
+				for range more {
+					_, err = fs.newMsgBlockForWrite()
+					require_NoError(t, err)
+				}
+				unlock()
+
+				r := require_ChanRead(t, loaded, 5*time.Second)
+				if r.err != nil {
+					t.Fatalf("the search answered %v up to sequence %d, and message %d was stored", r.err, r.skip, seq)
+				}
+				require_Equal(t, r.sm.seq, seq)
+			})
+		})
+	}
+}
+
+// Stopping a store closes its blocks before it marks the store closed. A search in between must not answer that
+// a message which is still stored isn't there.
+func TestFileStoreLoadNextMsgWhileStoreCloses(t *testing.T) {
+	forEachLoadNextMsg(t, func(t *testing.T, load func(fs *fileStore, start uint64) (*StoreMsg, uint64, error)) {
+		fs := newBlocksOf(t, []string{"foo", "bar"}, []string{"foo"}, []string{"foo"}, []string{"foo"})
+		fs.mu.Lock()
+		fs.closing = true
+		fs.closeAllMsgBlocks(false)
+		fs.mu.Unlock()
+		defer func() {
+			fs.mu.Lock()
+			fs.closing = false
+			fs.mu.Unlock()
+		}()
+		_, _, err := load(fs, 2)
+		require_Error(t, err, ErrStoreClosed)
+	})
+}
+
+// A search from the stream's start whose subject has lost its first messages has to look for the first one left
+// block by block. A write does not wait for that, and the subject's first block is known after it.
+func TestFileStoreLoadNextMsgFromStartDoesNotBlockWriters(t *testing.T) {
+	forEachLoadNextMsg(t, func(t *testing.T, load func(fs *fileStore, start uint64) (*StoreMsg, uint64, error)) {
+		fs := newBlocksOf(t, []string{"foo", "bar"}, []string{"foo"}, []string{"foo"}, []string{"foo"}, []string{"bar"})
+		removed, err := fs.RemoveMsg(2)
+		require_NoError(t, err)
+		require_True(t, removed)
+
+		fs.mu.RLock()
+		mb := fs.blks[2]
+		fs.mu.RUnlock()
+		mb.mu.RLock()
+		release := sync.OnceFunc(mb.mu.RUnlock)
+		defer release()
+		type result struct {
+			sm  *StoreMsg
+			err error
+		}
+		loaded := make(chan result, 1)
+		go func() {
+			sm, _, err := load(fs, 0)
+			loaded <- result{sm, err}
+		}()
+		waitForBlockWaiter(t, mb)
+
+		stored := make(chan error, 1)
+		go func() {
+			_, _, err := fs.StoreMsg("foo", nil, nil, 0)
+			stored <- err
+		}()
+		select {
+		case err := <-stored:
+			require_NoError(t, err)
+		case <-time.After(2 * time.Second):
+			t.Fatal("a write waited for the search to read its blocks")
+		}
+		release()
+		r := require_ChanRead(t, loaded, 5*time.Second)
+		require_NoError(t, r.err)
+		require_Equal(t, r.sm.seq, 6)
+	})
+}
+
+// The block a search has chosen can be removed before the search has its lock. The search goes on behind it.
+func TestFileStoreLoadNextMsgBlockRemovedAfterItWasChosen(t *testing.T) {
+	forEachLoadNextMsg(t, func(t *testing.T, load func(fs *fileStore, start uint64) (*StoreMsg, uint64, error)) {
+		// The search skips from block 2 to block 4, the first that holds a match.
+		fs := newBlocksOf(t, []string{"foo"}, []string{"foo"}, []string{"foo"}, []string{"bar"}, []string{"foo"}, []string{"bar"})
+		fs.mu.RLock()
+		mb := fs.blks[3]
+		fs.mu.RUnlock()
+
+		mb.mu.Lock()
+		type result struct {
+			sm  *StoreMsg
+			err error
+		}
+		loaded := make(chan result, 1)
+		go func() {
+			sm, _, err := load(fs, 2)
+			loaded <- result{sm, err}
+		}()
+		// Give the search time to choose the block.
+		time.Sleep(50 * time.Millisecond)
+		fs.mu.Lock()
+		err := fs.removeMsgBlock(mb)
+		fs.mu.Unlock()
+		mb.mu.Unlock()
+		require_NoError(t, err)
+
+		r := require_ChanRead(t, loaded, 5*time.Second)
+		require_NoError(t, r.err)
+		require_Equal(t, r.sm.seq, 6)
+	})
+}
+
+// Searches run while messages are stored, removed inside the stream and compacted away from its start. Each finds
+// the first match that was stored before it, and one that finds none names no sequence behind which one lies.
+func TestFileStoreLoadNextMsgWithConcurrentChanges(t *testing.T) {
+	forEachLoadNextMsg(t, func(t *testing.T, load func(fs *fileStore, start uint64) (*StoreMsg, uint64, error)) {
+		fs, err := newFileStore(
+			FileStoreConfig{StoreDir: t.TempDir(), BlockSize: 10 * fileStoreMsgSize("foo", nil, nil)},
+			StreamConfig{Name: "zzz", Subjects: []string{">"}, Storage: FileStorage})
+		require_NoError(t, err)
+		defer fs.Stop()
+
+		// matches holds the sequences of the matching messages, each added once its message is stored.
+		var mu sync.Mutex
+		var matches []uint64
+		firstMatch := func(from uint64) uint64 {
+			mu.Lock()
+			defer mu.Unlock()
+			if i, _ := slices.BinarySearch(matches, from); i < len(matches) {
+				return matches[i]
+			}
+			return 0
+		}
+		const msgs = 5000
+		changed := make(chan error, 1)
+		// kept is the lowest sequence that no compaction so far has removed.
+		var kept atomic.Uint64
+		kept.Store(1)
+		go func() {
+			for i := range msgs {
+				subj := "foo"
+				if i%97 == 0 {
+					subj = "bar"
+				}
+				seq, _, err := fs.StoreMsg(subj, nil, nil, 0)
+				if err != nil {
+					changed <- err
+					return
+				}
+				if subj == "bar" {
+					mu.Lock()
+					matches = append(matches, seq)
+					mu.Unlock()
+				} else if i%5 == 0 {
+					if _, err = fs.RemoveMsg(seq); err != nil {
+						changed <- err
+						return
+					}
+				}
+				if i%50 == 49 && seq > 400 {
+					kept.Store(seq - 300)
+					if _, err = fs.Compact(seq - 300); err != nil {
+						changed <- err
+						return
+					}
+				}
+			}
+			changed <- nil
+		}()
+		type miss struct{ from, to uint64 }
+		var misses []miss
+		for done := false; !done; {
+			select {
+			case err := <-changed:
+				require_NoError(t, err)
+				done = true
+			default:
+			}
+			from := kept.Load() + uint64(rand.IntN(300))
+			stored := firstMatch(from)
+			sm, skip, err := load(fs, from)
+			if err == ErrStoreEOF {
+				if stored >= kept.Load() {
+					t.Fatalf("the search from %d found nothing, and message %d was stored before it", from, stored)
+				}
+				misses = append(misses, miss{max(from, kept.Load()), skip})
+				continue
+			}
+			require_NoError(t, err)
+			if first := firstMatch(max(from, kept.Load())); first != 0 && first < sm.seq {
+				t.Fatalf("the search from %d found message %d, and message %d comes first", from, sm.seq, first)
+			}
+		}
+		for _, m := range misses {
+			if seq := firstMatch(m.from); seq != 0 && seq <= m.to {
+				t.Fatalf("a search from %d answered that it has seen all up to %d, and message %d matches", m.from, m.to, seq)
+			}
+		}
+	})
+}
+
 func BenchmarkFileStoreCheckSkipFirstBlockMultiTippingPoint(b *testing.B) {
 	if testing.Short() {
 		b.Skip("performance-oriented benchmark")
