@@ -8097,6 +8097,7 @@ type numPendingStall struct {
 	fs      *fileStore
 	sseq    uint64
 	counted *msgBlock
+	next    *msgBlock // The block after the one that the count waits for.
 	last    *msgBlock // The last block that the count reads.
 	release func()
 	result  func() (total, validThrough uint64)
@@ -8172,7 +8173,7 @@ func forEachNumPendingStall(t *testing.T, sseqs []uint64, test func(t *testing.T
 						}
 						return nil
 					})
-					test(t, numPendingStall{fs, sseq, counted, last, release, func() (uint64, uint64) {
+					test(t, numPendingStall{fs, sseq, counted, blks[held.index-blks[0].index+1], last, release, func() (uint64, uint64) {
 						r := require_ChanRead(t, done, 5*time.Second)
 						require_NoError(t, r.err)
 						return r.total, r.validThrough
@@ -8299,6 +8300,42 @@ func TestFileStoreNumPendingFromTheMiddleReadsOneHalf(t *testing.T) {
 	})
 }
 
+// Whoever holds the store's lock and goes over the blocks, as the writer of the full state does, meets the block that a
+// count is reading. The count must not take the next block before them again and again while a writer of the store waits.
+func TestFileStoreNumPendingLetsAWriterPassBetweenBlocks(t *testing.T) {
+	forEachNumPendingStall(t, []uint64{60, 150}, func(t *testing.T, c numPendingStall) {
+		c.fs.mu.RLock()
+		unlock := sync.OnceFunc(c.fs.mu.RUnlock)
+		defer unlock()
+		go func() {
+			c.fs.mu.Lock()
+			//lint:ignore SA2001 only that it waits counts
+			c.fs.mu.Unlock()
+		}()
+		checkFor(t, 5*time.Second, time.Millisecond, func() error {
+			if c.fs.mu.TryRLock() {
+				c.fs.mu.RUnlock()
+				return errors.New("no writer waits")
+			}
+			return nil
+		})
+		c.next.mu.RLock()
+		loads := c.next.cloads
+		c.next.mu.RUnlock()
+
+		c.release()
+		time.Sleep(100 * time.Millisecond)
+		c.next.mu.RLock()
+		read := c.next.cloads - loads
+		c.next.mu.RUnlock()
+		require_Equal(t, read, 0)
+
+		unlock()
+		total, _ := c.result()
+		require_Equal(t, total, (200-c.sseq+1)/2)
+	})
+}
+
 // The count of a block is used only while the block holds the messages that were counted, whatever changes them.
 func TestFileStoreBlockCountsNoticeEveryChange(t *testing.T) {
 	fs, err := newFileStore(
@@ -8369,7 +8406,7 @@ func TestFileStoreBlockCountsNoticeEveryChange(t *testing.T) {
 			require_NoError(t, store(60))
 			fs.FastState(&state)
 		}
-		counts := countBlocks(slices.Clone(fs.blks), func(fss *stree.SubjectTree[SimpleState]) uint64 {
+		counts := fs.countBlocks(slices.Clone(fs.blks), func(fss *stree.SubjectTree[SimpleState]) uint64 {
 			if ss, ok := fss.Find([]byte("foo")); ok {
 				return ss.Msgs
 			}
