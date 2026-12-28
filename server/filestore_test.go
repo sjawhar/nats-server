@@ -6825,6 +6825,66 @@ func TestFileStoreSyncIntervals(t *testing.T) {
 	checkSyncFlag(false)
 }
 
+func requireBlocksNeedSync(t *testing.T, fs *fileStore, expected bool) {
+	t.Helper()
+	fs.mu.RLock()
+	defer fs.mu.RUnlock()
+	require_NotEqual(t, len(fs.blks), 0)
+	for _, mb := range fs.blks {
+		mb.mu.RLock()
+		needSync := mb.needSync
+		mb.mu.RUnlock()
+		require_Equal(t, needSync, expected)
+	}
+}
+
+func TestFileStoreSyncOnFlushSyncsRecoveredBlocks(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		rebuild bool
+	}{
+		{"StateFile", false},
+		{"Rebuild", true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			testFileStoreAllPermutations(t, func(t *testing.T, fcfg FileStoreConfig) {
+				fcfg.BlockSize, fcfg.SyncInterval = 256, time.Hour
+				fcfg.SyncAlways, fcfg.SyncOnFlush = true, true
+				cfg := StreamConfig{Name: "zzz", Subjects: []string{"foo"}, Storage: FileStorage}
+				created := time.Now()
+				fs, err := newFileStoreWithCreated(fcfg, cfg, created, prf(&fcfg), nil)
+				require_NoError(t, err)
+				defer fs.Stop()
+				for range 20 {
+					_, _, err = fs.StoreMsg("foo", nil, []byte("hello"), 0)
+					require_NoError(t, err)
+				}
+				blocks := fs.numMsgBlocks()
+				require_True(t, blocks > 1)
+				require_NoError(t, fs.Stop())
+
+				if test.rebuild {
+					require_NoError(t, os.Remove(filepath.Join(fcfg.StoreDir, msgDir, streamStreamStateFile)))
+				}
+				fs, err = newFileStoreWithCreated(fcfg, cfg, created, prf(&fcfg), nil)
+				require_NoError(t, err)
+				defer fs.Stop()
+				require_Equal(t, fs.numMsgBlocks(), blocks)
+
+				// Only a rebuild leaves the state to be written again.
+				fs.mu.RLock()
+				dirty := fs.dirty > 0
+				fs.mu.RUnlock()
+				require_Equal(t, dirty, test.rebuild)
+
+				requireBlocksNeedSync(t, fs, true)
+				require_NoError(t, fs.FlushAllPending())
+				requireBlocksNeedSync(t, fs, false)
+			})
+		})
+	}
+}
+
 // https://github.com/nats-io/nats-server/issues/4529
 // Run this wuth --race and you will see the unlocked access that probably caused this.
 func TestFileStoreRecalcFirstSequenceBug(t *testing.T) {

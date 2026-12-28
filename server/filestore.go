@@ -1254,6 +1254,8 @@ func (fs *fileStore) initMsgBlock(index uint32) *msgBlock {
 		cexp:    fs.fcfg.CacheExpire,
 		fexp:    fs.fcfg.SubjectStateExpire,
 		noTrack: fs.noTrackSubjects(),
+		// A recovered block can hold writes that the previous run didn't sync, the next flush must cover those too.
+		needSync: fs.syncOnFlush.Load(),
 	}
 
 	mdir := filepath.Join(fs.fcfg.StoreDir, msgDir)
