@@ -6885,6 +6885,83 @@ func TestFileStoreSyncOnFlushSyncsRecoveredBlocks(t *testing.T) {
 	}
 }
 
+// If the next block could be on disk before the full one, a crash would leave a hole before the last sequence.
+func TestFileStoreSyncsFullBlockBeforeNext(t *testing.T) {
+	for _, mode := range []struct {
+		name        string
+		syncAlways  bool
+		syncOnFlush bool
+	}{
+		{"Interval", false, false},
+		{"SyncAlways", true, false},
+		{"SyncOnFlush", true, true},
+	} {
+		test := func(t *testing.T, recovered bool) {
+			testFileStoreAllPermutations(t, func(t *testing.T, fcfg FileStoreConfig) {
+				fcfg.BlockSize, fcfg.SyncInterval = 256, time.Hour
+				fcfg.SyncAlways, fcfg.SyncOnFlush = mode.syncAlways, mode.syncOnFlush
+				subj, msg := "foo", []byte("hello")
+
+				openWithFullBlock := func() *fileStore {
+					t.Helper()
+					fcfg.StoreDir = t.TempDir()
+					cfg := StreamConfig{Name: "zzz", Subjects: []string{subj}, Storage: FileStorage}
+					created := time.Now()
+					fs, err := newFileStoreWithCreated(fcfg, cfg, created, prf(&fcfg), nil)
+					require_NoError(t, err)
+					for size := fileStoreMsgSize(subj, nil, msg); size <= fcfg.BlockSize; size += fileStoreMsgSize(subj, nil, msg) {
+						_, _, err = fs.StoreMsg(subj, nil, msg, 0)
+						require_NoError(t, err)
+					}
+					if recovered {
+						require_NoError(t, fs.Stop())
+						fs, err = newFileStoreWithCreated(fcfg, cfg, created, prf(&fcfg), nil)
+						require_NoError(t, err)
+					}
+					require_Equal(t, fs.numMsgBlocks(), 1)
+					return fs
+				}
+
+				fs := openWithFullBlock()
+				defer fs.Stop()
+				_, _, err := fs.StoreMsg(subj, nil, msg, 0)
+				require_NoError(t, err)
+				require_Equal(t, fs.numMsgBlocks(), 2)
+				mb := fs.getFirstBlock()
+				mb.mu.RLock()
+				needSync := mb.needSync
+				mb.mu.RUnlock()
+				require_Equal(t, needSync, !mode.syncAlways && !recovered)
+
+				// Without a file that can be synced there must be no next block.
+				fs = openWithFullBlock()
+				defer fs.Stop()
+				mb = fs.getFirstBlock()
+				mb.mu.Lock()
+				if mb.mfd != nil {
+					mb.mfd.Close()
+				} else {
+					mb.mfn = fcfg.StoreDir
+				}
+				mb.mu.Unlock()
+				_, _, err = fs.StoreMsg(subj, nil, msg, 0)
+				if !mode.syncAlways {
+					require_NoError(t, err)
+					return
+				}
+				require_True(t, err != nil)
+				require_Equal(t, fs.numMsgBlocks(), 1)
+				_, _, werr := fs.StoreMsg(subj, nil, msg, 0)
+				require_Error(t, werr, err)
+			})
+		}
+		t.Run(mode.name, func(t *testing.T) {
+			t.Run("Filled", func(t *testing.T) { test(t, false) })
+			t.Run("Recovered", func(t *testing.T) { test(t, true) })
+		})
+	}
+}
+
 // https://github.com/nats-io/nats-server/issues/4529
 // Run this wuth --race and you will see the unlocked access that probably caused this.
 func TestFileStoreRecalcFirstSequenceBug(t *testing.T) {

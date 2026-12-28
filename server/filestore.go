@@ -5378,6 +5378,12 @@ func (fs *fileStore) newMsgBlockForWrite() (*msgBlock, error) {
 			lmb.mu.Unlock()
 			return nil, err
 		}
+		// If the next block could be on disk before this one, a crash would leave a hole between them.
+		// Nothing would notice, the last sequence is all that's compared to catch up.
+		if err := lmb.syncIfDurable(); err != nil {
+			lmb.mu.Unlock()
+			return nil, err
+		}
 		// Determine if we can reclaim any resources here.
 		lmb.closeFDsLockedNoCheck()
 		if lmb.cache != nil {
@@ -8488,6 +8494,22 @@ func (mb *msgBlock) syncFile() error {
 	if didOpen {
 		return fd.Close()
 	}
+	return nil
+}
+
+// syncIfDurable syncs the block, unless the store only syncs periodically.
+// An error is kept as the block's write error. The data that it lost is no longer pending in the kernel,
+// so a later sync would succeed without it.
+// Lock should be held.
+func (mb *msgBlock) syncIfDurable() error {
+	if !mb.fs.syncAlways.Load() && !mb.fs.syncOnFlush.Load() {
+		return nil
+	}
+	if err := mb.syncFile(); err != nil {
+		mb.werr = err
+		return err
+	}
+	mb.needSync = false
 	return nil
 }
 
