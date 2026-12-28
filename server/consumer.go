@@ -4892,11 +4892,16 @@ func (o *consumer) processNextMsgRequest(reply string, msg, rci []byte) {
 	if noWait {
 		msgsPending := o.numPending() + uint64(len(o.rdq))
 		// If no pending at all, decide what to do with request.
-		// If no expires was set then fail.
+		// If no expires was set then fail, but only where the delivery loop could find no message either: num
+		// pending can miss one that is still stored. The loop fails the request itself at the stream's end.
 		if msgsPending == 0 && expires.IsZero() {
-			o.waiting.last = time.Now()
-			sendErr(404, "No Messages")
-			return
+			var state StreamState
+			mset.store.FastState(&state)
+			if o.sseq > state.LastSeq || (o.maxp > 0 && len(o.pending) >= o.maxp) {
+				o.waiting.last = time.Now()
+				sendErr(404, "No Messages")
+				return
+			}
 		}
 		if msgsPending > 0 {
 			_, _, batchPending, _ := o.processWaiting(false)
