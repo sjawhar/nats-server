@@ -5741,12 +5741,13 @@ func (mset *stream) storeUpdates(md, bd int64, seq uint64, subj string) {
 		// Batch decrements we need to force consumers to re-calculate num pending.
 		var ss StreamState
 		mset.store.FastState(&ss)
-		mset.clsMu.RLock()
-		for _, o := range mset.cList {
+		// Each count waits for its consumer's lock and can read blocks from disk, and a write waits for clsMu
+		// behind the add or removal of a consumer. So clsMu is held for the list only. A consumer that is added
+		// after counts its pending messages itself.
+		for _, o := range mset.getConsumers() {
 			o.streamNumPendingLocked()
 			o.removeRedeliveredBelow(ss.FirstSeq)
 		}
-		mset.clsMu.RUnlock()
 	}
 
 	if mset.jsa != nil {
@@ -6493,6 +6494,47 @@ func (mset *stream) getDirectMulti(req *JSApiMsgGetRequest, reply string) {
 	mset.outq.send(newJSPubMsg(reply, _EMPTY_, _EMPTY_, hdr, nil, nil, 0))
 }
 
+// isolateRead takes isolateMu for reading and answers the sequence that the request reads from.
+// Every write waits for isolateMu, and a search for the next message of a subject can read many blocks from
+// disk. So such a request searches first, and only then takes the lock and checks what it found.
+func (mset *stream) isolateRead(req *JSApiMsgGetRequest) uint64 {
+	store := mset.store
+	start := func() uint64 {
+		if req.StartTime != nil {
+			return store.GetSeqFromTime(*req.StartTime)
+		}
+		return req.Seq
+	}
+	if req.NextFor == _EMPTY_ {
+		mset.isolateMu.RLock()
+		return start()
+	}
+
+	seq, wc := start(), subjectHasWildcard(req.NextFor)
+	if req.Batch > 0 {
+		// The count that comes with a batch is taken under the lock. This one leaves the blocks' subject state
+		// in memory for it. An error comes back there.
+		_, _, _ = store.NumPending(seq, req.NextFor, false)
+	}
+	var smv StoreMsg
+	for {
+		sm, last, err := store.LoadNextMsg(req.NextFor, wc, seq, &smv)
+		mset.isolateMu.RLock()
+		if err == ErrStoreEOF {
+			// Only messages stored since the search are left to look at.
+			return max(seq, last+1)
+		} else if err != nil {
+			return seq
+		}
+		// Messages are only added at the end, so this one is still the first match unless it was removed.
+		seq = sm.seq
+		if _, err = store.LoadMsg(seq, &smv); err != ErrStoreMsgNotFound && err != errDeletedMsg {
+			return seq
+		}
+		mset.isolateMu.RUnlock()
+	}
+}
+
 // Do actual work on a direct msg request.
 // This could be called in a Go routine if we are inline for a non-client connection.
 func (mset *stream) getDirectRequest(req *JSApiMsgGetRequest, reply string) {
@@ -6506,16 +6548,8 @@ func (mset *stream) getDirectRequest(req *JSApiMsgGetRequest, reply string) {
 	name := mset.getCfgName()
 
 	// Ensure this read request is isolated and doesn't interleave with writes.
-	mset.isolateMu.RLock()
+	seq := mset.isolateRead(req)
 	defer mset.isolateMu.RUnlock()
-
-	var seq uint64
-	// Lookup start seq if AsOfTime is set.
-	if req.StartTime != nil {
-		seq = store.GetSeqFromTime(*req.StartTime)
-	} else {
-		seq = req.Seq
-	}
 
 	wc := subjectHasWildcard(req.NextFor)
 	// For tracking num pending if we are batch.
@@ -9552,11 +9586,10 @@ func (mset *stream) removeConsumer(o *consumer) {
 // consumer lock should not be held.
 func (mset *stream) swapSigSubs(o *consumer, newFilters []string) {
 	mset.clsMu.Lock()
-	o.mu.Lock()
+	defer mset.clsMu.Unlock()
 
-	if o.closed || o.mset == nil {
-		o.mu.Unlock()
-		mset.clsMu.Unlock()
+	// Removed meanwhile.
+	if c, ok := mset.consumers[o.name]; !ok || c != o {
 		return
 	}
 
@@ -9583,8 +9616,6 @@ func (mset *stream) swapSigSubs(o *consumer, newFilters []string) {
 			o.sigSubs = append(o.sigSubs, filter)
 		}
 	}
-	o.mu.Unlock()
-	mset.clsMu.Unlock()
 }
 
 // lookupConsumer will retrieve a consumer by name.

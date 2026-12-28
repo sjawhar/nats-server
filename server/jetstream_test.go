@@ -25585,6 +25585,170 @@ func TestJetStreamDirectGetBatchParallelWriteDeadlock(t *testing.T) {
 	})
 }
 
+// A read of a subject's next message can search many blocks. No write waits for the search.
+func TestJetStreamNextMsgReadDoesNotBlockWriters(t *testing.T) {
+	const msgGet, directGet = "$JS.API.STREAM.MSG.GET.TEST", "$JS.API.DIRECT.GET.TEST"
+	for _, test := range []struct {
+		name, subj, req string
+		stalled         int
+	}{
+		{"MsgGet", msgGet, `{"seq":4,"next_by_subj":"live"}`, 3},
+		{"DirectGet", directGet, `{"seq":4,"next_by_subj":"live"}`, 3},
+		// The count that comes with a batch reads the blocks below its start.
+		{"DirectBatchGet", directGet, `{"seq":4,"next_by_subj":"live","batch":1}`, 0},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			s := RunBasicJetStreamServer(t)
+			defer s.Shutdown()
+			nc, js := jsClientConnect(t, s)
+			defer nc.Close()
+			reader, _ := jsClientConnect(t, s)
+			defer reader.Close()
+
+			mset, blks := addStreamInBlocks(t, s)
+			// The subject index knows live from the first block to the last one, and no block between holds it.
+			_, err := js.Publish("live", nil)
+			require_NoError(t, err)
+			fs := mset.store.(*fileStore)
+			fs.mu.Lock()
+			info, ok := fs.psim.Find([]byte("live"))
+			if ok {
+				info.fblk = blks[0].index
+			}
+			fs.mu.Unlock()
+			require_True(t, ok)
+
+			mb := blks[test.stalled]
+			mb.mu.RLock()
+			release := sync.OnceFunc(mb.mu.RUnlock)
+			defer release()
+			inbox := nats.NewInbox()
+			sub, err := reader.SubscribeSync(inbox)
+			require_NoError(t, err)
+			require_NoError(t, reader.PublishRequest(test.subj, inbox, []byte(test.req)))
+			waitForBlockWaiter(t, mb)
+
+			if _, err = js.Publish("foo", nil, nats.AckWait(2*time.Second)); err != nil {
+				t.Fatalf("a write waited for a read to search its blocks: %v", err)
+			}
+			release()
+			msg, err := sub.NextMsg(5 * time.Second)
+			require_NoError(t, err)
+			if test.subj == msgGet {
+				var resp JSApiMsgGetResponse
+				require_NoError(t, json.Unmarshal(msg.Data, &resp))
+				require_True(t, resp.Error == nil)
+				require_Equal(t, resp.Message.Sequence, 25)
+			} else {
+				require_Equal(t, msg.Header.Get(JSSequence), "25")
+			}
+		})
+	}
+}
+
+// The message that a read has found can be removed before the read has taken the lock that keeps writes out. The
+// read searches on for the next one, and no write waits for that search either.
+func TestJetStreamNextMsgReadSearchesOnPastARemovedMessage(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+	nc, js := jsClientConnect(t, s)
+	defer nc.Close()
+	reader, _ := jsClientConnect(t, s)
+	defer reader.Close()
+
+	mset, blks := addStreamInBlocks(t, s)
+	// Only the bar at 5 and the one at 23 are left.
+	for _, seq := range []uint64{8, 11, 14, 17, 20} {
+		_, err := mset.removeMsg(seq)
+		require_NoError(t, err)
+	}
+	found, next := blks[1], blks[4]
+	found.mu.Lock()
+	found.lsts = 0
+	found.mu.Unlock()
+
+	// A write is under way, so the read can't take the lock.
+	mset.isolateMu.Lock()
+	unlock := sync.OnceFunc(mset.isolateMu.Unlock)
+	defer unlock()
+	inbox := nats.NewInbox()
+	sub, err := reader.SubscribeSync(inbox)
+	require_NoError(t, err)
+	require_NoError(t, reader.PublishRequest("$JS.API.DIRECT.GET.TEST", inbox, []byte(`{"seq":3,"next_by_subj":"bar"}`)))
+	checkFor(t, 5*time.Second, time.Millisecond, func() error {
+		found.mu.RLock()
+		defer found.mu.RUnlock()
+		if found.lsts == 0 {
+			return errors.New("the read has not searched the block of its message")
+		}
+		return nil
+	})
+	removed, err := mset.store.RemoveMsg(5)
+	require_NoError(t, err)
+	require_True(t, removed)
+	next.mu.RLock()
+	release := sync.OnceFunc(next.mu.RUnlock)
+	defer release()
+	unlock()
+	waitForBlockWaiter(t, next)
+
+	if _, err = js.Publish("live", nil, nats.AckWait(2*time.Second)); err != nil {
+		t.Fatalf("a write waited for a read to search its blocks: %v", err)
+	}
+	release()
+	msg, err := sub.NextMsg(5 * time.Second)
+	require_NoError(t, err)
+	require_Equal(t, msg.Header.Get("Status"), _EMPTY_)
+	require_Equal(t, msg.Header.Get(JSSequence), "23")
+}
+
+// A read that searches while an atomic batch is being stored answers as if the batch was stored whole.
+func TestJetStreamNextMsgReadSeesNoPartOfAnAtomicBatch(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+	nc, _ := jsClientConnect(t, s)
+	defer nc.Close()
+
+	mset, blks := addStreamInBlocks(t, s)
+	lmb := blks[len(blks)-1]
+
+	// A batch is stored message by message, with the lock held until the last one.
+	mset.isolateMu.Lock()
+	unlock := sync.OnceFunc(mset.isolateMu.Unlock)
+	defer unlock()
+	require_NoError(t, mset.processJetStreamMsg("live", _EMPTY_, nil, []byte("1"), 0, 0, nil, false, false))
+	lmb.mu.Lock()
+	lmb.lsts = 0
+	lmb.mu.Unlock()
+	inbox := nats.NewInbox()
+	sub, err := nc.SubscribeSync(inbox)
+	require_NoError(t, err)
+	require_NoError(t, nc.PublishRequest("$JS.API.DIRECT.GET.TEST", inbox, []byte(`{"seq":2,"next_by_subj":"live","batch":5}`)))
+	// Give the read time to find the first message, if it searches before it takes the lock.
+	_ = checkForErr(time.Second, time.Millisecond, func() error {
+		lmb.mu.RLock()
+		defer lmb.mu.RUnlock()
+		if lmb.lsts == 0 {
+			return errors.New("the read has not found the first message")
+		}
+		return nil
+	})
+	require_NoError(t, mset.processJetStreamMsg("live", _EMPTY_, nil, []byte("2"), 0, 0, nil, false, false))
+	unlock()
+
+	for _, want := range []struct{ data, seq, pending string }{{"1", "25", "1"}, {"2", "26", "0"}} {
+		msg, err := sub.NextMsg(5 * time.Second)
+		require_NoError(t, err)
+		require_Equal(t, string(msg.Data), want.data)
+		require_Equal(t, msg.Header.Get(JSSequence), want.seq)
+		require_Equal(t, msg.Header.Get(JSNumPending), want.pending)
+	}
+	msg, err := sub.NextMsg(5 * time.Second)
+	require_NoError(t, err)
+	require_Equal(t, msg.Header.Get("Status"), "204")
+	require_Equal(t, msg.Header.Get(JSNumPending), "0")
+}
+
 func TestJetStreamMaxConcurrentIO(t *testing.T) {
 	for _, test := range []struct {
 		Name    string

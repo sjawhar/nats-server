@@ -7986,11 +7986,14 @@ func (js *jetStream) processClusterCreateConsumer(oca, ca *consumerAssignment, s
 			}
 		}
 
+		// The consumer holds its lock while it searches for its next message, which can start after the update.
+		// So wait for the lock before taking js.mu, which every API request needs.
+		oca := o.consumerAssignment()
 		var sendState bool
 		js.mu.RLock()
 		n := rg.node
 		// Check if we already had a consumer assignment and its still pending.
-		cca, oca := ca, o.consumerAssignment()
+		cca := ca
 		if oca != nil {
 			// An internal re-proposal (scale, move, peer remove, reconcile) carries
 			// the reply of the request it copied, only a client update brings a new one.
@@ -14249,9 +14252,10 @@ func (mset *stream) processSnapshot(snap *StreamReplicatedState, index uint64) (
 		if sub != nil {
 			s.sysUnsubscribe(sub)
 		}
-		// Make sure any consumers are updated for the pending amounts.
-		mset.mu.Lock()
-		for _, o := range mset.consumers {
+		// Make sure any consumers are updated for the pending amounts. Each count waits for its consumer's lock
+		// and can read blocks from disk, so don't hold the stream's lock. Applies are still paused, so nothing
+		// is stored meanwhile. A consumer that is added after the list was taken counts by itself.
+		for _, o := range mset.getConsumers() {
 			o.mu.Lock()
 			o.streamNumPending()
 			// Caught up messages aren't signaled, so wake a leader that's waiting to deliver.
@@ -14260,7 +14264,6 @@ func (mset *stream) processSnapshot(snap *StreamReplicatedState, index uint64) (
 			}
 			o.mu.Unlock()
 		}
-		mset.mu.Unlock()
 
 		// If we are interest based make sure to check our ack floor state.
 		// We will delay a bit to allow consumer states to also catchup.
