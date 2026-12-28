@@ -3592,6 +3592,63 @@ func TestJetStreamConsumerWithMultipleStartOptions(t *testing.T) {
 	}
 }
 
+// Whether a NoWait pull request gets a message is up to the stream, not to the count of pending messages.
+func TestJetStreamConsumerNoWaitFindsMessageMissingFromNumPending(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+	nc, js := jsClientConnect(t, s)
+	defer nc.Close()
+
+	_, err := js.AddStream(&nats.StreamConfig{Name: "TEST", Subjects: []string{"foo", "bar"}})
+	require_NoError(t, err)
+	mset, err := s.globalAccount().lookupStream("TEST")
+	require_NoError(t, err)
+	o, err := mset.addConsumer(&ConsumerConfig{Durable: "C", FilterSubject: "foo", AckPolicy: AckExplicit, MaxAckPending: 1})
+	require_NoError(t, err)
+	pull := func() *nats.Msg {
+		t.Helper()
+		msg, err := nc.Request("$JS.API.CONSUMER.MSG.NEXT.TEST.C", []byte(`{"batch":1,"no_wait":true}`), 2*time.Second)
+		require_NoError(t, err)
+		return msg
+	}
+	// atEnd tells whether the next request is refused without a search.
+	atEnd := func() bool {
+		last := mset.lastSeq()
+		o.mu.RLock()
+		defer o.mu.RUnlock()
+		return o.sseq > last
+	}
+
+	_, err = js.Publish("foo", []byte("1"))
+	require_NoError(t, err)
+	checkFor(t, 5*time.Second, time.Millisecond, func() error {
+		if np := o.info().NumPending; np != 1 {
+			return fmt.Errorf("%d messages are pending, want 1", np)
+		}
+		return nil
+	})
+	o.mu.Lock()
+	o.npc = 0
+	o.mu.Unlock()
+	msg := pull()
+	require_Equal(t, msg.Header.Get("Status"), _EMPTY_)
+	require_Equal(t, string(msg.Data), "1")
+
+	// At its limit of unacknowledged messages the consumer refuses at once, also short of the stream's end.
+	_, err = js.Publish("bar", nil)
+	require_NoError(t, err)
+	require_False(t, atEnd())
+	require_Equal(t, pull().Header.Get("Status"), "404")
+	require_False(t, atEnd())
+
+	// Below it, one search finds that nothing is left, and brings the consumer to the stream's end.
+	_, err = nc.Request(msg.Reply, AckAck, 2*time.Second)
+	require_NoError(t, err)
+	require_Equal(t, pull().Header.Get("Status"), "404")
+	require_True(t, atEnd())
+	require_Equal(t, pull().Header.Get("Status"), "404")
+}
+
 func TestJetStreamConsumerMaxDeliveries(t *testing.T) {
 	cases := []struct {
 		name    string
@@ -10963,6 +11020,33 @@ func TestJetStreamConsumerPullNoWaitBatchLargerThanPending(t *testing.T) {
 	t.Run("R3", func(t *testing.T) { test(t, 3) })
 }
 
+// The removal of whole blocks has every consumer count its pending messages again. With one of them busy that
+// waits, and neither a new consumer nor a write waits behind it.
+func TestJetStreamConsumerRecountAfterBlockRemovalDoesNotBlockWriters(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+	nc, js := jsClientConnect(t, s)
+	defer nc.Close()
+
+	mset, blks := addStreamInBlocks(t, s)
+	all, err := mset.addConsumer(&ConsumerConfig{Durable: "ALL", FilterSubject: "foo", AckPolicy: AckExplicit})
+	require_NoError(t, err)
+	require_Equal(t, all.info().NumPending, 16)
+	added, release := addStalledConsumer(t, mset, blks[6], 16)
+	defer release()
+	compacted := make(chan error, 1)
+	go func() {
+		_, err := mset.store.Compact(4)
+		compacted <- err
+	}()
+	requireWriteBesideNewConsumer(t, mset, js)
+	release()
+
+	require_NoError(t, require_ChanRead(t, compacted, 5*time.Second))
+	require_Equal(t, require_ChanRead(t, added, 5*time.Second).info().NumPending, 6)
+	require_Equal(t, all.info().NumPending, 14)
+}
+
 func TestJetStreamConsumerNotInactiveDuringAckWait(t *testing.T) {
 	test := func(t *testing.T, replicas int) {
 		c := createJetStreamClusterExplicit(t, "R3S", 3)
@@ -11827,6 +11911,45 @@ func TestJetStreamConsumerNoWaitNoMessagesOnEos(t *testing.T) {
 	require_Equal(t, msg.Header.Get("Description"), "No Messages")
 }
 
+// A consumer's delivery loop holds its lock while it searches the stream. An update of the consumer's filters in
+// that time doesn't keep the list of consumers from another consumer or a write.
+func TestJetStreamConsumerFilterUpdateDoesNotBlockWriters(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+	nc, js := jsClientConnect(t, s)
+	defer nc.Close()
+
+	mset, _ := addStreamInBlocks(t, s)
+	o, err := mset.addConsumer(&ConsumerConfig{Durable: "C", FilterSubject: "foo", AckPolicy: AckExplicit})
+	require_NoError(t, err)
+
+	o.mu.Lock()
+	unlock := sync.OnceFunc(o.mu.Unlock)
+	defer unlock()
+	swapped := make(chan struct{})
+	go func() {
+		mset.swapSigSubs(o, []string{"live"})
+		close(swapped)
+	}()
+	requireWriteBesideNewConsumer(t, mset, js)
+	unlock()
+	<-swapped
+
+	signalled := func(subj string) (found bool) {
+		mset.clsMu.RLock()
+		defer mset.clsMu.RUnlock()
+		mset.csl.Match(subj, func(c *consumer) { found = found || c == o })
+		return found
+	}
+	require_True(t, signalled("live"))
+	require_False(t, signalled("foo"))
+	// A swap that comes after the consumer is gone leaves nothing behind.
+	require_NoError(t, o.delete())
+	mset.swapSigSubs(o, []string{"foo"})
+	require_False(t, signalled("live"))
+	require_False(t, signalled("foo"))
+}
+
 // https://github.com/nats-io/nats-server/issues/5373
 func TestJetStreamConsumerNoWaitNoMessagesOnEosWithDeliveredMsgs(t *testing.T) {
 	s := RunBasicJetStreamServer(t)
@@ -11868,6 +11991,39 @@ func TestJetStreamConsumerNoWaitNoMessagesOnEosWithDeliveredMsgs(t *testing.T) {
 	require_NoError(t, err)
 	require_Equal(t, msg.Header.Get("Status"), "404")
 	require_Equal(t, msg.Header.Get("Description"), "No Messages")
+}
+
+// Messages are removed while a consumer reads the blocks for its count of pending messages. The count leaves them
+// out, and their removals, which the consumer has queued meanwhile, aren't taken off it again.
+func TestJetStreamConsumerCountsMessagesRemovedDuringTheCountOnce(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		sseq    uint64
+		stalled int
+		removed []uint64
+		want    uint64
+	}{
+		{"PendingMessages", 16, 6, []uint64{16, 22}, 4},
+		{"OldestBlock", 10, 2, []uint64{1, 2, 3}, 10},
+		{"OldestBlockAndPendingMessage", 10, 2, []uint64{1, 2, 3, 10}, 9},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			s := RunBasicJetStreamServer(t)
+			defer s.Shutdown()
+
+			mset, blks := addStreamInBlocks(t, s)
+			added, release := addStalledConsumer(t, mset, blks[test.stalled], test.sseq)
+			defer release()
+			for _, seq := range test.removed {
+				removed, err := mset.store.RemoveMsg(seq)
+				require_NoError(t, err)
+				require_True(t, removed)
+			}
+			release()
+			o := require_ChanRead(t, added, 5*time.Second)
+			require_Equal(t, o.info().NumPending, test.want)
+		})
+	}
 }
 
 func TestJetStreamConsumerEfficientInterestStateCheck(t *testing.T) {
@@ -15969,4 +16125,467 @@ func TestJetStreamInterestCheckRequestsDuringWalk(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestJetStreamConsumerCountsARemovalBeforeDeliveringPastIt(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+	nc, js := jsClientConnect(t, s)
+	defer nc.Close()
+
+	_, err := js.AddStream(&nats.StreamConfig{Name: "TEST", Subjects: []string{"foo", "bar"}})
+	require_NoError(t, err)
+	for _, subj := range []string{"foo", "foo", "foo", "bar", "bar", "foo"} { // foo at 1, 2, 3, 6
+		_, err = js.Publish(subj, nil)
+		require_NoError(t, err)
+	}
+	_, err = js.AddConsumer("TEST", &nats.ConsumerConfig{Durable: "C", FilterSubject: "foo", AckPolicy: nats.AckExplicitPolicy})
+	require_NoError(t, err)
+	mset, err := s.globalAccount().lookupStream("TEST")
+	require_NoError(t, err)
+	o := mset.lookupConsumer("C")
+	require_NotNil(t, o)
+
+	o.mu.Lock()
+	unlock := sync.OnceFunc(o.mu.Unlock)
+	defer unlock()
+	require_Equal(t, o.npc, int64(4))
+
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := mset.removeMsg(2)
+		errCh <- err
+	}()
+	select {
+	case err := <-errCh:
+		require_NoError(t, err)
+		errCh <- nil
+	case <-time.After(time.Second):
+	}
+	// Step as the delivery loop does: message 1, then past the removed 2 to message 3.
+	for _, want := range []uint64{1, 3} {
+		pmsg, dc, err := o.getNextMsg()
+		require_NoError(t, err)
+		require_Equal(t, pmsg.seq, want)
+		require_Equal(t, dc, 1)
+		pmsg.returnToPool()
+	}
+	unlock()
+	require_NoError(t, <-errCh)
+
+	o.mu.RLock()
+	npc := o.npc
+	o.mu.RUnlock()
+	// The test skips the delivery loop's own decrement, so only the removal of 2 is counted.
+	require_Equal(t, npc, int64(3))
+}
+
+// addStreamInBlocks adds a file stream TEST for foo, bar and live, with eight blocks of a foo, a bar and a foo
+// each, so block i holds the sequences 3i+1 to 3i+3. No block is in memory, and an empty one comes last.
+func addStreamInBlocks(t *testing.T, s *Server) (*stream, []*msgBlock) {
+	t.Helper()
+	mset, err := s.globalAccount().addStream(&StreamConfig{
+		Name:        "TEST",
+		Subjects:    []string{"foo", "bar", "live"},
+		Storage:     FileStorage,
+		AllowDirect: true,
+	})
+	require_NoError(t, err)
+	fs := mset.store.(*fileStore)
+	for range 8 {
+		for _, subj := range []string{"foo", "bar", "foo"} {
+			require_NoError(t, mset.processJetStreamMsg(subj, _EMPTY_, nil, nil, 0, 0, nil, false, true))
+		}
+		fs.mu.Lock()
+		_, err = fs.newMsgBlockForWrite()
+		fs.mu.Unlock()
+		require_NoError(t, err)
+	}
+	fs.mu.RLock()
+	blks := slices.Clone(fs.blks)
+	fs.mu.RUnlock()
+	for _, mb := range blks[:len(blks)-1] {
+		mb.mu.Lock()
+		mb.fss = nil
+		mb.clearCacheAndOffset()
+		mb.mu.Unlock()
+	}
+	return mset, blks
+}
+
+// addStalledConsumer adds a consumer of foo that starts at sseq, and answers once its count of pending messages
+// waits for mb, whose lock the test holds until it calls release. The consumer comes when its count is done. A test
+// that fails has to call release too, before the server shuts down.
+func addStalledConsumer(t *testing.T, mset *stream, mb *msgBlock, sseq uint64) (added chan *consumer, release func()) {
+	t.Helper()
+	mb.mu.RLock()
+	release = sync.OnceFunc(mb.mu.RUnlock)
+	added = make(chan *consumer, 1)
+	go func() {
+		o, err := mset.addConsumer(&ConsumerConfig{
+			Durable:       "FAR",
+			FilterSubject: "foo",
+			DeliverPolicy: DeliverByStartSequence,
+			OptStartSeq:   sseq,
+			AckPolicy:     AckExplicit,
+		})
+		if err != nil {
+			t.Errorf("adding the consumer failed: %v", err)
+		}
+		added <- o
+	}()
+	waitForBlockWaiter(t, mb)
+	return added, release
+}
+
+// requireWriteBesideNewConsumer adds a consumer and publishes, with a consumer's lock held by the caller. Adding
+// a consumer takes the stream's lock and then waits for the list of consumers, so whoever keeps the list while
+// it waits for that consumer stops every write.
+func requireWriteBesideNewConsumer(t *testing.T, mset *stream, js nats.JetStreamContext) {
+	t.Helper()
+	// Give what waits for the consumer time to take the list, if it does.
+	_ = checkForErr(500*time.Millisecond, time.Millisecond, func() error {
+		if mset.clsMu.TryLock() {
+			mset.clsMu.Unlock()
+			return errors.New("the list is free")
+		}
+		return nil
+	})
+	added := make(chan error, 1)
+	go func() {
+		_, err := mset.addConsumer(&ConsumerConfig{Durable: "OTHER", FilterSubject: "bar", AckPolicy: AckExplicit})
+		added <- err
+	}()
+	select {
+	case err := <-added:
+		require_NoError(t, err)
+	case <-time.After(500 * time.Millisecond):
+	}
+	if _, err := js.Publish("live", nil, nats.AckWait(2*time.Second)); err != nil {
+		t.Fatalf("a write waited for one consumer: %v", err)
+	}
+}
+
+// A NoWait pull request is decided after the consumer has accounted for the stream's queued
+// removals, so a request for a filter with nothing left gets 404, not 408.
+func TestJetStreamConsumerNoWaitCountsQueuedRemovals(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+	nc, js := jsClientConnect(t, s)
+	defer nc.Close()
+
+	_, err := js.AddStream(&nats.StreamConfig{Name: "TEST", Subjects: []string{"foo"}})
+	require_NoError(t, err)
+	_, err = js.Publish("foo", nil)
+	require_NoError(t, err)
+	mset, err := s.globalAccount().lookupStream("TEST")
+	require_NoError(t, err)
+	// Paused, so the delivery loop never reaches getNextMsg.
+	until := time.Now().Add(time.Hour)
+	o, err := mset.addConsumer(&ConsumerConfig{Durable: "C", FilterSubject: "foo", AckPolicy: AckExplicit, PauseUntil: &until})
+	require_NoError(t, err)
+
+	// A waiting request for 5 messages gives the NoWait check a batch total.
+	natsSubSync(t, nc, "long")
+	natsFlush(t, nc)
+	o.processNextMsgRequest("long", []byte(`{"batch":5,"expires":60000000000}`), nil)
+
+	// Message 1 is removed and its removal queued, as decStreamPending queues it. The store's
+	// callback is set aside so the removal is not queued twice, and the queue is filled without
+	// its signal so the acknowledgement loop does not account for it first.
+	fs := mset.store.(*fileStore)
+	fs.mu.Lock()
+	scb := fs.scb
+	fs.scb = nil
+	fs.mu.Unlock()
+	_, err = fs.RemoveMsg(1)
+	require_NoError(t, err)
+	fs.mu.Lock()
+	fs.scb = scb
+	fs.mu.Unlock()
+	o.removals.Lock()
+	o.removals.elts = append(o.removals.elts, streamRemoval{seq: 1, subj: "foo"})
+	o.removals.Unlock()
+
+	sub := natsSubSync(t, nc, "nowait")
+	natsFlush(t, nc)
+	o.processNextMsgRequest("nowait", []byte(`{"batch":1,"no_wait":true}`), nil)
+	msg, err := sub.NextMsg(2 * time.Second)
+	require_NoError(t, err)
+	require_Equal(t, msg.Header.Get("Status"), "404")
+}
+
+// A new message signals each consumer that matches it. With one of them counting its pending messages the signal
+// waits, and neither another consumer nor a write waits behind it.
+func TestJetStreamConsumerSignalDoesNotBlockWriters(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+	nc, js := jsClientConnect(t, s)
+	defer nc.Close()
+
+	mset, blks := addStreamInBlocks(t, s)
+	added, release := addStalledConsumer(t, mset, blks[6], 16)
+	defer release()
+	_, err := js.Publish("foo", nil)
+	require_NoError(t, err)
+	requireWriteBesideNewConsumer(t, mset, js)
+	release()
+
+	// Six were stored before the count, and one while it ran.
+	o := require_ChanRead(t, added, 5*time.Second)
+	require_Equal(t, o.info().NumPending, 7)
+	// A signal after the count is counted once.
+	_, err = js.Publish("foo", nil)
+	require_NoError(t, err)
+	checkFor(t, 5*time.Second, 10*time.Millisecond, func() error {
+		if np := o.info().NumPending; np != 8 {
+			return fmt.Errorf("%d messages are pending, want 8", np)
+		}
+		return nil
+	})
+}
+
+// addWaitingConsumer adds a consumer for new messages of foo, and a pull request that waits for them.
+func addWaitingConsumer(t *testing.T, nc *nats.Conn, mset *stream) (*consumer, *nats.Subscription) {
+	t.Helper()
+	o, err := mset.addConsumer(&ConsumerConfig{
+		Durable:       "WAITING",
+		FilterSubject: "foo",
+		DeliverPolicy: DeliverNew,
+		AckPolicy:     AckExplicit,
+	})
+	require_NoError(t, err)
+	inbox := nats.NewInbox()
+	sub, err := nc.SubscribeSync(inbox)
+	require_NoError(t, err)
+	require_NoError(t, nc.PublishRequest("$JS.API.CONSUMER.MSG.NEXT.TEST.WAITING", inbox, []byte(`{"batch":10,"expires":60000000000}`)))
+	checkFor(t, 5*time.Second, time.Millisecond, func() error {
+		o.mu.RLock()
+		defer o.mu.RUnlock()
+		if o.waiting.isEmpty() {
+			return errors.New("the pull request has not arrived")
+		}
+		return nil
+	})
+	return o, sub
+}
+
+// A consumer that counts its pending messages doesn't keep new messages from the stream's other consumers.
+func TestJetStreamConsumerCountDoesNotDelayOtherConsumers(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+	nc, js := jsClientConnect(t, s)
+	defer nc.Close()
+
+	mset, blks := addStreamInBlocks(t, s)
+	_, waiting := addWaitingConsumer(t, nc, mset)
+	added, release := addStalledConsumer(t, mset, blks[6], 16)
+	defer release()
+	// The first message can reach the waiting consumer before the signal gets to the one that counts.
+	for _, data := range []string{"1", "2"} {
+		_, err := js.Publish("foo", []byte(data))
+		require_NoError(t, err)
+		msg, err := waiting.NextMsg(2 * time.Second)
+		if err != nil {
+			t.Fatalf("message %s waited for another consumer's count: %v", data, err)
+		}
+		require_Equal(t, string(msg.Data), data)
+	}
+	release()
+
+	// The count has both messages in it, and their signals come late.
+	require_Equal(t, require_ChanRead(t, added, 5*time.Second).info().NumPending, 8)
+	inbox := nats.NewInbox()
+	sub, err := nc.SubscribeSync(inbox)
+	require_NoError(t, err)
+	require_NoError(t, nc.PublishRequest("$JS.API.CONSUMER.MSG.NEXT.TEST.FAR", inbox, []byte(`{"batch":8}`)))
+	for i, want := range []uint64{16, 18, 19, 21, 22, 24, 25, 26} {
+		msg, err := sub.NextMsg(5 * time.Second)
+		require_NoError(t, err)
+		sseq, _, _, _, pending := ackReplyInfo(msg.Reply)
+		require_Equal(t, sseq, want)
+		require_Equal(t, pending, uint64(7-i))
+	}
+}
+
+// A signal can come after the consumer has looked for late signals and before it has let go of its lock and
+// waits for messages. It still wakes the consumer.
+func TestJetStreamConsumerIsWokenByASignalThatFoundItsLockTaken(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+	nc, js := jsClientConnect(t, s)
+	defer nc.Close()
+
+	mset, _ := addStreamInBlocks(t, s)
+	o, waiting := addWaitingConsumer(t, nc, mset)
+	o.mu.Lock()
+	unlock := sync.OnceFunc(o.mu.Unlock)
+	defer unlock()
+	late := o.signals.pop()
+	require_True(t, late.IsEmpty())
+	_, err := js.Publish("foo", []byte("1"))
+	require_NoError(t, err)
+	checkFor(t, 5*time.Second, time.Millisecond, func() error {
+		o.signals.mu.Lock()
+		defer o.signals.mu.Unlock()
+		if o.signals.seqs.IsEmpty() {
+			return errors.New("the signal has not come")
+		}
+		return nil
+	})
+	unlock()
+	msg, err := waiting.NextMsg(2 * time.Second)
+	require_NoError(t, err)
+	require_Equal(t, string(msg.Data), "1")
+}
+
+// Late signals count each message once, whether the consumer's own count has it already or not, and don't pile
+// up while the consumer is busy.
+func TestJetStreamConsumerLateSignalsCountEachMessageOnce(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+
+	mset, _ := addStreamInBlocks(t, s)
+	o, err := mset.addConsumer(&ConsumerConfig{Durable: "C", FilterSubject: "foo", AckPolicy: AckExplicit})
+	require_NoError(t, err)
+	require_Equal(t, o.info().NumPending, 16)
+
+	o.mu.Lock()
+	unlock := sync.OnceFunc(o.mu.Unlock)
+	defer unlock()
+	// publish stores messages and waits until the signals of all so far have come.
+	var stored int
+	publish := func(n int) {
+		t.Helper()
+		for range n {
+			require_NoError(t, mset.processJetStreamMsg("foo", _EMPTY_, nil, nil, 0, 0, nil, false, true))
+		}
+		stored += n
+		checkFor(t, 5*time.Second, time.Millisecond, func() error {
+			o.signals.mu.Lock()
+			defer o.signals.mu.Unlock()
+			if size := o.signals.seqs.Size(); size != stored {
+				return fmt.Errorf("%d of %d signals have come", size, stored)
+			}
+			return nil
+		})
+	}
+	publish(2)
+	np, err := o.streamNumPending()
+	require_NoError(t, err)
+	require_Equal(t, np, 18)
+	publish(2500)
+	o.signals.mu.Lock()
+	nodes := o.signals.seqs.Nodes()
+	o.signals.mu.Unlock()
+	require_LessThan(t, nodes, 4)
+	unlock()
+
+	checkFor(t, 5*time.Second, time.Millisecond, func() error {
+		if np := o.info().NumPending; np != 2518 {
+			return fmt.Errorf("%d messages are pending, want 2518", np)
+		}
+		return nil
+	})
+}
+
+// addSearchingConsumer adds a consumer on "foo" from sequence 2, of which 14 messages wait, and a pull request for one
+// message. The consumer's search waits for the first block, where nothing matches, until the test calls release. It
+// finds message 4 next, and then 6.
+func addSearchingConsumer(t *testing.T, nc *nats.Conn, mset *stream, blks []*msgBlock) (o *consumer, sub *nats.Subscription, release func()) {
+	t.Helper()
+	_, err := mset.removeMsg(3)
+	require_NoError(t, err)
+	o, err = mset.addConsumer(&ConsumerConfig{
+		Durable:       "C",
+		FilterSubject: "foo",
+		DeliverPolicy: DeliverByStartSequence,
+		OptStartSeq:   2,
+		AckPolicy:     AckExplicit,
+	})
+	require_NoError(t, err)
+	require_Equal(t, o.info().NumPending, 14)
+	inbox := nats.NewInbox()
+	sub, err = nc.SubscribeSync(inbox)
+	require_NoError(t, err)
+
+	blks[0].mu.RLock()
+	release = sync.OnceFunc(blks[0].mu.RUnlock)
+	require_NoError(t, nc.PublishRequest("$JS.API.CONSUMER.MSG.NEXT.TEST.C", inbox, []byte("1")))
+	waitForBlockWaiter(t, blks[0])
+	return o, sub, release
+}
+
+// A search lets the stream store and remove messages beside it, and the delivered message tells how many wait then.
+func TestJetStreamConsumerCountsWhatChangedDuringASearch(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+	nc, js := jsClientConnect(t, s)
+	defer nc.Close()
+
+	mset, blks := addStreamInBlocks(t, s)
+	o, sub, release := addSearchingConsumer(t, nc, mset, blks)
+	defer release()
+	_, err := mset.removeMsg(4)
+	require_NoError(t, err)
+	for range 2 {
+		_, err = js.Publish("foo", nil)
+		require_NoError(t, err)
+	}
+	checkFor(t, 5*time.Second, time.Millisecond, func() error {
+		o.signals.mu.Lock()
+		defer o.signals.mu.Unlock()
+		if size := o.signals.seqs.Size(); size != 2 {
+			return fmt.Errorf("%d of 2 signals have come", size)
+		}
+		return nil
+	})
+	release()
+
+	msg, err := sub.NextMsg(5 * time.Second)
+	require_NoError(t, err)
+	seq, _, _, _, pending := ackReplyInfo(msg.Reply)
+	require_Equal(t, seq, 6)
+	require_Equal(t, pending, 14) // 14 before, one removed, two stored, and one delivered.
+	require_Equal(t, o.info().NumPending, 14)
+}
+
+// A message that is removed right after the search has found it is delivered, and taken off once.
+func TestJetStreamConsumerCountsAMessageRemovedAtItsDeliveryOnce(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+	nc, _ := jsClientConnect(t, s)
+	defer nc.Close()
+
+	mset, blks := addStreamInBlocks(t, s)
+	o, sub, release := addSearchingConsumer(t, nc, mset, blks)
+	defer release()
+	// The message stays in the store, so that the search finds it.
+	o.decStreamPending(4, "foo")
+	release()
+
+	msg, err := sub.NextMsg(5 * time.Second)
+	require_NoError(t, err)
+	seq, _, _, _, pending := ackReplyInfo(msg.Reply)
+	require_Equal(t, seq, 4)
+	require_Equal(t, pending, 13)
+	info := o.info()
+	require_Equal(t, info.NumPending, 13)
+	require_Equal(t, info.NumAckPending, 0)
+}
+
+// Consumer info includes a message whose signal waits, before the acknowledgement loop gets to it.
+func TestJetStreamConsumerInfoCountsWaitingSignals(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+
+	mset, _ := addStreamInBlocks(t, s)
+	o, err := mset.addConsumer(&ConsumerConfig{Durable: "C", FilterSubject: "foo", AckPolicy: AckExplicit})
+	require_NoError(t, err)
+	require_Equal(t, o.info().NumPending, 16)
+	// Without waking the loop, which would otherwise account for it first at times.
+	o.signals.mu.Lock()
+	o.signals.seqs.Insert(25)
+	o.signals.mu.Unlock()
+	require_Equal(t, o.info().NumPending, 17)
 }
