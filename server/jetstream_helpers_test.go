@@ -2591,3 +2591,36 @@ func requireFileStoreStopped(t *testing.T, l *captureDebugLogger, name string) {
 		}
 	}
 }
+
+// addStreamInBlocks adds a file stream TEST for foo, bar and live, with eight blocks of a foo, a bar and a foo
+// each, so block i holds the sequences 3i+1 to 3i+3. No block is in memory, and an empty one comes last.
+func addStreamInBlocks(t *testing.T, s *Server) (*stream, []*msgBlock) {
+	t.Helper()
+	mset, err := s.globalAccount().addStream(&StreamConfig{
+		Name:        "TEST",
+		Subjects:    []string{"foo", "bar", "live"},
+		Storage:     FileStorage,
+		AllowDirect: true,
+	})
+	require_NoError(t, err)
+	fs := mset.store.(*fileStore)
+	for range 8 {
+		for _, subj := range []string{"foo", "bar", "foo"} {
+			require_NoError(t, mset.processJetStreamMsg(subj, _EMPTY_, nil, nil, 0, 0, nil, false, true))
+		}
+		fs.mu.Lock()
+		_, err = fs.newMsgBlockForWrite()
+		fs.mu.Unlock()
+		require_NoError(t, err)
+	}
+	fs.mu.RLock()
+	blks := slices.Clone(fs.blks)
+	fs.mu.RUnlock()
+	for _, mb := range blks[:len(blks)-1] {
+		mb.mu.Lock()
+		mb.fss = nil
+		mb.clearCacheAndOffset()
+		mb.mu.Unlock()
+	}
+	return mset, blks
+}
