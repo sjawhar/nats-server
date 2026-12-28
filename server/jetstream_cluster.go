@@ -7948,11 +7948,14 @@ func (js *jetStream) processClusterCreateConsumer(oca, ca *consumerAssignment, s
 			}
 		}
 
+		// The consumer holds its lock while it searches for its next message, which can start after the update.
+		// So wait for the lock before taking js.mu, which every API request needs.
+		oca := o.consumerAssignment()
 		var sendState bool
 		js.mu.RLock()
 		n := rg.node
 		// Check if we already had a consumer assignment and its still pending.
-		cca, oca := ca, o.consumerAssignment()
+		cca := ca
 		if oca != nil {
 			// An internal re-proposal (scale, move, peer remove, reconcile) carries
 			// the reply of the request it copied, only a client update brings a new one.

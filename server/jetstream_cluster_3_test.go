@@ -10234,6 +10234,105 @@ func TestJetStreamClusterStreamCatchupSignalsConsumers(t *testing.T) {
 	t.Run("Push", func(t *testing.T) { test(t, "reply") })
 }
 
+// A consumer's delivery loop can take the consumer's lock in the middle of an update, and holds it while it searches.
+// The rest of the update waits for that lock, and no API request waits behind it.
+func TestJetStreamClusterConsumerFilterUpdateDoesNotBlockAPIRequests(t *testing.T) {
+	c := createJetStreamClusterExplicit(t, "R3S", 3)
+	defer c.shutdown()
+	nc, js := jsClientConnect(t, c.randomServer())
+	defer nc.Close()
+
+	_, err := js.AddStream(&nats.StreamConfig{Name: "TEST", Subjects: []string{"foo", "bar"}, Replicas: 3})
+	require_NoError(t, err)
+	for range 3 {
+		for _, subj := range []string{"foo", "bar"} {
+			_, err = js.Publish(subj, nil)
+			require_NoError(t, err)
+		}
+	}
+	_, err = js.AddConsumer("TEST", &nats.ConsumerConfig{
+		Durable:       "C",
+		FilterSubject: "foo",
+		DeliverPolicy: nats.DeliverByStartSequencePolicy,
+		OptStartSeq:   3,
+		AckPolicy:     nats.AckExplicitPolicy,
+	})
+	require_NoError(t, err)
+	// The stream's leader answers for the stream, so have it lead the consumer too.
+	s := c.streamLeader(globalAccountName, "TEST")
+	c.stepDownConsumerLeader(nc, globalAccountName, "TEST", "C", s)
+	mset, err := s.globalAccount().lookupStream("TEST")
+	require_NoError(t, err)
+	o := mset.lookupConsumer("C")
+	require_NotNil(t, o)
+
+	// The update's count of pending messages waits for this block.
+	fs := mset.store.(*fileStore)
+	fs.mu.Lock()
+	mb := fs.blks[0]
+	_, err = fs.newMsgBlockForWrite()
+	fs.mu.Unlock()
+	require_NoError(t, err)
+	mb.mu.RLock()
+	release := sync.OnceFunc(mb.mu.RUnlock)
+	defer release()
+
+	// The request that made the consumer has no answer yet.
+	oca := o.consumerAssignment()
+	oca.clearResponded()
+	sjs := s.getJetStream()
+	sjs.mu.RLock()
+	ca := oca.clone()
+	sjs.mu.RUnlock()
+	cfg := *ca.Config
+	cfg.FilterSubject = "bar"
+	ca.Config = &cfg
+	updated := make(chan struct{})
+	go func() {
+		sjs.processClusterCreateConsumer(oca, ca, nil, true)
+		close(updated)
+	}()
+	waitForBlockWaiter(t, mb)
+
+	// Keep the update from js.mu until the consumer's lock is taken again, as its delivery loop can do. The answer to
+	// the first request goes out in that time.
+	sjs.mu.Lock()
+	unlockJS := sync.OnceFunc(sjs.mu.Unlock)
+	defer unlockJS()
+	release()
+	o.mu.Lock()
+	unlock := sync.OnceFunc(o.mu.Unlock)
+	defer unlock()
+	require_Equal(t, o.cfg.FilterSubject, "bar")
+	oca.markResponded()
+	unlockJS()
+
+	// Give the update time to take js.mu, if it waits for the consumer with it.
+	_ = checkForErr(500*time.Millisecond, time.Millisecond, func() error {
+		if sjs.mu.TryLock() {
+			sjs.mu.Unlock()
+			return errors.New("js.mu is free")
+		}
+		return nil
+	})
+	changed := make(chan struct{})
+	go func() {
+		sjs.mu.Lock()
+		defer sjs.mu.Unlock()
+		close(changed)
+	}()
+	if _, err = nc.Request(fmt.Sprintf(JSApiStreamInfoT, "TEST"), nil, 2*time.Second); err != nil {
+		t.Fatalf("an API request waited for a consumer's search: %v", err)
+	}
+	unlock()
+	require_ChanRead(t, changed, 5*time.Second)
+	require_ChanRead(t, updated, 5*time.Second)
+
+	// The update has seen the answer, so it carries nothing over from the first request.
+	require_True(t, o.consumerAssignment() == ca)
+	require_Equal(t, o.info().NumPending, 2)
+}
+
 func TestJetStreamClusterDurableStreamMirror(t *testing.T) {
 	test := func(t *testing.T, replicas int, retention RetentionPolicy) {
 		var s *Server
