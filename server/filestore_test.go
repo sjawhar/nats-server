@@ -8102,9 +8102,9 @@ type numPendingStall struct {
 	result  func() (total, validThrough uint64)
 }
 
-// forEachNumPendingStall runs a test for each form of count.
-func forEachNumPendingStall(t *testing.T, test func(t *testing.T, c numPendingStall)) {
-	for _, sseq := range []uint64{60, 150} {
+// forEachNumPendingStall runs a test for each form of count from each of the sequences.
+func forEachNumPendingStall(t *testing.T, sseqs []uint64, test func(t *testing.T, c numPendingStall)) {
+	for _, sseq := range sseqs {
 		for _, filter := range []string{"foo.x", "foo.*"} {
 			for _, multi := range []bool{false, true} {
 				t.Run(fmt.Sprintf("from=%d/filter=%s/multi=%v", sseq, filter, multi), func(t *testing.T) {
@@ -8186,7 +8186,7 @@ func forEachNumPendingStall(t *testing.T, test func(t *testing.T, c numPendingSt
 // A count adds up what it found in each block. It does not go over the blocks once more when it holds the store's
 // lock, which takes long with many filters, and longer when their per-subject state has expired since.
 func TestFileStoreNumPendingCountsEachBlockOnce(t *testing.T) {
-	forEachNumPendingStall(t, func(t *testing.T, c numPendingStall) {
+	forEachNumPendingStall(t, []uint64{60, 150}, func(t *testing.T, c numPendingStall) {
 		c.counted.mu.Lock()
 		c.counted.fss = nil
 		c.counted.clearCacheAndOffset()
@@ -8246,7 +8246,7 @@ func TestFileStoreNumPendingIsExactWhenBlocksChangeMeanwhile(t *testing.T) {
 		}},
 	} {
 		t.Run(change.name, func(t *testing.T) {
-			forEachNumPendingStall(t, func(t *testing.T, c numPendingStall) {
+			forEachNumPendingStall(t, []uint64{60, 150}, func(t *testing.T, c numPendingStall) {
 				change.apply(t, c)
 				total, validThrough := c.result()
 
@@ -8264,6 +8264,39 @@ func TestFileStoreNumPendingIsExactWhenBlocksChangeMeanwhile(t *testing.T) {
 			})
 		})
 	}
+}
+
+// A count that starts at the middle block reads the blocks from there on. When the store grows by a block meanwhile, the
+// other half is the shorter one, and the count must not turn to that and read it with the store's lock held.
+func TestFileStoreNumPendingFromTheMiddleReadsOneHalf(t *testing.T) {
+	forEachNumPendingStall(t, []uint64{101}, func(t *testing.T, c numPendingStall) {
+		c.fs.mu.RLock()
+		below := slices.Clone(c.fs.blks[:len(c.fs.blks)/2])
+		c.fs.mu.RUnlock()
+		require_True(t, atomic.LoadUint64(&below[len(below)-1].last.seq) < c.sseq)
+		loads := func() (n uint64) {
+			for _, mb := range below {
+				mb.mu.RLock()
+				n += mb.cloads
+				mb.mu.RUnlock()
+			}
+			return n
+		}
+		before := loads()
+		for range 10 {
+			_, _, err := c.fs.StoreMsg("bar.x", nil, bytes.Repeat([]byte("A"), 100), 0)
+			require_NoError(t, err)
+		}
+		c.fs.mu.RLock()
+		middle := len(c.fs.blks) / 2
+		c.fs.mu.RUnlock()
+		require_True(t, middle > len(below))
+
+		c.release()
+		total, _ := c.result()
+		require_Equal(t, total, 50)
+		require_Equal(t, loads(), before)
+	})
 }
 
 // The count of a block is used only while the block holds the messages that were counted, whatever changes them.
