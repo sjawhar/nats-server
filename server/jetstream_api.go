@@ -4041,16 +4041,8 @@ func (s *Server) jsMsgGetRequest(sub *subscription, c *client, _ *Account, subje
 	var sm *StoreMsg
 
 	// Ensure this read request is isolated and doesn't interleave with writes.
-	mset.isolateMu.RLock()
+	seq := mset.isolateRead(&req)
 	defer mset.isolateMu.RUnlock()
-
-	// If AsOfTime is set, perform this first to get the sequence.
-	var seq uint64
-	if req.StartTime != nil {
-		seq = mset.store.GetSeqFromTime(*req.StartTime)
-	} else {
-		seq = req.Seq
-	}
 
 	if seq > 0 && req.NextFor == _EMPTY_ {
 		sm, err = mset.store.LoadMsg(seq, &svp)

@@ -6447,6 +6447,47 @@ func (mset *stream) getDirectMulti(req *JSApiMsgGetRequest, reply string) {
 	mset.outq.send(newJSPubMsg(reply, _EMPTY_, _EMPTY_, hdr, nil, nil, 0))
 }
 
+// isolateRead takes isolateMu for reading and answers the sequence that the request reads from.
+// Every write waits for isolateMu, and a search for the next message of a subject can read many blocks from
+// disk. So such a request searches first, and only then takes the lock and checks what it found.
+func (mset *stream) isolateRead(req *JSApiMsgGetRequest) uint64 {
+	store := mset.store
+	start := func() uint64 {
+		if req.StartTime != nil {
+			return store.GetSeqFromTime(*req.StartTime)
+		}
+		return req.Seq
+	}
+	if req.NextFor == _EMPTY_ {
+		mset.isolateMu.RLock()
+		return start()
+	}
+
+	seq, wc := start(), subjectHasWildcard(req.NextFor)
+	if req.Batch > 0 {
+		// The count that comes with a batch is taken under the lock. This one leaves the blocks' subject state
+		// in memory for it. An error comes back there.
+		_, _, _ = store.NumPending(seq, req.NextFor, false)
+	}
+	var smv StoreMsg
+	for {
+		sm, last, err := store.LoadNextMsg(req.NextFor, wc, seq, &smv)
+		mset.isolateMu.RLock()
+		if err == ErrStoreEOF {
+			// Only messages stored since the search are left to look at.
+			return max(seq, last+1)
+		} else if err != nil {
+			return seq
+		}
+		// Messages are only added at the end, so this one is still the first match unless it was removed.
+		seq = sm.seq
+		if _, err = store.LoadMsg(seq, &smv); err != ErrStoreMsgNotFound && err != errDeletedMsg {
+			return seq
+		}
+		mset.isolateMu.RUnlock()
+	}
+}
+
 // Do actual work on a direct msg request.
 // This could be called in a Go routine if we are inline for a non-client connection.
 func (mset *stream) getDirectRequest(req *JSApiMsgGetRequest, reply string) {
@@ -6460,16 +6501,8 @@ func (mset *stream) getDirectRequest(req *JSApiMsgGetRequest, reply string) {
 	name := mset.getCfgName()
 
 	// Ensure this read request is isolated and doesn't interleave with writes.
-	mset.isolateMu.RLock()
+	seq := mset.isolateRead(req)
 	defer mset.isolateMu.RUnlock()
-
-	var seq uint64
-	// Lookup start seq if AsOfTime is set.
-	if req.StartTime != nil {
-		seq = store.GetSeqFromTime(*req.StartTime)
-	} else {
-		seq = req.Seq
-	}
 
 	wc := subjectHasWildcard(req.NextFor)
 	// For tracking num pending if we are batch.
