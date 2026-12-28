@@ -3714,7 +3714,8 @@ func (o *consumer) infoWithSnapAndReply(snap bool, reply string) *ConsumerInfo {
 		})
 	}
 
-	// Account for the stream's removals so the counts below include them.
+	// Account for what the stream stored and removed so the counts below include it.
+	o.processStreamSignalsLocked()
 	o.processStreamRemovalsLocked()
 	np, err := o.checkNumPending()
 	if err != nil {
@@ -4808,7 +4809,8 @@ func (o *consumer) processNextMsgRequest(reply string, msg, rci []byte) {
 	if mset == nil {
 		return
 	}
-	// A NoWait request is decided from num pending, so account for the stream's removals first.
+	// A NoWait request is decided from num pending, so account for what the stream stored and removed first.
+	o.processStreamSignalsLocked()
 	o.processStreamRemovalsLocked()
 
 	sendErr := func(status int, description string) {
@@ -5235,7 +5237,13 @@ func (o *consumer) getNextMsg() (*jsPubMsg, uint64, error) {
 		// No filter here.
 		sm, sseq, err = o.mset.store.LoadNextMsg(_EMPTY_, false, fseq, &pmsg.StoreMsg)
 	}
-	if sm == nil {
+	// The search can take long, and the stream stores and removes messages beside it. Account for them before
+	// stepping past any, so that the num pending sent with this message includes them.
+	o.processStreamSignalsLocked()
+	if sm != nil {
+		o.processStreamRemovalsExceptLocked(sm.seq)
+	} else {
+		o.processStreamRemovalsLocked()
 		pmsg.returnToPool()
 		pmsg = nil
 	}
@@ -5498,11 +5506,7 @@ func (o *consumer) processInboundAcks(qch chan struct{}) {
 			o.mu.Unlock()
 		case <-o.signals.ch:
 			o.mu.Lock()
-			seqs := o.signals.pop()
-			seqs.Range(func(seq uint64) bool {
-				o.processStreamSignalLocked(seq)
-				return true
-			})
+			o.processStreamSignalsLocked()
 			o.mu.Unlock()
 		case <-ticker.C:
 			o.checkAckFloor()
@@ -7267,6 +7271,13 @@ func (o *consumer) decStreamPending(sseq uint64, subj string) {
 // num pending, the pending deliveries (terminated) and the redelivery counts.
 // Lock should be held.
 func (o *consumer) processStreamRemovalsLocked() {
+	o.processStreamRemovalsExceptLocked(0)
+}
+
+// processStreamRemovalsExceptLocked leaves the removal of one message queued. The delivery loop is about to deliver
+// that message, which takes it off num pending and makes it a pending delivery for the removal to terminate.
+// Lock should be held.
+func (o *consumer) processStreamRemovalsExceptLocked(seq uint64) {
 	rms := o.removals.pop()
 	if rms == nil {
 		return
@@ -7278,6 +7289,10 @@ func (o *consumer) processStreamRemovalsLocked() {
 		return
 	}
 	for _, rm := range rms {
+		if rm.seq == seq {
+			o.removals.push(rm)
+			continue
+		}
 		// Update our cached num pending only if we think deliverMsg has not done so.
 		if rm.seq >= o.sseq && o.isFilteredMatch(rm.subj) {
 			o.npc--
@@ -7370,6 +7385,20 @@ func (o *consumer) processStreamSignal(seq uint64) {
 	}
 	defer o.mu.Unlock()
 	o.processStreamSignalLocked(seq)
+}
+
+// processStreamSignalsLocked accounts for the messages whose signal found the consumer's lock taken.
+// Lock should be held.
+func (o *consumer) processStreamSignalsLocked() {
+	seqs := o.signals.pop()
+	// Num pending is kept on the leader only, and a signal can come in just after it stopped leading.
+	if !o.isLeader() {
+		return
+	}
+	seqs.Range(func(seq uint64) bool {
+		o.processStreamSignalLocked(seq)
+		return true
+	})
 }
 
 // Lock should be held.
