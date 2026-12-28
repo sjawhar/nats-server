@@ -556,6 +556,8 @@ type consumer struct {
 	ackMsgs *ipQueue[*jsAckMsg]
 	// Messages the stream removed, for the leader to account for under its own lock.
 	removals *ipQueue[streamRemoval]
+	// New messages whose signal found the consumer's lock taken, for the leader to account for under it.
+	signals streamSignals
 
 	// for stream signaling when multiple filters are set.
 	sigSubs []string
@@ -1442,6 +1444,7 @@ func (mset *stream) addConsumerWithAssignmentAndMode(config *ConsumerConfig, ona
 	// Create ackMsgs queue now that we have a consumer name
 	o.ackMsgs = newIPQueue[*jsAckMsg](s, fmt.Sprintf("[ACC:%s] consumer '%s' on stream '%s' ackMsgs", accName, o.name, cfg.Name))
 	o.removals = newIPQueue[streamRemoval](s, fmt.Sprintf("[ACC:%s] consumer '%s' on stream '%s' removals", accName, o.name, cfg.Name))
+	o.signals.ch = make(chan struct{}, 1)
 
 	// Create our request waiting queue.
 	if o.isPullMode() {
@@ -1782,6 +1785,7 @@ func (o *consumer) setLeader(isLeader bool, term uint64) error {
 	// Make sure to drain queued up acks.
 	o.ackMsgs.drain()
 	o.removals.drain()
+	o.signals.pop()
 	// Reset amount of acks that need to be processed.
 	atomic.StoreInt64(&o.awl, 0)
 	// Also remove any pending replies since we should not be the one to respond at this point.
@@ -5487,6 +5491,14 @@ func (o *consumer) processInboundAcks(qch chan struct{}) {
 			o.mu.Lock()
 			o.processStreamRemovalsLocked()
 			o.mu.Unlock()
+		case <-o.signals.ch:
+			o.mu.Lock()
+			seqs := o.signals.pop()
+			seqs.Range(func(seq uint64) bool {
+				o.processStreamSignalLocked(seq)
+				return true
+			})
+			o.mu.Unlock()
 		case <-ticker.C:
 			o.checkAckFloor()
 		case <-qch:
@@ -7307,6 +7319,33 @@ func (o *consumer) signalSubs() []string {
 	return subs
 }
 
+// streamSignals holds the sequences of new messages that a consumer has yet to be signalled for.
+// A set takes one bit for each of the stream's messages in its range, however long the consumer is busy.
+type streamSignals struct {
+	mu   sync.Mutex
+	seqs avl.SequenceSet
+	ch   chan struct{}
+}
+
+func (s *streamSignals) push(seq uint64) {
+	s.mu.Lock()
+	s.seqs.Insert(seq)
+	s.mu.Unlock()
+	// Only after the insert, so that whoever is woken finds the sequence.
+	select {
+	case s.ch <- struct{}{}:
+	default:
+	}
+}
+
+func (s *streamSignals) pop() avl.SequenceSet {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	seqs := s.seqs
+	s.seqs.Empty()
+	return seqs
+}
+
 // This is what will be called when our parent stream wants to kick us regarding a new message.
 // We know that this subject matches us by how the parent handles registering us with the signaling sublist,
 // but we must check if we are leader.
@@ -7317,11 +7356,22 @@ func (o *consumer) processStreamSignal(seq uint64) {
 	if !o.leader.Load() {
 		return
 	}
-	o.mu.Lock()
+	// A consumer holds its lock while it counts its pending messages or searches for the next one, and one
+	// goroutine signals all of the stream's consumers. So don't wait here, the consumer sees to it later.
+	if !o.mu.TryLock() {
+		o.signals.push(seq)
+		return
+	}
 	defer o.mu.Unlock()
+	o.processStreamSignalLocked(seq)
+}
+
+// Lock should be held.
+func (o *consumer) processStreamSignalLocked(seq uint64) {
 	if o.mset == nil {
 		return
 	}
+	// A message up to npf is in num pending already, however late its signal comes.
 	if seq > o.npf {
 		o.npc++
 	}
