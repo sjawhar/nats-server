@@ -5695,12 +5695,13 @@ func (mset *stream) storeUpdates(md, bd int64, seq uint64, subj string) {
 		// Batch decrements we need to force consumers to re-calculate num pending.
 		var ss StreamState
 		mset.store.FastState(&ss)
-		mset.clsMu.RLock()
-		for _, o := range mset.cList {
+		// Each count waits for its consumer's lock and can read blocks from disk, and a write waits for clsMu
+		// behind the add or removal of a consumer. So clsMu is held for the list only. A consumer that is added
+		// after counts its pending messages itself.
+		for _, o := range mset.getConsumers() {
 			o.streamNumPendingLocked()
 			o.removeRedeliveredBelow(ss.FirstSeq)
 		}
-		mset.clsMu.RUnlock()
 	}
 
 	if mset.jsa != nil {
