@@ -19975,3 +19975,102 @@ func TestFileStoreSyncsFullBlockBeforeNext(t *testing.T) {
 		})
 	}
 }
+
+// Recovery takes the last sequence from index.db, even if the blocks end before it. Messages in between count as
+// deleted. If a server was catching up when it crashed, its Raft log doesn't have them to replay either, and it
+// would never ask for them again.
+func TestFileStoreFullStateOnlyNamesSyncedMsgs(t *testing.T) {
+	test := func(t *testing.T, fcfg FileStoreConfig) {
+		fcfg.SyncInterval, fcfg.SyncAlways, fcfg.SyncOnFlush = time.Hour, true, true
+		cfg := StreamConfig{Name: "zzz", Subjects: []string{"foo"}, Storage: FileStorage}
+		created := time.Now()
+		fs, err := newFileStoreWithCreated(fcfg, cfg, created, prf(&fcfg), nil)
+		require_NoError(t, err)
+		defer fs.Stop()
+		storeMsgs := func() {
+			t.Helper()
+			for range 5 {
+				_, _, err := fs.StoreMsg("foo", nil, []byte("hello"), 0)
+				require_NoError(t, err)
+			}
+		}
+		storeMsgs()
+		require_NoError(t, fs.FlushAllPending())
+		mb := fs.getFirstBlock()
+		synced, err := os.Stat(mb.mfn)
+		require_NoError(t, err)
+		if fcfg.AsyncFlush {
+			// Without the flush loop, messages stay in the cache until something else flushes them.
+			mb.mu.Lock()
+			close(mb.qch)
+			mb.qch = nil
+			mb.mu.Unlock()
+			checkFor(t, 2*time.Second, 10*time.Millisecond, func() error {
+				mb.mu.RLock()
+				defer mb.mu.RUnlock()
+				if mb.flusher {
+					return errors.New("flush loop still running")
+				}
+				return nil
+			})
+		}
+		storeMsgs()
+		require_Equal(t, mb.pendingWriteSize() > 0, fcfg.AsyncFlush)
+		require_NoError(t, fs.writeFullState())
+		require_Equal(t, mb.pendingWriteSize(), 0)
+
+		// A crash that keeps index.db can still cut off what isn't synced.
+		crashed := fcfg
+		crashed.StoreDir = t.TempDir()
+		require_NoError(t, os.CopyFS(crashed.StoreDir, os.DirFS(fcfg.StoreDir)))
+		mb.mu.RLock()
+		needSync := mb.needSync
+		mb.mu.RUnlock()
+		if needSync {
+			blk := filepath.Join(crashed.StoreDir, msgDir, filepath.Base(mb.mfn))
+			require_NoError(t, os.Truncate(blk, synced.Size()))
+		}
+		cfs, err := newFileStoreWithCreated(crashed, cfg, created, prf(&fcfg), nil)
+		require_NoError(t, err)
+		defer cfs.Stop()
+
+		// The server goes on with catching up to the snapshot, it must ask for everything it doesn't have.
+		var state StreamState
+		cfs.FastState(&state)
+		mset := &stream{node: &raft{id: "A"}}
+		sreq := mset.calculateSyncRequest(&state, &StreamReplicatedState{LastSeq: 20}, 0)
+		require_True(t, sreq != nil)
+		for seq := uint64(1); seq < sreq.FirstSeq; seq++ {
+			_, err = cfs.LoadMsg(seq, nil)
+			require_NoError(t, err)
+		}
+
+		// If the block can't be synced the state must not be written.
+		fn := filepath.Join(fcfg.StoreDir, msgDir, streamStreamStateFile)
+		before, err := os.ReadFile(fn)
+		require_NoError(t, err)
+		storeMsgs()
+		mb.mu.Lock()
+		mb.mfd.Close()
+		mb.mu.Unlock()
+		require_Error(t, fs.writeFullState(), os.ErrClosed)
+		// Also not once the file could be opened and synced again, what it lost is still missing.
+		mb.mu.Lock()
+		mb.mfd = nil
+		mb.mu.Unlock()
+		require_True(t, fs.writeFullState() != nil)
+		after, err := os.ReadFile(fn)
+		require_NoError(t, err)
+		require_True(t, bytes.Equal(before, after))
+		_, _, err = fs.StoreMsg("foo", nil, []byte("hello"), 0)
+		require_Error(t, err, os.ErrClosed)
+	}
+	for _, async := range []bool{false, true} {
+		t.Run(fmt.Sprintf("AsyncFlush=%v", async), func(t *testing.T) {
+			testFileStoreAllPermutations(t, func(t *testing.T, fcfg FileStoreConfig) {
+				fcfg.AsyncFlush = async
+				test(t, fcfg)
+			})
+		})
+	}
+}
