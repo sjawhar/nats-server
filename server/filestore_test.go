@@ -20074,3 +20074,57 @@ func TestFileStoreFullStateOnlyNamesSyncedMsgs(t *testing.T) {
 		})
 	}
 }
+
+// What a failed sync loses is no longer pending in the kernel, so no later sync notices. The state must not name it,
+// also not if the server is stopped to get it out of the error.
+func TestFileStoreNoFullStateAfterFailedSync(t *testing.T) {
+	for _, syncAlways := range []bool{false, true} {
+		t.Run(fmt.Sprintf("SyncAlways=%v", syncAlways), func(t *testing.T) {
+			testFileStoreAllPermutations(t, func(t *testing.T, fcfg FileStoreConfig) {
+				fcfg.SyncInterval, fcfg.SyncAlways, fcfg.SyncOnFlush = time.Hour, syncAlways, syncAlways
+				cfg := StreamConfig{Name: "zzz", Subjects: []string{"foo"}, Storage: FileStorage}
+				created := time.Now()
+				fs, err := newFileStoreWithCreated(fcfg, cfg, created, prf(&fcfg), nil)
+				require_NoError(t, err)
+				defer fs.Stop()
+				storeMsgs := func() {
+					t.Helper()
+					for range 5 {
+						_, _, err := fs.StoreMsg("foo", nil, []byte("hello"), 0)
+						require_NoError(t, err)
+					}
+				}
+				storeMsgs()
+				require_NoError(t, fs.writeFullState())
+				fn := filepath.Join(fcfg.StoreDir, msgDir, streamStreamStateFile)
+				before, err := os.ReadFile(fn)
+				require_NoError(t, err)
+
+				storeMsgs()
+				mb := fs.getFirstBlock()
+				mb.mu.Lock()
+				mb.needSync = true
+				mb.mfd.Close()
+				mb.mu.Unlock()
+				fs.syncBlocks()
+				require_Error(t, fs.FlushAllPending(), os.ErrClosed)
+				// From here on the block can be opened and synced again.
+				mb.mu.Lock()
+				mb.mfd = nil
+				mb.mu.Unlock()
+				require_NoError(t, fs.Stop())
+				after, err := os.ReadFile(fn)
+				require_NoError(t, err)
+				require_Equal(t, bytes.Equal(before, after), syncAlways)
+
+				// The next start takes what the blocks hold.
+				fs, err = newFileStoreWithCreated(fcfg, cfg, created, prf(&fcfg), nil)
+				require_NoError(t, err)
+				defer fs.Stop()
+				state := fs.State()
+				require_Equal(t, state.Msgs, 10)
+				require_Equal(t, state.LastSeq, 10)
+			})
+		})
+	}
+}
