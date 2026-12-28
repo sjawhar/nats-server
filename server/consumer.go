@@ -559,7 +559,7 @@ type consumer struct {
 	// New messages whose signal found the consumer's lock taken, for the leader to account for under it.
 	signals streamSignals
 
-	// for stream signaling when multiple filters are set.
+	// for stream signaling when multiple filters are set, guarded by mset.clsMu.
 	sigSubs []string
 
 	// Priority groups
