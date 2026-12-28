@@ -22396,9 +22396,18 @@ func TestJetStreamRecoversStreamFirstSeqWhenNotEmpty(t *testing.T) {
 
 	require_NoError(t, s.restartJetStream())
 
-	si, err = js.StreamInfo("TEST")
-	require_NoError(t, err)
-	require_Equal(t, si.State.Msgs, 500)
+	// The last delete is mangled too. The acked message comes back, and the
+	// interest check of the consumer's new leader removes it in the background.
+	checkFor(t, 5*time.Second, 10*time.Millisecond, func() error {
+		si, err = js.StreamInfo("TEST")
+		if err != nil {
+			return err
+		}
+		if si.State.Msgs != 500 {
+			return fmt.Errorf("expected 500 messages, got %d", si.State.Msgs)
+		}
+		return nil
+	})
 	require_Equal(t, si.State.FirstSeq, 501)
 	require_Equal(t, si.State.LastSeq, 1000)
 }
