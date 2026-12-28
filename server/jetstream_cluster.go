@@ -4157,6 +4157,10 @@ retry:
 		}
 
 		cfg := &RaftConfig{Name: rgName, Store: storeDir, Log: store, Track: true, Managed: true, Recovering: recovering, ScaleUp: rgScaleUp}
+		// Only for streams: not for consumers, nor for the meta group, which isn't created here.
+		if storage == FileStorage && s.getOpts().SyncAlways && labels["type"] == "stream" {
+			cfg.EntryInterval = streamEntryInterval
+		}
 
 		if _, err := readPeerState(s.diskIOSemaphore(), storeDir); err != nil {
 			s.bootstrapRaftNode(cfg, rgPeers, true)

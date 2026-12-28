@@ -286,6 +286,8 @@ type raft struct {
 	overrunCount uint64 // Counter of how many times we were overrun, either as follower or as leader.
 
 	fastPathTerm atomic.Uint64 // Term accepting fast path proposals, zero when closed.
+
+	eintvl time.Duration // Least time between two log entries made from proposals, zero if disabled.
 }
 
 type proposedEntry struct {
@@ -377,6 +379,10 @@ type RaftConfig struct {
 
 	// SyncCommit syncs the persisted commit to disk, used with SyncAlways.
 	SyncCommit bool
+
+	// EntryInterval is the least time between two log entries a leader with followers makes from proposals.
+	// A proposal that comes sooner waits, and shares the next entry with the others that wait. Zero disables this.
+	EntryInterval time.Duration
 
 	// NewTransport creates the transport used for Raft node communication.
 	// This is mainly for tests to inject a custom transport.
@@ -534,6 +540,7 @@ func (s *Server) initRaftNode(accName string, cfg *RaftConfig, labels pprofLabel
 		leadc:    make(chan leadChange, 1),
 		observer: cfg.Observer,
 		scaleUp:  cfg.ScaleUp,
+		eintvl:   cfg.EntryInterval,
 	}
 
 	if cfg.NewTransport != nil {
@@ -3732,6 +3739,10 @@ const (
 	maxBatchEntries = 4096 // larger batches showed no benefit
 )
 
+// streamEntryInterval is the EntryInterval of the streams' Raft groups if sync_interval is always.
+// Every log entry costs each follower a synced write then. Tests change it.
+var streamEntryInterval = 10 * time.Millisecond
+
 func (n *raft) runAsLeader() {
 	if n.State() == Closed {
 		return
@@ -3772,6 +3783,32 @@ func (n *raft) runAsLeader() {
 	lq := time.NewTicker(lostQuorumCheck)
 	defer lq.Stop()
 
+	// Proposals that wait for the next log entry if there is an interval between entries. They're popped, since
+	// the queue only signals the first proposal pushed onto an empty queue. Otherwise, we'd miss a full batch or
+	// a membership change, and leave proposals without a signal behind if we stop being the leader.
+	var (
+		held      []*proposedEntry
+		heldSz    int
+		lastEntry time.Time
+	)
+	// When we stop being the leader, what still waits is dropped like the proposals in the queue.
+	defer func() { n.prop.recycle(&held) }()
+
+	pace := time.NewTimer(n.eintvl)
+	pace.Stop()
+	defer pace.Stop()
+
+	sendHeld := func() {
+		// We could have been stepped down by another goroutine since these were proposed.
+		if n.State() != Leader {
+			return
+		}
+		pace.Stop()
+		lastEntry = time.Now()
+		n.sendProposals(held, term)
+		held, heldSz = nil, 0
+	}
+
 	for n.State() == Leader {
 		select {
 		case <-n.s.quitCh:
@@ -3785,42 +3822,35 @@ func (n *raft) runAsLeader() {
 			}
 			n.resp.recycle(&ars)
 		case <-n.prop.ch:
-			var entries []*Entry
-
-			es, sz := n.prop.pop(), 0
-			for _, b := range es {
-				if b.term != term {
-					continue
-				}
-				if b.ChangesMembership() {
-					n.sendMembershipChange(b.Entry)
-					continue
-				}
-				entries = append(entries, b.Entry)
-				// Increment size.
-				sz += len(b.Data) + 1
-				// If below thresholds go ahead and send.
-				if sz < maxBatchBytes && len(entries) < maxBatchEntries {
-					continue
-				}
-				n.sendAppendEntry(entries)
-				// Reset our sz and entries.
-				// We need to re-create `entries` because there is a reference
-				// to it in the node's pae map.
-				sz, entries = 0, nil
+			es := n.prop.pop()
+			if n.eintvl == 0 {
+				n.sendProposals(es, term)
+				continue
 			}
-			if len(entries) > 0 {
-				n.sendAppendEntry(entries)
+			if len(es) == 0 {
+				continue
 			}
-			// Respond to any proposals waiting for a confirmation.
+			var membChange bool
 			for _, pe := range es {
-				if pe.term == term && pe.reply != _EMPTY_ {
-					n.sendReply(pe.reply, nil)
-				}
-				pe.returnToPool()
+				heldSz += len(pe.Data) + 1
+				membChange = membChange || pe.ChangesMembership()
 			}
-			n.prop.recycle(&es)
-
+			if held == nil {
+				held = es
+			} else {
+				held = append(held, es...)
+				// Still in progress as part of held, so only recycle the slice.
+				es = es[:0]
+				n.prop.recycle(&es)
+			}
+			wait := n.eintvl - time.Since(lastEntry)
+			if wait <= 0 || membChange || heldSz >= maxBatchBytes || len(held) >= maxBatchEntries || n.ClusterSize() <= 1 {
+				sendHeld()
+			} else {
+				pace.Reset(wait)
+			}
+		case <-pace.C:
+			sendHeld()
 		case <-hb.C:
 			if n.notActive() {
 				n.sendHeartbeat()
@@ -3849,6 +3879,45 @@ func (n *raft) runAsLeader() {
 			n.processAppendEntries()
 		}
 	}
+}
+
+// sendProposals makes log entries from the popped proposals of the given term, sends them, and recycles es.
+func (n *raft) sendProposals(es []*proposedEntry, term uint64) {
+	var entries []*Entry
+
+	sz := 0
+	for _, b := range es {
+		if b.term != term {
+			continue
+		}
+		if b.ChangesMembership() {
+			n.sendMembershipChange(b.Entry)
+			continue
+		}
+		entries = append(entries, b.Entry)
+		// Increment size.
+		sz += len(b.Data) + 1
+		// If below thresholds go ahead and send.
+		if sz < maxBatchBytes && len(entries) < maxBatchEntries {
+			continue
+		}
+		n.sendAppendEntry(entries)
+		// Reset our sz and entries.
+		// We need to re-create `entries` because there is a reference
+		// to it in the node's pae map.
+		sz, entries = 0, nil
+	}
+	if len(entries) > 0 {
+		n.sendAppendEntry(entries)
+	}
+	// Respond to any proposals waiting for a confirmation.
+	for _, pe := range es {
+		if pe.term == term && pe.reply != _EMPTY_ {
+			n.sendReply(pe.reply, nil)
+		}
+		pe.returnToPool()
+	}
+	n.prop.recycle(&es)
 }
 
 // Quorum reports the quorum status. Will be called on former leaders.
