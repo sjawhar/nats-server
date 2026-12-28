@@ -4535,17 +4535,18 @@ func (fs *fileStore) numPendingBlocksBefore(sseq uint64, seqStart, blkStart, blk
 }
 
 // numPendingBlocks returns the blocks whose per-subject state NumPending reads for the same
-// arguments, chosen as NumPending chooses them, or none when it reads at most one block.
+// arguments, chosen as NumPending chooses them, or none when it reads at most one block. When it has chosen, up tells
+// whether these are the blocks from the starting one on, or the ones below it.
 // Lock should not be held.
-func (fs *fileStore) numPendingBlocks(sseq uint64, filter string, lastPerSubject bool) []*msgBlock {
+func (fs *fileStore) numPendingBlocks(sseq uint64, filter string, lastPerSubject bool) (blks []*msgBlock, up, chosen bool) {
 	fs.mu.RLock()
 	defer fs.mu.RUnlock()
 	if fs.state.Msgs == 0 || sseq <= fs.state.FirstSeq || sseq > fs.state.LastSeq {
-		return nil
+		return nil, false, false
 	}
 	// Counting every subject, or one message per subject, reads at most the first block.
 	if filter == _EMPTY_ || filter == fwcs || lastPerSubject || fs.cfg.MaxMsgsPer == 1 {
-		return nil
+		return nil, false, false
 	}
 	seqStart, _ := fs.selectMsgBlockWithIndex(sseq)
 	if seqStart < 0 {
@@ -4557,38 +4558,39 @@ func (fs *fileStore) numPendingBlocks(sseq uint64, filter string, lastPerSubject
 		// A literal filter for the stream's only subject counts every subject.
 		info, ok := fs.psim.Find(stringToBytes(filter))
 		if !ok || fs.psim.Size() == 1 {
-			return nil
+			return nil, false, false
 		}
 		blkStart = sort.Search(len(fs.blks), func(i int) bool { return fs.blks[i].index >= info.fblk })
 		blkEnd = sort.Search(len(fs.blks), func(i int) bool { return fs.blks[i].index > info.lblk })
 		if seqStart >= blkEnd || seqStart < blkStart {
-			return nil
+			return nil, false, false
 		}
 		start = info.fblk
 	}
 	if seqStart >= len(fs.blks)/2 {
-		return append([]*msgBlock(nil), fs.blks[max(seqStart, blkStart):blkEnd]...)
+		return append([]*msgBlock(nil), fs.blks[max(seqStart, blkStart):blkEnd]...), true, true
 	}
 	if wc {
 		fs.psim.Match(stringToBytes(filter), func(_ []byte, psi *psi) {
 			start = min(start, psi.fblk)
 		})
 	}
-	return fs.numPendingBlocksBefore(sseq, seqStart, blkStart, blkEnd, start)
+	return fs.numPendingBlocksBefore(sseq, seqStart, blkStart, blkEnd, start), false, true
 }
 
 // numPendingMultiBlocks returns the blocks whose per-subject state NumPendingMulti reads for the
-// same arguments, chosen as NumPendingMulti chooses them, or none when it reads at most one block.
+// same arguments, chosen as NumPendingMulti chooses them, or none when it reads at most one block. When it has chosen,
+// up tells whether these are the blocks from the starting one on, or the ones below it.
 // Lock should not be held.
-func (fs *fileStore) numPendingMultiBlocks(sseq uint64, sl *gsl.SimpleSublist, lastPerSubject bool) []*msgBlock {
+func (fs *fileStore) numPendingMultiBlocks(sseq uint64, sl *gsl.SimpleSublist, lastPerSubject bool) (blks []*msgBlock, up, chosen bool) {
 	fs.mu.RLock()
 	defer fs.mu.RUnlock()
 	if fs.state.Msgs == 0 || sseq <= fs.state.FirstSeq || sseq > fs.state.LastSeq {
-		return nil
+		return nil, false, false
 	}
 	// Counting every subject, or one message per subject, reads at most the first block.
 	if sl == nil || lastPerSubject || fs.cfg.MaxMsgsPer == 1 || fs.psim.Size() == 1 {
-		return nil
+		return nil, false, false
 	}
 	seqStart, _ := fs.selectMsgBlockWithIndex(sseq)
 	if seqStart < 0 {
@@ -4602,23 +4604,24 @@ func (fs *fileStore) numPendingMultiBlocks(sseq uint64, sl *gsl.SimpleSublist, l
 		return true
 	})
 	if !matched {
-		return nil
+		return nil, false, false
 	}
 	blkStart := sort.Search(len(fs.blks), func(i int) bool { return fs.blks[i].index >= start })
 	blkEnd := sort.Search(len(fs.blks), func(i int) bool { return fs.blks[i].index > stop })
 	if seqStart >= blkEnd || seqStart < blkStart {
-		return nil
+		return nil, false, false
 	}
 	if seqStart >= len(fs.blks)/2 {
-		return append([]*msgBlock(nil), fs.blks[max(seqStart, blkStart):blkEnd]...)
+		return append([]*msgBlock(nil), fs.blks[max(seqStart, blkStart):blkEnd]...), true, true
 	}
-	return fs.numPendingBlocksBefore(sseq, seqStart, blkStart, blkEnd, start)
+	return fs.numPendingBlocksBefore(sseq, seqStart, blkStart, blkEnd, start), false, true
 }
 
 // NumPending will return the number of pending messages matching the filter subject starting at sequence.
 // Optimized for stream num pending calculations for consumers.
 func (fs *fileStore) NumPending(sseq uint64, filter string, lastPerSubject bool) (total, validThrough uint64, err error) {
-	counts := countBlocks(fs.numPendingBlocks(sseq, filter, lastPerSubject), func(fss *stree.SubjectTree[SimpleState]) (n uint64) {
+	blks, up, chosen := fs.numPendingBlocks(sseq, filter, lastPerSubject)
+	counts := countBlocks(blks, func(fss *stree.SubjectTree[SimpleState]) (n uint64) {
 		fss.Match(stringToBytes(filter), func(_ []byte, ss *SimpleState) { n += ss.Msgs })
 		return n
 	})
@@ -4819,7 +4822,11 @@ func (fs *fileStore) NumPending(sseq uint64, filter string, lastPerSubject bool)
 	}
 
 	// If we would need to scan more from the beginning, revert back to calculating directly here.
-	if seqStart >= (len(fs.blks) / 2) {
+	// The middle can move while the blocks are counted, so stay with the half that is counted.
+	if !chosen {
+		up = seqStart >= len(fs.blks)/2
+	}
+	if up {
 		for i := max(seqStart, blkStart); i < blkEnd; i++ {
 			mb := fs.blks[i]
 			mb.mu.Lock()
@@ -4971,7 +4978,8 @@ func (fs *fileStore) NumPending(sseq uint64, filter string, lastPerSubject bool)
 // Optimized for stream num pending calculations for consumers with lots of filtered subjects.
 // Subjects should not overlap, this property is held when doing multi-filtered consumers.
 func (fs *fileStore) NumPendingMulti(sseq uint64, sl *gsl.SimpleSublist, lastPerSubject bool) (total, validThrough uint64, err error) {
-	counts := countBlocks(fs.numPendingMultiBlocks(sseq, sl, lastPerSubject), func(fss *stree.SubjectTree[SimpleState]) (n uint64) {
+	blks, up, chosen := fs.numPendingMultiBlocks(sseq, sl, lastPerSubject)
+	counts := countBlocks(blks, func(fss *stree.SubjectTree[SimpleState]) (n uint64) {
 		stree.IntersectGSL(fss, sl, func(_ []byte, ss *SimpleState) bool {
 			n += ss.Msgs
 			return true
@@ -5171,7 +5179,11 @@ func (fs *fileStore) NumPendingMulti(sseq uint64, sl *gsl.SimpleSublist, lastPer
 	}
 
 	// If we would need to scan more from the beginning, revert back to calculating directly here.
-	if seqStart >= (len(fs.blks) / 2) {
+	// The middle can move while the blocks are counted, so stay with the half that is counted.
+	if !chosen {
+		up = seqStart >= len(fs.blks)/2
+	}
+	if up {
 		for i := max(seqStart, blkStart); i < blkEnd; i++ {
 			var shouldExpire bool
 			mb := fs.blks[i]
