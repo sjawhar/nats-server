@@ -14210,9 +14210,10 @@ func (mset *stream) processSnapshot(snap *StreamReplicatedState, index uint64) (
 		if sub != nil {
 			s.sysUnsubscribe(sub)
 		}
-		// Make sure any consumers are updated for the pending amounts.
-		mset.mu.Lock()
-		for _, o := range mset.consumers {
+		// Make sure any consumers are updated for the pending amounts. Each count waits for its consumer's lock
+		// and can read blocks from disk, so don't hold the stream's lock. Applies are still paused, so nothing
+		// is stored meanwhile. A consumer that is added after the list was taken counts by itself.
+		for _, o := range mset.getConsumers() {
 			o.mu.Lock()
 			o.streamNumPending()
 			// Caught up messages aren't signaled, so wake a leader that's waiting to deliver.
@@ -14221,7 +14222,6 @@ func (mset *stream) processSnapshot(snap *StreamReplicatedState, index uint64) (
 			}
 			o.mu.Unlock()
 		}
-		mset.mu.Unlock()
 
 		// If we are interest based make sure to check our ack floor state.
 		// We will delay a bit to allow consumer states to also catchup.
