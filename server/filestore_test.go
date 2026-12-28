@@ -19877,9 +19877,11 @@ func TestFileStoreSyncDeletedAccountingAndNumPending(t *testing.T) {
 			require_Equal(t, len(cList), 2)
 
 			for _, o := range cList {
-				o.mu.RLock()
+				o.mu.Lock()
+				// The removals are queued on the consumer, and whatever reads num pending accounts for them first.
+				o.processStreamRemovalsLocked()
 				npc, sseq, filter := o.npc, o.sseq, o.cfg.FilterSubject
-				o.mu.RUnlock()
+				o.mu.Unlock()
 
 				expected, _, err := fs.NumPending(sseq, filter, false)
 				require_NoError(t, err)
