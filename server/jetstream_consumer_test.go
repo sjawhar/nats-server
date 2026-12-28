@@ -11936,6 +11936,39 @@ func TestJetStreamConsumerNoWaitNoMessagesOnEosWithDeliveredMsgs(t *testing.T) {
 	require_Equal(t, msg.Header.Get("Description"), "No Messages")
 }
 
+// Messages are removed while a consumer reads the blocks for its count of pending messages. The count leaves them
+// out, and their removals, which the consumer has queued meanwhile, aren't taken off it again.
+func TestJetStreamConsumerCountsMessagesRemovedDuringTheCountOnce(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		sseq    uint64
+		stalled int
+		removed []uint64
+		want    uint64
+	}{
+		{"PendingMessages", 16, 6, []uint64{16, 22}, 4},
+		{"OldestBlock", 10, 2, []uint64{1, 2, 3}, 10},
+		{"OldestBlockAndPendingMessage", 10, 2, []uint64{1, 2, 3, 10}, 9},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			s := RunBasicJetStreamServer(t)
+			defer s.Shutdown()
+
+			mset, blks := addStreamInBlocks(t, s)
+			added, release := addStalledConsumer(t, mset, blks[test.stalled], test.sseq)
+			defer release()
+			for _, seq := range test.removed {
+				removed, err := mset.store.RemoveMsg(seq)
+				require_NoError(t, err)
+				require_True(t, removed)
+			}
+			release()
+			o := require_ChanRead(t, added, 5*time.Second)
+			require_Equal(t, o.info().NumPending, test.want)
+		})
+	}
+}
+
 func TestJetStreamConsumerEfficientInterestStateCheck(t *testing.T) {
 	s := RunBasicJetStreamServer(t)
 	defer s.Shutdown()
