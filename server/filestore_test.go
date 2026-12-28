@@ -50,6 +50,7 @@ import (
 	"github.com/nats-io/nats-server/v2/server/ats"
 	"github.com/nats-io/nats-server/v2/server/avl"
 	"github.com/nats-io/nats-server/v2/server/gsl"
+	"github.com/nats-io/nats-server/v2/server/stree"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nuid"
 )
@@ -8323,6 +8324,111 @@ func TestFileStoreNumPendingIsExactWhenBlocksChangeMeanwhile(t *testing.T) {
 			})
 		})
 	}
+}
+
+// The count of a block is used only while the block holds the messages that were counted, whatever changes them.
+func TestFileStoreBlockCountsNoticeEveryChange(t *testing.T) {
+	fs, err := newFileStore(
+		FileStoreConfig{StoreDir: t.TempDir(), BlockSize: 1024},
+		StreamConfig{Name: "TEST", Subjects: []string{"foo", "bar"}, Storage: FileStorage})
+	require_NoError(t, err)
+	defer fs.Stop()
+
+	msg := bytes.Repeat([]byte("A"), 100)
+	store := func(n uint64) error {
+		for range n {
+			subj := "foo"
+			if rand.IntN(2) == 0 {
+				subj = "bar"
+			}
+			if _, _, err := fs.StoreMsg(subj, nil, msg, 0); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	ignoreGone := func(_ bool, err error) error {
+		if err == ErrStoreMsgNotFound {
+			return nil
+		}
+		return err
+	}
+	var state StreamState
+	anySeq := func() uint64 { return state.FirstSeq + rand.Uint64N(state.LastSeq-state.FirstSeq+1) }
+	changes := []struct {
+		name  string
+		apply func() error
+	}{
+		{"store", func() error { return store(1 + rand.Uint64N(5)) }},
+		{"remove", func() error { return ignoreGone(fs.RemoveMsg(anySeq())) }},
+		{"erase", func() error { return ignoreGone(fs.EraseMsg(anySeq())) }},
+		{"skip", func() error {
+			_, err := fs.SkipMsg(state.LastSeq + 1)
+			return err
+		}},
+		{"compact", func() error {
+			_, err := fs.Compact(state.FirstSeq + 1 + rand.Uint64N(5))
+			return err
+		}},
+		{"purge a subject", func() error {
+			_, err := fs.PurgeEx("foo", state.FirstSeq+1+rand.Uint64N(20), 0)
+			return err
+		}},
+		{"truncate and store again", func() error {
+			n := 1 + rand.Uint64N(5)
+			if err := fs.Truncate(state.LastSeq - n); err != nil {
+				return err
+			}
+			return store(n)
+		}},
+		{"drop the subject state", func() error {
+			for _, mb := range fs.blks {
+				mb.mu.Lock()
+				mb.fss = nil
+				mb.mu.Unlock()
+			}
+			return nil
+		}},
+	}
+	var used, unused int
+	for range 500 {
+		if fs.FastState(&state); state.Msgs < 40 {
+			require_NoError(t, store(60))
+			fs.FastState(&state)
+		}
+		counts := countBlocks(slices.Clone(fs.blks), func(fss *stree.SubjectTree[SimpleState]) uint64 {
+			if ss, ok := fss.Find([]byte("foo")); ok {
+				return ss.Msgs
+			}
+			return 0
+		})
+		change := changes[rand.IntN(len(changes))]
+		if err := change.apply(); err != nil {
+			t.Fatalf("%s: %v", change.name, err)
+		}
+		for _, mb := range slices.Clone(fs.blks) {
+			mb.mu.Lock()
+			n, ok := counts.matches(mb)
+			mb.mu.Unlock()
+			if !ok {
+				unused++
+				continue
+			}
+			used++
+			var want uint64
+			var smv StoreMsg
+			for seq := atomic.LoadUint64(&mb.first.seq); seq <= atomic.LoadUint64(&mb.last.seq); seq++ {
+				if sm, err := fs.LoadMsg(seq, &smv); err == nil && sm.subj == "foo" {
+					want++
+				}
+			}
+			if n != want {
+				t.Fatalf("after %s the block's count is %d, and it holds %d", change.name, n, want)
+			}
+		}
+	}
+	require_True(t, used > 0)
+	require_True(t, unused > 0)
 }
 
 // Since 2.10 we no longer have fss, and the approach for calculating NumPending would branch
