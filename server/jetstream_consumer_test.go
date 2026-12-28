@@ -3592,6 +3592,63 @@ func TestJetStreamConsumerWithMultipleStartOptions(t *testing.T) {
 	}
 }
 
+// Whether a NoWait pull request gets a message is up to the stream, not to the count of pending messages.
+func TestJetStreamConsumerNoWaitFindsMessageMissingFromNumPending(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+	nc, js := jsClientConnect(t, s)
+	defer nc.Close()
+
+	_, err := js.AddStream(&nats.StreamConfig{Name: "TEST", Subjects: []string{"foo", "bar"}})
+	require_NoError(t, err)
+	mset, err := s.globalAccount().lookupStream("TEST")
+	require_NoError(t, err)
+	o, err := mset.addConsumer(&ConsumerConfig{Durable: "C", FilterSubject: "foo", AckPolicy: AckExplicit, MaxAckPending: 1})
+	require_NoError(t, err)
+	pull := func() *nats.Msg {
+		t.Helper()
+		msg, err := nc.Request("$JS.API.CONSUMER.MSG.NEXT.TEST.C", []byte(`{"batch":1,"no_wait":true}`), 2*time.Second)
+		require_NoError(t, err)
+		return msg
+	}
+	// atEnd tells whether the next request is refused without a search.
+	atEnd := func() bool {
+		last := mset.lastSeq()
+		o.mu.RLock()
+		defer o.mu.RUnlock()
+		return o.sseq > last
+	}
+
+	_, err = js.Publish("foo", []byte("1"))
+	require_NoError(t, err)
+	checkFor(t, 5*time.Second, time.Millisecond, func() error {
+		if np := o.info().NumPending; np != 1 {
+			return fmt.Errorf("%d messages are pending, want 1", np)
+		}
+		return nil
+	})
+	o.mu.Lock()
+	o.npc = 0
+	o.mu.Unlock()
+	msg := pull()
+	require_Equal(t, msg.Header.Get("Status"), _EMPTY_)
+	require_Equal(t, string(msg.Data), "1")
+
+	// At its limit of unacknowledged messages the consumer refuses at once, also short of the stream's end.
+	_, err = js.Publish("bar", nil)
+	require_NoError(t, err)
+	require_False(t, atEnd())
+	require_Equal(t, pull().Header.Get("Status"), "404")
+	require_False(t, atEnd())
+
+	// Below it, one search finds that nothing is left, and brings the consumer to the stream's end.
+	_, err = nc.Request(msg.Reply, AckAck, 2*time.Second)
+	require_NoError(t, err)
+	require_Equal(t, pull().Header.Get("Status"), "404")
+	require_True(t, atEnd())
+	require_Equal(t, pull().Header.Get("Status"), "404")
+}
+
 func TestJetStreamConsumerMaxDeliveries(t *testing.T) {
 	cases := []struct {
 		name    string
