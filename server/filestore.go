@@ -4493,11 +4493,10 @@ func (c blockCounts) matches(mb *msgBlock) (uint64, bool) {
 func (fs *fileStore) countBlocks(blks []*msgBlock, matching func(fss *stree.SubjectTree[SimpleState]) uint64) blockCounts {
 	counts := make(blockCounts, len(blks))
 	for _, mb := range blks {
-		// Stand behind a writer that waits for the store's lock. Its holder can be going over the blocks in this
-		// order, and would otherwise wait for each of the blocks that are read in here.
-		fs.mu.RLock()
-		//lint:ignore SA2001 only the wait counts
-		fs.mu.RUnlock()
+		// Stand behind whoever holds the store's lock, for reading too, and whoever waits for it. A holder can be going
+		// over the blocks in this order, and would otherwise wait for each of the blocks that are read in here.
+		fs.mu.Lock()
+		fs.mu.Unlock() //nolint:staticcheck // Only the wait counts.
 		mb.mu.Lock()
 		if !mb.closed {
 			// Keep only the per-subject state of a block that is read in here.

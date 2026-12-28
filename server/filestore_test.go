@@ -8401,29 +8401,8 @@ func TestFileStoreNumPendingLetsAWriterPassBetweenBlocks(t *testing.T) {
 			return nil
 		})
 
-		// The count reads the block that it waited for, and the disk is slow from the next one on.
-		c.next.mu.RLock()
-		releaseNext := sync.OnceFunc(c.next.mu.RUnlock)
-		defer releaseNext()
-		c.release()
-		checkFor(t, 5*time.Second, time.Millisecond, func() error {
-			c.held.mu.RLock()
-			defer c.held.mu.RUnlock()
-			if c.held.fss == nil {
-				return errors.New("the count has not read its block")
-			}
-			return nil
-		})
-		free := c.takeDisk()
+		free := c.goOnWithoutDisk(t)
 		defer free()
-		releaseNext()
-		// Give the count time to read the next block, if it does.
-		_ = checkForErr(500*time.Millisecond, time.Millisecond, func() error {
-			if c.fs.dios.waiters.Load() == 0 {
-				return errors.New("the count does not wait for the disk")
-			}
-			return nil
-		})
 
 		// The holder of the store's lock comes to that block.
 		go func() {
@@ -20938,4 +20917,160 @@ func TestFileStoreNumPendingWaitsForNoDiskWithStoreLock(t *testing.T) {
 		total, _ := c.result()
 		require_Equal(t, total, 26)
 	})
+}
+
+// goOnWithoutDisk has the count read the block that it waits for. From the next one on the disk gives nothing until the
+// test calls free, so a count that takes that block keeps it.
+func (c numPendingStall) goOnWithoutDisk(t *testing.T) (free func()) {
+	t.Helper()
+	c.next.mu.RLock()
+	releaseNext := sync.OnceFunc(c.next.mu.RUnlock)
+	defer releaseNext()
+	c.release()
+	checkFor(t, 5*time.Second, time.Millisecond, func() error {
+		c.held.mu.RLock()
+		defer c.held.mu.RUnlock()
+		if c.held.fss == nil {
+			return errors.New("the count has not read its block")
+		}
+		return nil
+	})
+	free = c.takeDisk()
+	t.Cleanup(free)
+	releaseNext()
+	// Give the count time to read the next block, if it does.
+	_ = checkForErr(500*time.Millisecond, time.Millisecond, func() error {
+		if c.fs.dios.waiters.Load() == 0 {
+			return errors.New("the count does not wait for the disk")
+		}
+		return nil
+	})
+	return free
+}
+
+// A snapshot of the stream's state holds the store's lock for reading and goes over the blocks. The stream's apply loop
+// takes it, which stores the messages too, so no writer may be waiting that the count would stand behind.
+func TestFileStoreNumPendingLetsAStateSnapshotPassBetweenBlocks(t *testing.T) {
+	forEachNumPendingStall(t, []uint64{60, 150}, func(t *testing.T, c numPendingStall) {
+		// Without a deleted message the snapshot needs no block.
+		_, err := c.fs.RemoveMsg(2)
+		require_NoError(t, err)
+
+		// The snapshot comes to a block that the count has counted, and stays there until the count has moved on.
+		c.counted.mu.Lock()
+		resume := sync.OnceFunc(c.counted.mu.Unlock)
+		defer resume()
+		snapshot := make(chan error, 1)
+		go func() {
+			_, err := c.fs.EncodedStreamState(0, false)
+			snapshot <- err
+		}()
+		checkFor(t, 5*time.Second, time.Millisecond, func() error {
+			if c.fs.mu.TryLock() {
+				c.fs.mu.Unlock()
+				return errors.New("the snapshot does not hold the store's lock")
+			}
+			return nil
+		})
+		free := c.goOnWithoutDisk(t)
+		defer free()
+
+		resume()
+		select {
+		case err := <-snapshot:
+			require_NoError(t, err)
+		case <-time.After(2 * time.Second):
+			t.Fatal("a snapshot of the stream's state waited for a block that the count reads")
+		}
+		free()
+		total, _ := c.result()
+		require_Equal(t, total, (200-c.sseq+1)/2)
+	})
+}
+
+// Counts, holders of the store's lock that go over the blocks, and stores wait for each other. None waits for good, nor
+// when the store closes. The count starts in the middle: near either end it reads only a few blocks.
+func TestFileStoreNumPendingAndBlockWalksEndWhenStoreCloses(t *testing.T) {
+	fs, err := newFileStore(
+		FileStoreConfig{StoreDir: t.TempDir(), BlockSize: 1024},
+		StreamConfig{Name: "TEST", Subjects: []string{"foo.*"}, Storage: FileStorage})
+	require_NoError(t, err)
+	defer fs.Stop()
+	for i := range 300 {
+		_, _, err := fs.StoreMsg(fmt.Sprintf("foo.%d", i%2), nil, bytes.Repeat([]byte("A"), 100), 0)
+		require_NoError(t, err)
+	}
+	_, err = fs.RemoveMsg(2)
+	require_NoError(t, err)
+
+	closing := func() bool {
+		fs.mu.RLock()
+		defer fs.mu.RUnlock()
+		return fs.closing
+	}
+	var wg sync.WaitGroup
+	var rounds [4]atomic.Uint64
+	for i, op := range []func() error{
+		func() error {
+			fs.mu.RLock()
+			blks := slices.Clone(fs.blks)
+			fs.mu.RUnlock()
+			for _, mb := range blks {
+				// A block's subject state never goes without its cache: a read takes a loaded cache for a sign that the
+				// subject state is there too.
+				mb.mu.Lock()
+				if mb.pendingWriteSizeLocked() == 0 {
+					mb.fss = nil
+					mb.clearCacheAndOffset()
+				}
+				mb.mu.Unlock()
+			}
+			total, _, err := fs.NumPending(151, "foo.0", false)
+			if err == nil && total < 75 {
+				err = fmt.Errorf("the count is %d", total)
+			}
+			return err
+		},
+		func() error {
+			_, err := fs.EncodedStreamState(0, false)
+			return err
+		},
+		fs.forceWriteFullState,
+		func() error {
+			// Keep the store small.
+			time.Sleep(time.Millisecond)
+			_, _, err := fs.StoreMsg("foo.0", nil, nil, 0)
+			return err
+		},
+	} {
+		for range 2 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for !fs.isClosed() {
+					// A store that closes answers with an error.
+					if err := op(); err != nil && !closing() {
+						t.Errorf("operation %d: %v", i, err)
+						return
+					}
+					rounds[i].Add(1)
+				}
+			}()
+		}
+	}
+	checkFor(t, 30*time.Second, 10*time.Millisecond, func() error {
+		for i := range rounds {
+			if n := rounds[i].Load(); n < 5 {
+				return fmt.Errorf("operation %d has ended %d times", i, n)
+			}
+		}
+		return nil
+	})
+	require_NoError(t, fs.Stop())
+	ended := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(ended)
+	}()
+	require_ChanRead(t, ended, 10*time.Second)
 }
