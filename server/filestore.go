@@ -12938,6 +12938,15 @@ func (fs *fileStore) _writeFullState(force bool) error {
 			return err
 		}
 	}
+	// A sync that failed before can have lost some of it too, and the one above succeeds without that.
+	if fs.syncAlways.Load() || fs.syncOnFlush.Load() {
+		fs.mu.RLock()
+		err := fs.werr
+		fs.mu.RUnlock()
+		if err != nil {
+			return err
+		}
+	}
 
 	// Write our update index.db
 	// Protect with dios.
