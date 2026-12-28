@@ -13520,3 +13520,207 @@ func TestJetStreamClusterConsumerAssignmentNormalizedOnApply(t *testing.T) {
 		return nil
 	})
 }
+
+// Without the log of its group a server can't know what the group agreed on, so it must not run the consumer
+// next to it. The error must not cost the others the consumer either, or this server its place and its log.
+func TestJetStreamClusterConsumerRaftLogOpenError(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("Requires permission checks")
+	}
+
+	test := func(t *testing.T, mode os.FileMode, restart bool) {
+		c := createJetStreamClusterWithTemplate(t, jsClusterSyncAlwaysTempl, "R3S", 3)
+		defer c.shutdown()
+
+		nc, js := jsClientConnect(t, c.leader())
+		defer nc.Close()
+		_, err := js.AddStream(&nats.StreamConfig{Name: "TEST", Subjects: []string{"foo"}, Replicas: 3})
+		require_NoError(t, err)
+		ccfg := &nats.ConsumerConfig{Durable: "DUR", AckPolicy: nats.AckExplicitPolicy}
+		_, err = js.AddConsumer("TEST", ccfg)
+		require_NoError(t, err)
+		c.waitOnConsumerLeader(globalAccountName, "TEST", "DUR")
+
+		publish := func(n int) {
+			t.Helper()
+			for range n {
+				_, err := js.Publish("foo", nil)
+				require_NoError(t, err)
+			}
+		}
+		sub, err := js.PullSubscribe("foo", "DUR", nats.Bind("TEST", "DUR"))
+		require_NoError(t, err)
+		fetchAndAck := func(first, last uint64) {
+			t.Helper()
+			for i, msg := range fetchMsgs(t, sub, int(last-first+1), 10*time.Second) {
+				meta, err := msg.Metadata()
+				require_NoError(t, err)
+				require_Equal(t, meta.Sequence.Stream, first+uint64(i))
+				require_Equal(t, meta.NumDelivered, 1)
+				require_NoError(t, msg.AckSync())
+			}
+		}
+		publish(10)
+		fetchAndAck(1, 5)
+
+		lookupConsumer := func(s *Server) *consumer {
+			t.Helper()
+			mset, err := s.globalAccount().lookupStream("TEST")
+			require_NoError(t, err)
+			return mset.lookupConsumer("DUR")
+		}
+		cl := c.consumerLeader(globalAccountName, "TEST", "DUR")
+		var rs *Server
+		for _, s := range c.servers {
+			if s != cl && s != c.leader() {
+				rs = s
+			}
+		}
+		snc, _ := jsClientConnect(t, c.leader(), nats.UserInfo("admin", "s3cr3t!"))
+		defer snc.Close()
+		results, err := snc.SubscribeSync(consumerAssignmentSubj)
+		require_NoError(t, err)
+		require_NoError(t, snc.Flush())
+
+		n := lookupConsumer(rs).raftNode().(*raft)
+		dir := n.wal.(*fileStore).fcfg.StoreDir
+		if restart {
+			rs.Shutdown()
+			rs.WaitForShutdown()
+		} else {
+			n.Stop()
+			n.WaitForStop()
+		}
+		blks, err := filepath.Glob(filepath.Join(dir, msgDir, "*.blk"))
+		require_NoError(t, err)
+		require_NotEqual(t, len(blks), 0)
+		chmod := func(mode os.FileMode) {
+			t.Helper()
+			for _, blk := range blks {
+				require_NoError(t, os.Chmod(blk, mode))
+			}
+		}
+		chmod(mode)
+
+		// The update makes each server process the assignment, and the first one to answer can be the one with the error.
+		ccfg.Description = "updated"
+		js.UpdateConsumer("TEST", ccfg)
+		if restart {
+			rs = c.restartServer(rs)
+		}
+		checkAssigned := func(s *Server) error {
+			sjs := s.getJetStream()
+			sjs.mu.RLock()
+			defer sjs.mu.RUnlock()
+			ca := sjs.consumerAssignment(globalAccountName, "TEST", "DUR")
+			if ca == nil {
+				return fmt.Errorf("no consumer assignment on %s", s)
+			} else if ca.Config.Description != ccfg.Description || len(ca.Group.Peers) != 3 {
+				return fmt.Errorf("unexpected consumer assignment on %s: %+v %+v", s, ca.Config, ca.Group)
+			}
+			return nil
+		}
+		checkFor(t, 20*time.Second, 100*time.Millisecond, func() error { return checkAssigned(rs) })
+		checkFor(t, 5*time.Second, 100*time.Millisecond, func() error {
+			if o := lookupConsumer(rs); o != nil {
+				return fmt.Errorf("consumer runs without its log, leader: %v, clustered: %v", o.IsLeader(), o.IsClustered())
+			}
+			return nil
+		})
+		require_Equal(t, rs.healthz(nil).StatusCode, 503)
+
+		// A server only reports the error for an assignment that it didn't recover.
+		if !restart {
+			msg, err := results.NextMsg(5 * time.Second)
+			require_NoError(t, err)
+			var result consumerAssignmentResult
+			require_NoError(t, json.Unmarshal(msg.Data, &result))
+			require_Equal(t, result.Consumer, "DUR")
+			require_True(t, result.Response.Error != nil)
+		}
+
+		// The others go on from where the consumer was.
+		publish(5)
+		fetchAndAck(6, 15)
+		ci, err := js.ConsumerInfo("TEST", "DUR")
+		require_NoError(t, err)
+		require_Equal(t, ci.AckFloor.Stream, 15)
+		for _, s := range c.servers {
+			require_NoError(t, checkAssigned(s))
+		}
+
+		// And the server joins them again once it can open its log.
+		rs.Shutdown()
+		rs.WaitForShutdown()
+		chmod(defaultFilePerms)
+		rs = c.restartServer(rs)
+		c.waitOnServerHealthz(rs)
+		checkFor(t, 10*time.Second, 100*time.Millisecond, func() error {
+			o := lookupConsumer(rs)
+			if o == nil || !o.IsClustered() {
+				return errors.New("consumer is not part of the group")
+			}
+			if state, err := o.store.State(); err != nil {
+				return err
+			} else if state.AckFloor.Stream != 15 {
+				return fmt.Errorf("unexpected ack floor: %+v", state.AckFloor)
+			}
+			return nil
+		})
+	}
+
+	for _, log := range []struct {
+		name string
+		mode os.FileMode
+	}{
+		{"Unreadable", 0},
+	} {
+		t.Run(log.name, func(t *testing.T) {
+			t.Run("Running", func(t *testing.T) { test(t, log.mode, false) })
+			t.Run("Restarted", func(t *testing.T) { test(t, log.mode, true) })
+		})
+	}
+}
+
+func TestJetStreamClusterConsumerScaleUpRaftLogOpenError(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("Requires permission checks")
+	}
+
+	c := createJetStreamClusterExplicit(t, "R3S", 3)
+	defer c.shutdown()
+
+	nc, js := jsClientConnect(t, c.leader())
+	defer nc.Close()
+	_, err := js.AddStream(&nats.StreamConfig{Name: "TEST", Subjects: []string{"foo"}, Replicas: 3})
+	require_NoError(t, err)
+	ccfg := &nats.ConsumerConfig{Durable: "DUR", AckPolicy: nats.AckExplicitPolicy, Replicas: 1}
+	_, err = js.AddConsumer("TEST", ccfg)
+	require_NoError(t, err)
+	c.waitOnConsumerLeader(globalAccountName, "TEST", "DUR")
+
+	// The only server that runs the consumer can't create the log of its new group.
+	cl := c.consumerLeader(globalAccountName, "TEST", "DUR")
+	cjs := cl.getJetStream()
+	dir := filepath.Join(cjs.config.StoreDir, cl.SystemAccount().Name, defaultStoreDirName)
+	require_NoError(t, os.Chmod(dir, 0o500))
+	defer os.Chmod(dir, defaultDirPerms)
+	ccfg.Replicas = 3
+	js.UpdateConsumer("TEST", ccfg, nats.MaxWait(2*time.Second))
+	checkFor(t, 10*time.Second, 100*time.Millisecond, func() error {
+		cjs.mu.RLock()
+		defer cjs.mu.RUnlock()
+		if ca := cjs.consumerAssignment(globalAccountName, "TEST", "DUR"); ca.Config.Replicas != 3 {
+			return errors.New("consumer not scaled up yet")
+		}
+		return nil
+	})
+
+	_, err = js.Publish("foo", nil)
+	require_NoError(t, err)
+	sub, err := js.PullSubscribe("foo", "DUR", nats.Bind("TEST", "DUR"))
+	require_NoError(t, err)
+	for _, msg := range fetchMsgs(t, sub, 1, 10*time.Second) {
+		require_NoError(t, msg.AckSync())
+	}
+}
