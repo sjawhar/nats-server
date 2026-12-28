@@ -8163,12 +8163,13 @@ func waitForBlockWaiter(t *testing.T, mb *msgBlock) {
 }
 
 // numPendingStall is a count of the pending messages on "foo.x", the odd sequences of 1 to 200 in blocks of seven. It
-// has counted one block, and waits for a later one until the test calls release. The first 16 messages are two hours
-// old.
+// has counted the blocks up to a held one, and waits for the lock of that one until the test calls release. It holds no
+// lock then, and doesn't take the store's lock again before it has read the held block. The first 16 messages are two
+// hours old.
 type numPendingStall struct {
 	fs      *fileStore
 	sseq    uint64
-	counted *msgBlock
+	counted *msgBlock // A block before the held one.
 	held    *msgBlock // The block that the count waits for.
 	next    *msgBlock // The block after that one.
 	last    *msgBlock // The last block that the count reads.
@@ -8222,8 +8223,8 @@ func forEachNumPendingStall(t *testing.T, sseqs []uint64, test func(t *testing.T
 
 					sl := gsl.NewSublist[struct{}]()
 					require_NoError(t, sl.Insert(filter, struct{}{}))
-					held.mu.Lock()
-					release := sync.OnceFunc(held.mu.Unlock)
+					held.mu.RLock()
+					release := sync.OnceFunc(held.mu.RUnlock)
 					t.Cleanup(release)
 					type result struct {
 						total, validThrough uint64
@@ -8239,14 +8240,13 @@ func forEachNumPendingStall(t *testing.T, sseqs []uint64, test func(t *testing.T
 						}
 						done <- r
 					}()
-					checkFor(t, 5*time.Second, time.Millisecond, func() error {
-						counted.mu.RLock()
-						defer counted.mu.RUnlock()
-						if counted.cloads == loads {
-							return errors.New("the count has not read the block before the held one")
-						}
-						return nil
-					})
+					// Nothing but the count takes a block's lock for writing here. It passes through the store's lock before
+					// each block, so a test that takes that lock earlier can keep it from the held one.
+					waitForBlockWaiter(t, held)
+					counted.mu.RLock()
+					read := counted.cloads - loads
+					counted.mu.RUnlock()
+					require_Equal(t, read, 1)
 					counting := func() bool { return len(done) > 0 }
 					test(t, numPendingStall{fs, sseq, counted, held, blks[held.index-blks[0].index+1], last, release, counting, func() (uint64, uint64) {
 						r := require_ChanRead(t, done, 5*time.Second)
