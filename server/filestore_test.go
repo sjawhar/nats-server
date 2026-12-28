@@ -8045,8 +8045,9 @@ func TestFileStoreNumPendingCanSkipStartingBlock(t *testing.T) {
 
 // A count of pending messages that has to read blocks in from disk does not hold the store's lock
 // while it reads them, so a reset of the store's state, which a new stream leader makes before it
-// serves, does not wait for the count. Here the count is stalled at a block whose lock the test
-// holds, for a count that reads up from the starting block and for one that reads the blocks below.
+// serves, does not wait for the count, and neither does a new message. Here the count is stalled at a
+// block whose lock the test holds, for a count that reads up from the starting block and for one that
+// reads the blocks below. A count that finds nothing up to the stream's end reads as many blocks.
 func TestFileStoreNumPendingDoesNotHoldStoreLockWhileLoadingBlocks(t *testing.T) {
 	for _, test := range []struct {
 		name   string
@@ -8055,10 +8056,11 @@ func TestFileStoreNumPendingDoesNotHoldStoreLockWhileLoadingBlocks(t *testing.T)
 		sseq   uint64
 		want   uint64
 	}{
-		// The "foo.x" messages are the odd sequences up to 199.
+		// The "foo.x" messages are the odd sequences up to 199. The only "old.x" message is the second one.
 		{"literal-up", "foo.x", false, 150, 25},
 		{"wildcard-up", "foo.*", false, 150, 25},
 		{"multi-up", "foo.*", true, 150, 25},
+		{"wildcard-up-none", "old.*", false, 150, 0},
 		{"literal-below", "foo.x", false, 60, 70},
 		{"wildcard-below", "foo.*", false, 60, 70},
 		{"multi-below", "foo.*", true, 60, 70},
@@ -8066,7 +8068,7 @@ func TestFileStoreNumPendingDoesNotHoldStoreLockWhileLoadingBlocks(t *testing.T)
 		t.Run(test.name, func(t *testing.T) {
 			fs, err := newFileStore(
 				FileStoreConfig{StoreDir: t.TempDir(), BlockSize: 256},
-				StreamConfig{Name: "TEST", Subjects: []string{"foo.x", "bar.x"}, Storage: FileStorage})
+				StreamConfig{Name: "TEST", Subjects: []string{"foo.x", "bar.x", "old.x"}, Storage: FileStorage})
 			require_NoError(t, err)
 			defer fs.Stop()
 			msg := bytes.Repeat([]byte("A"), 100)
@@ -8074,6 +8076,8 @@ func TestFileStoreNumPendingDoesNotHoldStoreLockWhileLoadingBlocks(t *testing.T)
 				subj := "bar.x"
 				if i%2 == 0 {
 					subj = "foo.x"
+				} else if i == 1 {
+					subj = "old.x"
 				}
 				_, _, err = fs.StoreMsg(subj, nil, msg, 0)
 				require_NoError(t, err)
@@ -8130,19 +8134,21 @@ func TestFileStoreNumPendingDoesNotHoldStoreLockWhileLoadingBlocks(t *testing.T)
 				}
 				return nil
 			})
-			reset := make(chan struct{})
+			stored := make(chan error, 1)
 			go func() {
+				_, _, err := fs.StoreMsg("bar.x", nil, msg, 0)
 				fs.ResetState()
-				close(reset)
+				stored <- err
 			}()
 			select {
-			case <-reset:
+			case err = <-stored:
 				release()
 			case <-time.After(2 * time.Second):
 				release()
-				<-reset
-				t.Fatalf("the reset waited for the count to read its blocks")
+				<-stored
+				t.Fatalf("a new message and the reset waited for the count to read its blocks")
 			}
+			require_NoError(t, err)
 			r := <-done
 			require_NoError(t, r.err)
 			require_Equal(t, r.total, test.want)
