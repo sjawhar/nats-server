@@ -51,6 +51,7 @@ import (
 	"github.com/nats-io/nats-server/v2/server/ats"
 	"github.com/nats-io/nats-server/v2/server/avl"
 	"github.com/nats-io/nats-server/v2/server/gsl"
+	"github.com/nats-io/nats-server/v2/server/stree"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nuid"
 )
@@ -7981,6 +7982,577 @@ func TestFileStoreNumPendingCanSkipStartingBlock(t *testing.T) {
 			require_True(t, mb.cacheNotLoaded())
 		})
 	}
+}
+
+// A count of pending messages that has to read blocks in from disk does not hold the store's lock
+// while it reads them, so a reset of the store's state, which a new stream leader makes before it
+// serves, does not wait for the count. Here the count is stalled at a block whose lock the test
+// holds, for a count that reads up from the starting block and for one that reads the blocks below.
+func TestFileStoreNumPendingDoesNotHoldStoreLockWhileLoadingBlocks(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		filter string
+		multi  bool
+		sseq   uint64
+		want   uint64
+	}{
+		// The "foo.x" messages are the odd sequences up to 199.
+		{"literal-up", "foo.x", false, 150, 25},
+		{"wildcard-up", "foo.*", false, 150, 25},
+		{"multi-up", "foo.*", true, 150, 25},
+		{"literal-below", "foo.x", false, 60, 70},
+		{"wildcard-below", "foo.*", false, 60, 70},
+		{"multi-below", "foo.*", true, 60, 70},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			fs, err := newFileStore(
+				FileStoreConfig{StoreDir: t.TempDir(), BlockSize: 256},
+				StreamConfig{Name: "TEST", Subjects: []string{"foo.x", "bar.x"}, Storage: FileStorage})
+			require_NoError(t, err)
+			defer fs.Stop()
+			msg := bytes.Repeat([]byte("A"), 100)
+			for i := range 200 {
+				subj := "bar.x"
+				if i%2 == 0 {
+					subj = "foo.x"
+				}
+				_, _, err = fs.StoreMsg(subj, nil, msg, 0)
+				require_NoError(t, err)
+			}
+			require_NoError(t, fs.FlushAllPending())
+			// No block has its per-subject state or its messages in memory.
+			fs.mu.RLock()
+			blks := slices.Clone(fs.blks)
+			seqStart, _ := fs.selectMsgBlockWithIndex(test.sseq)
+			fs.mu.RUnlock()
+			for _, mb := range blks {
+				mb.mu.Lock()
+				mb.fss = nil
+				mb.clearCacheAndOffset()
+				mb.mu.Unlock()
+			}
+			// The count reads the blocks after the starting one, or the blocks below it.
+			read, held := blks[1], blks[2]
+			if seqStart >= len(blks)/2 {
+				require_True(t, seqStart+2 < len(blks))
+				read, held = blks[seqStart+1], blks[seqStart+2]
+			} else {
+				require_True(t, seqStart > 2)
+			}
+			read.mu.RLock()
+			loads := read.cloads
+			read.mu.RUnlock()
+
+			sl := gsl.NewSublist[struct{}]()
+			require_NoError(t, sl.Insert(test.filter, struct{}{}))
+			held.mu.Lock()
+			release := sync.OnceFunc(held.mu.Unlock)
+			defer release()
+			type result struct {
+				total uint64
+				err   error
+			}
+			done := make(chan result, 1)
+			go func() {
+				var r result
+				if test.multi {
+					r.total, _, r.err = fs.NumPendingMulti(test.sseq, sl, false)
+				} else {
+					r.total, _, r.err = fs.NumPending(test.sseq, test.filter, false)
+				}
+				done <- r
+			}()
+			// The count has read in the block before the held one, and waits for the held one.
+			checkFor(t, 5*time.Second, time.Millisecond, func() error {
+				read.mu.RLock()
+				defer read.mu.RUnlock()
+				if read.cloads == loads {
+					return errors.New("the count has not read the block before the held one")
+				}
+				return nil
+			})
+			reset := make(chan struct{})
+			go func() {
+				fs.ResetState()
+				close(reset)
+			}()
+			select {
+			case <-reset:
+				release()
+			case <-time.After(2 * time.Second):
+				release()
+				<-reset
+				t.Fatalf("the reset waited for the count to read its blocks")
+			}
+			r := <-done
+			require_NoError(t, r.err)
+			require_Equal(t, r.total, test.want)
+		})
+	}
+}
+
+// numPendingStall is a count of the pending messages on "foo.x", the odd sequences of 1 to 200 in blocks of seven. It
+// has counted one block, and waits for a later one until the test calls release. The first 16 messages are two hours
+// old.
+type numPendingStall struct {
+	fs      *fileStore
+	sseq    uint64
+	counted *msgBlock
+	held    *msgBlock // The block that the count waits for.
+	next    *msgBlock // The block after that one.
+	last    *msgBlock // The last block that the count reads.
+	release func()
+	done    func() bool
+	result  func() (total, validThrough uint64)
+}
+
+// lockStoreWhenAllCounted takes the store's lock when the count has counted every block and waits for that lock. The
+// count passes through the lock before each block, so take it when the count is at its last block.
+func (c numPendingStall) lockStoreWhenAllCounted(t *testing.T) (unlock func()) {
+	t.Helper()
+	c.last.mu.RLock()
+	releaseLast := sync.OnceFunc(c.last.mu.RUnlock)
+	defer releaseLast()
+	c.release()
+	waitForBlockWaiter(t, c.last)
+	c.fs.mu.Lock()
+	unlock = sync.OnceFunc(c.fs.mu.Unlock)
+	t.Cleanup(unlock)
+	releaseLast()
+	checkFor(t, 5*time.Second, time.Millisecond, func() error {
+		c.last.mu.RLock()
+		defer c.last.mu.RUnlock()
+		if c.last.fss == nil {
+			return errors.New("the count has not read its last block")
+		}
+		return nil
+	})
+	return unlock
+}
+
+// takeDisk lets the store read nothing from the disk until the test calls release.
+func (c numPendingStall) takeDisk() (release func()) {
+	n := c.fs.dios.cap()
+	for range n {
+		c.fs.dios.acquire()
+	}
+	return sync.OnceFunc(func() {
+		for range n {
+			c.fs.dios.release()
+		}
+	})
+}
+
+// requireStoreLock fails when the count is not done, and a writer of the store waits for the lock that it holds.
+func (c numPendingStall) requireStoreLock(t *testing.T, held string) {
+	t.Helper()
+	locked := make(chan struct{})
+	go func() {
+		c.fs.mu.Lock()
+		c.fs.mu.Unlock() //nolint:staticcheck // Only the wait counts.
+		close(locked)
+	}()
+	select {
+	case <-locked:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("a writer waited for the store's lock, which the count holds while it waits for %s", held)
+	}
+}
+
+// forEachNumPendingStall runs a test for each form of count from each of the sequences.
+func forEachNumPendingStall(t *testing.T, sseqs []uint64, test func(t *testing.T, c numPendingStall)) {
+	for _, sseq := range sseqs {
+		for _, filter := range []string{"foo.x", "foo.*"} {
+			for _, multi := range []bool{false, true} {
+				t.Run(fmt.Sprintf("from=%d/filter=%s/multi=%v", sseq, filter, multi), func(t *testing.T) {
+					fs, err := newFileStore(
+						FileStoreConfig{StoreDir: t.TempDir(), BlockSize: 1024},
+						StreamConfig{Name: "TEST", Subjects: []string{"foo.x", "bar.x"}, Storage: FileStorage})
+					require_NoError(t, err)
+					t.Cleanup(func() { fs.Stop() })
+					msg, now := bytes.Repeat([]byte("A"), 100), time.Now()
+					for seq := uint64(1); seq <= 200; seq++ {
+						subj, ts := "bar.x", now
+						if seq%2 == 1 {
+							subj = "foo.x"
+						}
+						if seq <= 16 {
+							ts = now.Add(-2 * time.Hour)
+						}
+						require_NoError(t, fs.StoreRawMsg(subj, nil, msg, seq, ts.UnixNano(), 0, false))
+					}
+					require_NoError(t, fs.FlushAllPending())
+					fs.mu.RLock()
+					blks := slices.Clone(fs.blks)
+					seqStart, _ := fs.selectMsgBlockWithIndex(sseq)
+					fs.mu.RUnlock()
+					for _, mb := range blks {
+						mb.mu.Lock()
+						mb.fss = nil
+						mb.clearCacheAndOffset()
+						mb.mu.Unlock()
+					}
+					// The count reads the blocks after the starting one, or the blocks below it.
+					counted, held, last := blks[2], blks[4], blks[seqStart-1]
+					if seqStart >= len(blks)/2 {
+						counted, held, last = blks[seqStart+1], blks[seqStart+3], blks[len(blks)-1]
+					}
+					require_True(t, held.index < last.index)
+					counted.mu.RLock()
+					loads := counted.cloads
+					counted.mu.RUnlock()
+
+					sl := gsl.NewSublist[struct{}]()
+					require_NoError(t, sl.Insert(filter, struct{}{}))
+					held.mu.Lock()
+					release := sync.OnceFunc(held.mu.Unlock)
+					t.Cleanup(release)
+					type result struct {
+						total, validThrough uint64
+						err                 error
+					}
+					done := make(chan result, 1)
+					go func() {
+						var r result
+						if multi {
+							r.total, r.validThrough, r.err = fs.NumPendingMulti(sseq, sl, false)
+						} else {
+							r.total, r.validThrough, r.err = fs.NumPending(sseq, filter, false)
+						}
+						done <- r
+					}()
+					checkFor(t, 5*time.Second, time.Millisecond, func() error {
+						counted.mu.RLock()
+						defer counted.mu.RUnlock()
+						if counted.cloads == loads {
+							return errors.New("the count has not read the block before the held one")
+						}
+						return nil
+					})
+					counting := func() bool { return len(done) > 0 }
+					test(t, numPendingStall{fs, sseq, counted, held, blks[held.index-blks[0].index+1], last, release, counting, func() (uint64, uint64) {
+						r := require_ChanRead(t, done, 5*time.Second)
+						require_NoError(t, r.err)
+						return r.total, r.validThrough
+					}})
+				})
+			}
+		}
+	}
+}
+
+// A count adds up what it found in each block. It does not go over the blocks once more when it holds the store's
+// lock, which takes long with many filters, and longer when their per-subject state has expired since.
+func TestFileStoreNumPendingCountsEachBlockOnce(t *testing.T) {
+	forEachNumPendingStall(t, []uint64{60, 150}, func(t *testing.T, c numPendingStall) {
+		c.counted.mu.Lock()
+		c.counted.fss = nil
+		c.counted.clearCacheAndOffset()
+		loads := c.counted.cloads
+		c.counted.mu.Unlock()
+
+		c.release()
+		total, _ := c.result()
+		require_Equal(t, total, (200-c.sseq+1)/2)
+		c.counted.mu.RLock()
+		defer c.counted.mu.RUnlock()
+		require_Equal(t, c.counted.cloads, loads)
+	})
+}
+
+// A block's per-subject state can expire once it is counted. The count that holds the store's lock does not read it in
+// again, so no writer of the store waits for the disk.
+func TestFileStoreNumPendingWaitsForNoDiskWithStoreLock(t *testing.T) {
+	// The first message of a block, since the count reads the messages of a block that it starts inside.
+	forEachNumPendingStall(t, []uint64{148}, func(t *testing.T, c numPendingStall) {
+		unlock := c.lockStoreWhenAllCounted(t)
+		defer unlock()
+		c.counted.mu.Lock()
+		c.counted.fss = nil
+		c.counted.clearCacheAndOffset()
+		c.counted.mu.Unlock()
+		free := c.takeDisk()
+		defer free()
+		unlock()
+		checkFor(t, 5*time.Second, time.Millisecond, func() error {
+			if !c.done() && c.fs.dios.waiters.Load() == 0 {
+				return errors.New("the count is not done, and does not wait for the disk")
+			}
+			return nil
+		})
+		c.requireStoreLock(t, "the disk")
+		total, _ := c.result()
+		require_Equal(t, total, 26)
+	})
+}
+
+// Whatever is stored, removed or expired while a count reads its blocks, the answer is the number of pending messages
+// at the one moment that the count names.
+func TestFileStoreNumPendingIsExactWhenBlocksChangeMeanwhile(t *testing.T) {
+	for _, change := range []struct {
+		name  string
+		apply func(t *testing.T, c numPendingStall)
+	}{
+		{"removed", func(t *testing.T, c numPendingStall) {
+			seq := atomic.LoadUint64(&c.counted.last.seq)
+			require_Equal(t, seq%2, 1)
+			removed, err := c.fs.RemoveMsg(seq)
+			require_NoError(t, err)
+			require_True(t, removed)
+			c.release()
+		}},
+		{"stored", func(t *testing.T, c numPendingStall) {
+			unlock := c.lockStoreWhenAllCounted(t)
+			defer unlock()
+			for seq := uint64(201); seq <= 210; seq++ {
+				require_NoError(t, c.fs.storeRawMsg("foo.x", nil, []byte("new"), seq, time.Now().UnixNano(), 0, false))
+			}
+		}},
+		{"expired", func(t *testing.T, c numPendingStall) {
+			c.fs.mu.Lock()
+			c.fs.cfg.MaxAge = time.Hour
+			c.fs.mu.Unlock()
+			c.fs.expireMsgs()
+			var state StreamState
+			c.fs.FastState(&state)
+			require_Equal(t, state.FirstSeq, 17)
+			c.release()
+		}},
+	} {
+		t.Run(change.name, func(t *testing.T) {
+			forEachNumPendingStall(t, []uint64{60, 150}, func(t *testing.T, c numPendingStall) {
+				change.apply(t, c)
+				total, validThrough := c.result()
+
+				var state StreamState
+				c.fs.FastState(&state)
+				require_Equal(t, validThrough, state.LastSeq)
+				var want uint64
+				var smv StoreMsg
+				for seq := max(c.sseq, state.FirstSeq); seq <= state.LastSeq; seq++ {
+					if sm, err := c.fs.LoadMsg(seq, &smv); err == nil && sm.subj == "foo.x" {
+						want++
+					}
+				}
+				require_Equal(t, total, want)
+			})
+		})
+	}
+}
+
+// A count that starts at the middle block reads the blocks from there on. When the store grows by a block meanwhile, the
+// other half is the shorter one, and the count must not turn to that and read it with the store's lock held.
+func TestFileStoreNumPendingFromTheMiddleReadsOneHalf(t *testing.T) {
+	forEachNumPendingStall(t, []uint64{101}, func(t *testing.T, c numPendingStall) {
+		c.fs.mu.RLock()
+		below := slices.Clone(c.fs.blks[:len(c.fs.blks)/2])
+		c.fs.mu.RUnlock()
+		require_True(t, atomic.LoadUint64(&below[len(below)-1].last.seq) < c.sseq)
+		loads := func() (n uint64) {
+			for _, mb := range below {
+				mb.mu.RLock()
+				n += mb.cloads
+				mb.mu.RUnlock()
+			}
+			return n
+		}
+		before := loads()
+		for range 10 {
+			_, _, err := c.fs.StoreMsg("bar.x", nil, bytes.Repeat([]byte("A"), 100), 0)
+			require_NoError(t, err)
+		}
+		c.fs.mu.RLock()
+		middle := len(c.fs.blks) / 2
+		c.fs.mu.RUnlock()
+		require_True(t, middle > len(below))
+
+		other := below[len(below)-1]
+		other.mu.RLock()
+		releaseOther := sync.OnceFunc(other.mu.RUnlock)
+		defer releaseOther()
+		c.release()
+		checkFor(t, 5*time.Second, time.Millisecond, func() error {
+			if other.mu.TryRLock() {
+				other.mu.RUnlock()
+				if !c.done() {
+					return errors.New("the count is not done, and does not wait for the other half")
+				}
+			}
+			return nil
+		})
+		c.requireStoreLock(t, "a block of the other half")
+		releaseOther()
+		total, _ := c.result()
+		require_Equal(t, total, 50)
+		require_Equal(t, loads(), before)
+	})
+}
+
+// Whoever holds the store's lock and goes over the blocks, as the writer of the full state does, meets the block that a
+// count is reading. The count must not take the next block before them again and again while a writer of the store waits.
+func TestFileStoreNumPendingLetsAWriterPassBetweenBlocks(t *testing.T) {
+	forEachNumPendingStall(t, []uint64{60, 150}, func(t *testing.T, c numPendingStall) {
+		c.fs.mu.RLock()
+		unlock := sync.OnceFunc(c.fs.mu.RUnlock)
+		defer unlock()
+		locked := make(chan struct{})
+		go func() {
+			c.fs.mu.Lock()
+			c.fs.mu.Unlock() //nolint:staticcheck // Only the wait counts.
+			close(locked)
+		}()
+		checkFor(t, 5*time.Second, time.Millisecond, func() error {
+			if c.fs.mu.TryRLock() {
+				c.fs.mu.RUnlock()
+				return errors.New("no writer waits")
+			}
+			return nil
+		})
+
+		// The count reads the block that it waited for, and the disk is slow from the next one on.
+		c.next.mu.RLock()
+		releaseNext := sync.OnceFunc(c.next.mu.RUnlock)
+		defer releaseNext()
+		c.release()
+		checkFor(t, 5*time.Second, time.Millisecond, func() error {
+			c.held.mu.RLock()
+			defer c.held.mu.RUnlock()
+			if c.held.fss == nil {
+				return errors.New("the count has not read its block")
+			}
+			return nil
+		})
+		free := c.takeDisk()
+		defer free()
+		releaseNext()
+		// Give the count time to read the next block, if it does.
+		_ = checkForErr(500*time.Millisecond, time.Millisecond, func() error {
+			if c.fs.dios.waiters.Load() == 0 {
+				return errors.New("the count does not wait for the disk")
+			}
+			return nil
+		})
+
+		// The holder of the store's lock comes to that block.
+		go func() {
+			c.next.mu.RLock()
+			c.next.mu.RUnlock() //nolint:staticcheck // Only the wait counts.
+			unlock()
+		}()
+		select {
+		case <-locked:
+		case <-time.After(2 * time.Second):
+			t.Fatal("a writer waited for the store's lock, whose holder waits for a block that the count reads")
+		}
+		free()
+		total, _ := c.result()
+		require_Equal(t, total, (200-c.sseq+1)/2)
+	})
+}
+
+// The count of a block is used only while the block holds the messages that were counted, whatever changes them.
+func TestFileStoreBlockCountsNoticeEveryChange(t *testing.T) {
+	fs, err := newFileStore(
+		FileStoreConfig{StoreDir: t.TempDir(), BlockSize: 1024},
+		StreamConfig{Name: "TEST", Subjects: []string{"foo", "bar"}, Storage: FileStorage})
+	require_NoError(t, err)
+	defer fs.Stop()
+
+	msg := bytes.Repeat([]byte("A"), 100)
+	store := func(n uint64) error {
+		for range n {
+			subj := "foo"
+			if rand.IntN(2) == 0 {
+				subj = "bar"
+			}
+			if _, _, err := fs.StoreMsg(subj, nil, msg, 0); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	ignoreGone := func(_ bool, err error) error {
+		if err == ErrStoreMsgNotFound {
+			return nil
+		}
+		return err
+	}
+	var state StreamState
+	anySeq := func() uint64 { return state.FirstSeq + rand.Uint64N(state.LastSeq-state.FirstSeq+1) }
+	changes := []struct {
+		name  string
+		apply func() error
+	}{
+		{"store", func() error { return store(1 + rand.Uint64N(5)) }},
+		{"remove", func() error { return ignoreGone(fs.RemoveMsg(anySeq())) }},
+		{"erase", func() error { return ignoreGone(fs.EraseMsg(anySeq())) }},
+		{"skip", func() error {
+			_, err := fs.SkipMsg(state.LastSeq + 1)
+			return err
+		}},
+		{"compact", func() error {
+			_, err := fs.Compact(state.FirstSeq + 1 + rand.Uint64N(5))
+			return err
+		}},
+		{"purge a subject", func() error {
+			_, err := fs.PurgeEx("foo", state.FirstSeq+1+rand.Uint64N(20), 0)
+			return err
+		}},
+		{"truncate and store again", func() error {
+			n := 1 + rand.Uint64N(5)
+			if err := fs.Truncate(state.LastSeq - n); err != nil {
+				return err
+			}
+			return store(n)
+		}},
+		{"drop the subject state", func() error {
+			for _, mb := range fs.blks {
+				mb.mu.Lock()
+				mb.fss = nil
+				mb.mu.Unlock()
+			}
+			return nil
+		}},
+	}
+	var used, unused int
+	for range 500 {
+		if fs.FastState(&state); state.Msgs < 40 {
+			require_NoError(t, store(60))
+			fs.FastState(&state)
+		}
+		counts := fs.countBlocks(slices.Clone(fs.blks), func(fss *stree.SubjectTree[SimpleState]) uint64 {
+			if ss, ok := fss.Find([]byte("foo")); ok {
+				return ss.Msgs
+			}
+			return 0
+		})
+		change := changes[rand.IntN(len(changes))]
+		if err := change.apply(); err != nil {
+			t.Fatalf("%s: %v", change.name, err)
+		}
+		for _, mb := range slices.Clone(fs.blks) {
+			mb.mu.Lock()
+			n, ok := counts.matches(mb)
+			mb.mu.Unlock()
+			if !ok {
+				unused++
+				continue
+			}
+			used++
+			var want uint64
+			var smv StoreMsg
+			for seq := atomic.LoadUint64(&mb.first.seq); seq <= atomic.LoadUint64(&mb.last.seq); seq++ {
+				if sm, err := fs.LoadMsg(seq, &smv); err == nil && sm.subj == "foo" {
+					want++
+				}
+			}
+			if n != want {
+				t.Fatalf("after %s the block's count is %d, and it holds %d", change.name, n, want)
+			}
+		}
+	}
+	require_True(t, used > 0)
+	require_True(t, unused > 0)
 }
 
 // Since 2.10 we no longer have fss, and the approach for calculating NumPending would branch
@@ -16462,6 +17034,446 @@ func TestFileStoreLoadNextMsgMultiSkipAhead(t *testing.T) {
 	}
 }
 
+func TestFileStoreLoadNextMsgDoesNotBlockWriters(t *testing.T) {
+	sl := gsl.NewSublist[struct{}]()
+	require_NoError(t, sl.Insert("bar", struct{}{}))
+	require_NoError(t, sl.Insert("baz", struct{}{}))
+
+	for _, test := range []struct {
+		title string
+		load  func(fs *fileStore, start uint64) (*StoreMsg, uint64, error)
+	}{
+		{"Single", func(fs *fileStore, start uint64) (*StoreMsg, uint64, error) {
+			return fs.LoadNextMsg("bar", false, start, nil)
+		}},
+		{"Multi", func(fs *fileStore, start uint64) (*StoreMsg, uint64, error) {
+			return fs.LoadNextMsgMulti(sl, start, nil)
+		}},
+	} {
+		t.Run(test.title, func(t *testing.T) {
+			fs, err := newFileStore(
+				FileStoreConfig{StoreDir: t.TempDir()},
+				StreamConfig{Name: "zzz", Subjects: []string{">"}, Storage: FileStorage})
+			require_NoError(t, err)
+			defer fs.Stop()
+
+			// 1.blk: foo. 2.blk: foo. 3.blk: foo. 4.blk: empty.
+			for range 3 {
+				_, _, err = fs.StoreMsg("foo", nil, nil, 0)
+				require_NoError(t, err)
+				fs.mu.Lock()
+				_, err = fs.newMsgBlockForWrite()
+				fs.mu.Unlock()
+				require_NoError(t, err)
+			}
+			fs.mu.RLock()
+			require_Len(t, len(fs.blks), 4)
+			smb := fs.blks[1]
+			fs.mu.RUnlock()
+
+			// Hold up the walk on 2.blk, as if it were slowly being loaded from disk.
+			smb.mu.Lock()
+			type result struct {
+				sm  *StoreMsg
+				err error
+			}
+			loaded := make(chan result, 1)
+			go func() {
+				sm, _, err := test.load(fs, 2)
+				loaded <- result{sm, err}
+			}()
+			// Give the walk time to reach 2.blk.
+			time.Sleep(50 * time.Millisecond)
+
+			stored := make(chan uint64, 1)
+			go func() {
+				seq, _, err := fs.StoreMsg("bar", nil, nil, 0)
+				if err == nil {
+					stored <- seq
+				}
+			}()
+			var seq uint64
+			select {
+			case seq = <-stored:
+				smb.mu.Unlock()
+			case <-time.After(2 * time.Second):
+				smb.mu.Unlock()
+				t.Fatalf("Store was blocked by the walk")
+			}
+
+			// The walk must find the message stored while it was held up.
+			r := require_ChanRead(t, loaded, 2*time.Second)
+			require_NoError(t, r.err)
+			require_Equal(t, r.sm.seq, seq)
+		})
+	}
+}
+
+func TestFileStoreLoadNextMsgWithConcurrentBlockRemoval(t *testing.T) {
+	sl := gsl.NewSublist[struct{}]()
+	require_NoError(t, sl.Insert("bar", struct{}{}))
+	require_NoError(t, sl.Insert("baz", struct{}{}))
+
+	for _, test := range []struct {
+		title string
+		load  func(fs *fileStore, start uint64) (*StoreMsg, uint64, error)
+	}{
+		{"Single", func(fs *fileStore, start uint64) (*StoreMsg, uint64, error) {
+			return fs.LoadNextMsg("bar", false, start, nil)
+		}},
+		{"Multi", func(fs *fileStore, start uint64) (*StoreMsg, uint64, error) {
+			return fs.LoadNextMsgMulti(sl, start, nil)
+		}},
+	} {
+		t.Run(test.title, func(t *testing.T) {
+			fs, err := newFileStore(
+				FileStoreConfig{StoreDir: t.TempDir(), BlockSize: 10 * fileStoreMsgSize("foo", nil, nil)},
+				StreamConfig{Name: "zzz", Subjects: []string{">"}, Storage: FileStorage})
+			require_NoError(t, err)
+			defer fs.Stop()
+
+			const msgs = 1000
+			for range msgs {
+				_, _, err = fs.StoreMsg("foo", nil, nil, 0)
+				require_NoError(t, err)
+			}
+			target, _, err := fs.StoreMsg("bar", nil, nil, 0)
+			require_NoError(t, err)
+
+			// Remove blocks from the head while walks cross them, shifting the remaining blocks down.
+			removed := make(chan error, 1)
+			go func() {
+				for seq := uint64(1); seq <= msgs-10; seq++ {
+					if _, err := fs.RemoveMsg(seq); err != nil {
+						removed <- err
+						return
+					}
+				}
+				removed <- nil
+			}()
+
+			for {
+				select {
+				case err := <-removed:
+					require_NoError(t, err)
+					return
+				default:
+				}
+				var state StreamState
+				fs.FastState(&state)
+				// Start past the first sequence, so the psim doesn't let us skip straight to the target.
+				sm, _, err := test.load(fs, state.FirstSeq+1)
+				require_NoError(t, err)
+				require_Equal(t, sm.seq, target)
+			}
+		})
+	}
+}
+
+// forEachLoadNextMsg runs a test for the search by one filter and for the search by several.
+func forEachLoadNextMsg(t *testing.T, fn func(t *testing.T, load func(fs *fileStore, start uint64) (*StoreMsg, uint64, error))) {
+	t.Run("Single", func(t *testing.T) {
+		fn(t, func(fs *fileStore, start uint64) (*StoreMsg, uint64, error) {
+			return fs.LoadNextMsg("bar", false, start, nil)
+		})
+	})
+	t.Run("Multi", func(t *testing.T) {
+		sl := gsl.NewSublist[struct{}]()
+		require_NoError(t, sl.Insert("bar", struct{}{}))
+		require_NoError(t, sl.Insert("baz", struct{}{}))
+		fn(t, func(fs *fileStore, start uint64) (*StoreMsg, uint64, error) {
+			return fs.LoadNextMsgMulti(sl, start, nil)
+		})
+	})
+}
+
+// waitForBlockWaiter waits until something waits for the write lock of a block that the test holds for reading.
+func waitForBlockWaiter(t *testing.T, mb *msgBlock) {
+	t.Helper()
+	checkFor(t, 5*time.Second, time.Millisecond, func() error {
+		if mb.mu.TryRLock() {
+			mb.mu.RUnlock()
+			return errors.New("nothing waits for the block")
+		}
+		return nil
+	})
+}
+
+// newBlocksOf makes a store with a block for each list of subjects, and an empty last block.
+func newBlocksOf(t *testing.T, blocks ...[]string) *fileStore {
+	t.Helper()
+	fs, err := newFileStore(
+		FileStoreConfig{StoreDir: t.TempDir()},
+		StreamConfig{Name: "zzz", Subjects: []string{">"}, Storage: FileStorage})
+	require_NoError(t, err)
+	t.Cleanup(func() { fs.Stop() })
+	for _, subjs := range blocks {
+		for _, subj := range subjs {
+			_, _, err = fs.StoreMsg(subj, nil, nil, 0)
+			require_NoError(t, err)
+		}
+		fs.mu.Lock()
+		_, err = fs.newMsgBlockForWrite()
+		fs.mu.Unlock()
+		require_NoError(t, err)
+	}
+	return fs
+}
+
+// A search scans the last block without the store's lock. A message stored in that block right after must be
+// found, also when so many blocks follow by the time the search looks whether it can skip ahead that the
+// scanned block looks like an old one without a match.
+func TestFileStoreLoadNextMsgFindsMessageStoredInScannedBlock(t *testing.T) {
+	for _, more := range []int{0, 3} {
+		t.Run(fmt.Sprintf("NewBlocks=%d", more), func(t *testing.T) {
+			forEachLoadNextMsg(t, func(t *testing.T, load func(fs *fileStore, start uint64) (*StoreMsg, uint64, error)) {
+				fs, err := newFileStore(
+					FileStoreConfig{StoreDir: t.TempDir()},
+					StreamConfig{Name: "zzz", Subjects: []string{">"}, Storage: FileStorage})
+				require_NoError(t, err)
+				defer fs.Stop()
+				for range 3 {
+					_, _, err = fs.StoreMsg("foo", nil, nil, 0)
+					require_NoError(t, err)
+				}
+				require_NoError(t, fs.FlushAllPending())
+				fs.mu.RLock()
+				mb := fs.lmb
+				fs.mu.RUnlock()
+
+				// The search has chosen the block and waits for it.
+				mb.mu.Lock()
+				mb.lsts = 0
+				mb.mu.Unlock()
+				mb.mu.RLock()
+				type result struct {
+					sm   *StoreMsg
+					skip uint64
+					err  error
+				}
+				loaded := make(chan result, 1)
+				go func() {
+					sm, skip, err := load(fs, 2)
+					loaded <- result{sm, skip, err}
+				}()
+				waitForBlockWaiter(t, mb)
+
+				// It scans the block, and then waits for the store's lock.
+				fs.mu.Lock()
+				unlock := sync.OnceFunc(fs.mu.Unlock)
+				defer unlock()
+				mb.mu.RUnlock()
+				checkFor(t, 5*time.Second, time.Millisecond, func() error {
+					mb.mu.RLock()
+					defer mb.mu.RUnlock()
+					if mb.lsts == 0 {
+						return errors.New("the block is not scanned")
+					}
+					return nil
+				})
+				seq := fs.state.LastSeq + 1
+				require_NoError(t, fs.storeRawMsg("bar", nil, nil, seq, time.Now().UnixNano(), 0, false))
+				for range more {
+					_, err = fs.newMsgBlockForWrite()
+					require_NoError(t, err)
+				}
+				unlock()
+
+				r := require_ChanRead(t, loaded, 5*time.Second)
+				if r.err != nil {
+					t.Fatalf("the search answered %v up to sequence %d, and message %d was stored", r.err, r.skip, seq)
+				}
+				require_Equal(t, r.sm.seq, seq)
+			})
+		})
+	}
+}
+
+// Stopping a store closes its blocks before it marks the store closed. A search in between must not answer that
+// a message which is still stored isn't there.
+func TestFileStoreLoadNextMsgWhileStoreCloses(t *testing.T) {
+	forEachLoadNextMsg(t, func(t *testing.T, load func(fs *fileStore, start uint64) (*StoreMsg, uint64, error)) {
+		fs := newBlocksOf(t, []string{"foo", "bar"}, []string{"foo"}, []string{"foo"}, []string{"foo"})
+		fs.mu.Lock()
+		fs.closing = true
+		fs.closeAllMsgBlocks(false)
+		fs.mu.Unlock()
+		defer func() {
+			fs.mu.Lock()
+			fs.closing = false
+			fs.mu.Unlock()
+		}()
+		_, _, err := load(fs, 2)
+		require_Error(t, err, ErrStoreClosed)
+	})
+}
+
+// A search from the stream's start whose subject has lost its first messages has to look for the first one left
+// block by block. A write does not wait for that, and the subject's first block is known after it.
+func TestFileStoreLoadNextMsgFromStartDoesNotBlockWriters(t *testing.T) {
+	forEachLoadNextMsg(t, func(t *testing.T, load func(fs *fileStore, start uint64) (*StoreMsg, uint64, error)) {
+		fs := newBlocksOf(t, []string{"foo", "bar"}, []string{"foo"}, []string{"foo"}, []string{"foo"}, []string{"bar"})
+		removed, err := fs.RemoveMsg(2)
+		require_NoError(t, err)
+		require_True(t, removed)
+
+		fs.mu.RLock()
+		mb := fs.blks[2]
+		fs.mu.RUnlock()
+		mb.mu.RLock()
+		release := sync.OnceFunc(mb.mu.RUnlock)
+		defer release()
+		type result struct {
+			sm  *StoreMsg
+			err error
+		}
+		loaded := make(chan result, 1)
+		go func() {
+			sm, _, err := load(fs, 0)
+			loaded <- result{sm, err}
+		}()
+		waitForBlockWaiter(t, mb)
+
+		stored := make(chan error, 1)
+		go func() {
+			_, _, err := fs.StoreMsg("foo", nil, nil, 0)
+			stored <- err
+		}()
+		select {
+		case err := <-stored:
+			require_NoError(t, err)
+		case <-time.After(2 * time.Second):
+			t.Fatal("a write waited for the search to read its blocks")
+		}
+		release()
+		r := require_ChanRead(t, loaded, 5*time.Second)
+		require_NoError(t, r.err)
+		require_Equal(t, r.sm.seq, 6)
+	})
+}
+
+// The block a search has chosen can be removed before the search has its lock. The search goes on behind it.
+func TestFileStoreLoadNextMsgBlockRemovedAfterItWasChosen(t *testing.T) {
+	forEachLoadNextMsg(t, func(t *testing.T, load func(fs *fileStore, start uint64) (*StoreMsg, uint64, error)) {
+		// The search skips from block 2 to block 4, the first that holds a match.
+		fs := newBlocksOf(t, []string{"foo"}, []string{"foo"}, []string{"foo"}, []string{"bar"}, []string{"foo"}, []string{"bar"})
+		fs.mu.RLock()
+		mb := fs.blks[3]
+		fs.mu.RUnlock()
+
+		mb.mu.Lock()
+		type result struct {
+			sm  *StoreMsg
+			err error
+		}
+		loaded := make(chan result, 1)
+		go func() {
+			sm, _, err := load(fs, 2)
+			loaded <- result{sm, err}
+		}()
+		// Give the search time to choose the block.
+		time.Sleep(50 * time.Millisecond)
+		fs.mu.Lock()
+		err := fs.removeMsgBlock(mb)
+		fs.mu.Unlock()
+		mb.mu.Unlock()
+		require_NoError(t, err)
+
+		r := require_ChanRead(t, loaded, 5*time.Second)
+		require_NoError(t, r.err)
+		require_Equal(t, r.sm.seq, 6)
+	})
+}
+
+// Searches run while messages are stored, removed inside the stream and compacted away from its start. Each finds
+// the first match that was stored before it, and one that finds none names no sequence behind which one lies.
+func TestFileStoreLoadNextMsgWithConcurrentChanges(t *testing.T) {
+	forEachLoadNextMsg(t, func(t *testing.T, load func(fs *fileStore, start uint64) (*StoreMsg, uint64, error)) {
+		fs, err := newFileStore(
+			FileStoreConfig{StoreDir: t.TempDir(), BlockSize: 10 * fileStoreMsgSize("foo", nil, nil)},
+			StreamConfig{Name: "zzz", Subjects: []string{">"}, Storage: FileStorage})
+		require_NoError(t, err)
+		defer fs.Stop()
+
+		// matches holds the sequences of the matching messages, each added once its message is stored.
+		var mu sync.Mutex
+		var matches []uint64
+		firstMatch := func(from uint64) uint64 {
+			mu.Lock()
+			defer mu.Unlock()
+			if i, _ := slices.BinarySearch(matches, from); i < len(matches) {
+				return matches[i]
+			}
+			return 0
+		}
+		const msgs = 5000
+		changed := make(chan error, 1)
+		// kept is the lowest sequence that no compaction so far has removed.
+		var kept atomic.Uint64
+		kept.Store(1)
+		go func() {
+			for i := range msgs {
+				subj := "foo"
+				if i%97 == 0 {
+					subj = "bar"
+				}
+				seq, _, err := fs.StoreMsg(subj, nil, nil, 0)
+				if err != nil {
+					changed <- err
+					return
+				}
+				if subj == "bar" {
+					mu.Lock()
+					matches = append(matches, seq)
+					mu.Unlock()
+				} else if i%5 == 0 {
+					if _, err = fs.RemoveMsg(seq); err != nil {
+						changed <- err
+						return
+					}
+				}
+				if i%50 == 49 && seq > 400 {
+					kept.Store(seq - 300)
+					if _, err = fs.Compact(seq - 300); err != nil {
+						changed <- err
+						return
+					}
+				}
+			}
+			changed <- nil
+		}()
+		type miss struct{ from, to uint64 }
+		var misses []miss
+		for done := false; !done; {
+			select {
+			case err := <-changed:
+				require_NoError(t, err)
+				done = true
+			default:
+			}
+			from := kept.Load() + uint64(rand.IntN(300))
+			stored := firstMatch(from)
+			sm, skip, err := load(fs, from)
+			if err == ErrStoreEOF {
+				if stored >= kept.Load() {
+					t.Fatalf("the search from %d found nothing, and message %d was stored before it", from, stored)
+				}
+				misses = append(misses, miss{max(from, kept.Load()), skip})
+				continue
+			}
+			require_NoError(t, err)
+			if first := firstMatch(max(from, kept.Load())); first != 0 && first < sm.seq {
+				t.Fatalf("the search from %d found message %d, and message %d comes first", from, sm.seq, first)
+			}
+		}
+		for _, m := range misses {
+			if seq := firstMatch(m.from); seq != 0 && seq <= m.to {
+				t.Fatalf("a search from %d answered that it has seen all up to %d, and message %d matches", m.from, m.to, seq)
+			}
+		}
+	})
+}
+
 func BenchmarkFileStoreCheckSkipFirstBlockMultiTippingPoint(b *testing.B) {
 	if testing.Short() {
 		b.Skip("performance-oriented benchmark")
@@ -18979,9 +19991,11 @@ func TestFileStoreSyncDeletedAccountingAndNumPending(t *testing.T) {
 			require_Equal(t, len(cList), 2)
 
 			for _, o := range cList {
-				o.mu.RLock()
+				o.mu.Lock()
+				// The removals are queued on the consumer, and whatever reads num pending accounts for them first.
+				o.processStreamRemovalsLocked()
 				npc, sseq, filter := o.npc, o.sseq, o.cfg.FilterSubject
-				o.mu.RUnlock()
+				o.mu.Unlock()
 
 				expected, _, err := fs.NumPending(sseq, filter, false)
 				require_NoError(t, err)
