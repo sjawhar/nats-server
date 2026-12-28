@@ -1254,6 +1254,8 @@ func (fs *fileStore) initMsgBlock(index uint32) *msgBlock {
 		cexp:    fs.fcfg.CacheExpire,
 		fexp:    fs.fcfg.SubjectStateExpire,
 		noTrack: fs.noTrackSubjects(),
+		// A recovered block can hold writes that the previous run didn't sync, the next flush must cover those too.
+		needSync: fs.syncOnFlush.Load(),
 	}
 
 	mdir := filepath.Join(fs.fcfg.StoreDir, msgDir)
@@ -5571,6 +5573,12 @@ func (fs *fileStore) newMsgBlockForWrite() (*msgBlock, error) {
 			lmb.mu.Unlock()
 			return nil, err
 		}
+		// If the next block could be on disk before this one, a crash would leave a hole between them.
+		// Nothing would notice, the last sequence is all that's compared to catch up.
+		if err := lmb.syncIfDurable(); err != nil {
+			lmb.mu.Unlock()
+			return nil, err
+		}
 		// Determine if we can reclaim any resources here.
 		lmb.closeFDsLockedNoCheck()
 		if lmb.cache != nil {
@@ -8827,6 +8835,26 @@ func (mb *msgBlock) syncFile() error {
 	if didOpen {
 		return fd.Close()
 	}
+	return nil
+}
+
+// syncIfDurable flushes and syncs the block, unless the store only syncs periodically.
+// An error is kept as the block's write error. The data that it lost is no longer pending in the kernel,
+// so a later sync would succeed without it.
+// Lock should be held.
+func (mb *msgBlock) syncIfDurable() error {
+	if !mb.fs.syncAlways.Load() && !mb.fs.syncOnFlush.Load() {
+		return nil
+	}
+	// Also returns an earlier write error.
+	if _, err := mb.flushPendingMsgsLocked(); err != nil {
+		return err
+	}
+	if err := mb.syncFile(); err != nil {
+		mb.werr = err
+		return err
+	}
+	mb.needSync = false
 	return nil
 }
 
@@ -13220,7 +13248,7 @@ func (fs *fileStore) _writeFullState(force bool) error {
 	var lbi uint32
 	var lchk [8]byte
 
-	nb := len(fs.blks)
+	lmb, nb := fs.lmb, len(fs.blks)
 	buf = binary.AppendUvarint(buf, uint64(nb))
 
 	// Use basetime to save some space.
@@ -13251,13 +13279,13 @@ func (fs *fileStore) _writeFullState(force bool) error {
 		}
 		// If this is the last one grab the last checksum and the block index, e.g. 22.blk, 22 is the block index.
 		// We use this to quickly open this file on recovery.
-		if mb == fs.lmb {
+		if mb == lmb {
 			lbi = mb.index
 			mb.ensureLastChecksumLoaded()
 			copy(lchk[0:], mb.lchk[:])
 		}
 		// An empty block holds no messages, so it can't contribute to the tracking state, unless it's the lmb.
-		if mb.msgs > 0 || mb == fs.lmb {
+		if mb.msgs > 0 || mb == lmb {
 			updateTrackingState(&mstate, mb)
 		}
 		mb.mu.RUnlock()
@@ -13314,6 +13342,29 @@ func (fs *fileStore) _writeFullState(force bool) error {
 	// Only warn about construction time since file write not holding any locks.
 	if took := time.Since(start); took > time.Minute {
 		fs.warn("WriteFullState took %v (%d bytes)", took.Round(time.Millisecond), len(buf))
+	}
+
+	// Recovery takes the last sequence from this state, even if the blocks end before it. So it must not name
+	// anything that a crash can still lose. All blocks before the last one were synced when the next was made.
+	if lmb != nil {
+		lmb.mu.Lock()
+		err := lmb.syncIfDurable()
+		lmb.mu.Unlock()
+		if err != nil {
+			fs.mu.Lock()
+			fs.setWriteErr(err)
+			fs.mu.Unlock()
+			return err
+		}
+	}
+	// A sync that failed before can have lost some of it too, and the one above succeeds without that.
+	if fs.syncAlways.Load() || fs.syncOnFlush.Load() {
+		fs.mu.RLock()
+		err := fs.werr
+		fs.mu.RUnlock()
+		if err != nil {
+			return err
+		}
 	}
 
 	// Write our update index.db

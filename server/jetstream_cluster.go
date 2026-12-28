@@ -7943,22 +7943,32 @@ func (js *jetStream) processClusterCreateConsumer(oca, ca *consumerAssignment, s
 		storage = MemoryStorage
 	}
 	// No-op if R1.
-	js.createRaftGroup(accName, rg, raftRecovering, storage, pprofLabels{
+	_, err = js.createRaftGroup(accName, rg, raftRecovering, storage, pprofLabels{
 		"type":     "consumer",
 		"account":  mset.accName(),
 		"stream":   ca.Stream,
 		"consumer": ca.Name,
 	})
+	if err != nil {
+		// A node that's still set is closed already. Only drop it, deleting it below would delete its log.
+		js.mu.Lock()
+		rg.node = nil
+		js.mu.Unlock()
+		// While scaling up we're the only copy until the group takes over, so keep running without a node.
+		if wasLocal && ca.Group.Desired != nil {
+			err = nil
+		}
+	}
 
 	// Check if we already have this consumer running.
 	var didCreate, isConfigUpdate, needsLocalResponse bool
 	var oreply string
-	if o == nil {
+	if err == nil && o == nil {
 		// Add in the consumer if needed.
 		if o, err = mset.addConsumerWithAssignment(ca.Config, ca.Name, ca, js.isMetaRecovering(), ActionCreateOrUpdate, false); err == nil {
 			didCreate = true
 		}
-	} else {
+	} else if err == nil {
 		// This consumer exists.
 		// Only update if config is really different.
 		cfg := o.config()
@@ -8034,7 +8044,7 @@ func (js *jetStream) processClusterCreateConsumer(oca, ca *consumerAssignment, s
 	}
 
 	// If we have an initial state set apply that now.
-	if state != nil && o != nil {
+	if err == nil && state != nil && o != nil {
 		o.mu.Lock()
 		err = o.setStoreState(state)
 		o.mu.Unlock()
