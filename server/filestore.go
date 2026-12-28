@@ -8497,13 +8497,17 @@ func (mb *msgBlock) syncFile() error {
 	return nil
 }
 
-// syncIfDurable syncs the block, unless the store only syncs periodically.
+// syncIfDurable flushes and syncs the block, unless the store only syncs periodically.
 // An error is kept as the block's write error. The data that it lost is no longer pending in the kernel,
 // so a later sync would succeed without it.
 // Lock should be held.
 func (mb *msgBlock) syncIfDurable() error {
 	if !mb.fs.syncAlways.Load() && !mb.fs.syncOnFlush.Load() {
 		return nil
+	}
+	// Also returns an earlier write error.
+	if _, err := mb.flushPendingMsgsLocked(); err != nil {
+		return err
 	}
 	if err := mb.syncFile(); err != nil {
 		mb.werr = err
@@ -12825,7 +12829,7 @@ func (fs *fileStore) _writeFullState(force bool) error {
 	var lbi uint32
 	var lchk [8]byte
 
-	nb := len(fs.blks)
+	lmb, nb := fs.lmb, len(fs.blks)
 	buf = binary.AppendUvarint(buf, uint64(nb))
 
 	// Use basetime to save some space.
@@ -12856,13 +12860,13 @@ func (fs *fileStore) _writeFullState(force bool) error {
 		}
 		// If this is the last one grab the last checksum and the block index, e.g. 22.blk, 22 is the block index.
 		// We use this to quickly open this file on recovery.
-		if mb == fs.lmb {
+		if mb == lmb {
 			lbi = mb.index
 			mb.ensureLastChecksumLoaded()
 			copy(lchk[0:], mb.lchk[:])
 		}
 		// An empty block holds no messages, so it can't contribute to the tracking state, unless it's the lmb.
-		if mb.msgs > 0 || mb == fs.lmb {
+		if mb.msgs > 0 || mb == lmb {
 			updateTrackingState(&mstate, mb)
 		}
 		mb.mu.RUnlock()
@@ -12919,6 +12923,20 @@ func (fs *fileStore) _writeFullState(force bool) error {
 	// Only warn about construction time since file write not holding any locks.
 	if took := time.Since(start); took > time.Minute {
 		fs.warn("WriteFullState took %v (%d bytes)", took.Round(time.Millisecond), len(buf))
+	}
+
+	// Recovery takes the last sequence from this state, even if the blocks end before it. So it must not name
+	// anything that a crash can still lose. All blocks before the last one were synced when the next was made.
+	if lmb != nil {
+		lmb.mu.Lock()
+		err := lmb.syncIfDurable()
+		lmb.mu.Unlock()
+		if err != nil {
+			fs.mu.Lock()
+			fs.setWriteErr(err)
+			fs.mu.Unlock()
+			return err
+		}
 	}
 
 	// Write our update index.db
