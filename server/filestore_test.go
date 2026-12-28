@@ -8421,6 +8421,73 @@ func TestFileStoreNumPendingLetsAWriterPassBetweenBlocks(t *testing.T) {
 	})
 }
 
+// A count of the last message of each subject, and any count in a stream that keeps one message per subject, reads its
+// one block with the store's lock held. Nothing is removed meanwhile, so a key-value watcher gets the exact number of
+// its first values.
+func TestFileStoreNumPendingOfLastMessagesHoldsTheStoreLock(t *testing.T) {
+	for _, test := range []struct {
+		name           string
+		maxMsgsPer     int64
+		lastPerSubject bool
+	}{
+		{"LastPerSubject", 0, true},
+		{"OneMessagePerSubject", 1, false},
+	} {
+		for _, multi := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/multi=%v", test.name, multi), func(t *testing.T) {
+				fs, err := newFileStore(
+					FileStoreConfig{StoreDir: t.TempDir(), BlockSize: 1024},
+					StreamConfig{Name: "TEST", Subjects: []string{"foo.*"}, MaxMsgsPer: test.maxMsgsPer, Storage: FileStorage})
+				require_NoError(t, err)
+				defer fs.Stop()
+				msg := bytes.Repeat([]byte("A"), 100)
+				for i := range 200 {
+					_, _, err := fs.StoreMsg(fmt.Sprintf("foo.%d", i), nil, msg, 0)
+					require_NoError(t, err)
+				}
+				const sseq = 150
+				// A count that reads ahead begins with the starting block when that one is in the second half.
+				fs.mu.RLock()
+				index, held := fs.selectMsgBlockWithIndex(sseq)
+				half := len(fs.blks) / 2
+				fs.mu.RUnlock()
+				require_True(t, index >= half)
+
+				sl := gsl.NewSublist[struct{}]()
+				require_NoError(t, sl.Insert("foo.*", struct{}{}))
+				held.mu.RLock()
+				release := sync.OnceFunc(held.mu.RUnlock)
+				defer release()
+				type result struct {
+					total uint64
+					err   error
+				}
+				done := make(chan result, 1)
+				go func() {
+					var r result
+					if multi {
+						r.total, _, r.err = fs.NumPendingMulti(sseq, sl, test.lastPerSubject)
+					} else {
+						r.total, _, r.err = fs.NumPending(sseq, "foo.*", test.lastPerSubject)
+					}
+					done <- r
+				}()
+				waitForBlockWaiter(t, held)
+				locked := fs.mu.TryLock()
+				if locked {
+					fs.mu.Unlock()
+				}
+				require_False(t, locked)
+
+				release()
+				r := require_ChanRead(t, done, 5*time.Second)
+				require_NoError(t, r.err)
+				require_Equal(t, r.total, 200-sseq+1)
+			})
+		}
+	}
+}
+
 // The count of a block is used only while the block holds the messages that were counted, whatever changes them.
 func TestFileStoreBlockCountsNoticeEveryChange(t *testing.T) {
 	fs, err := newFileStore(
