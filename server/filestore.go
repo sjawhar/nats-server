@@ -3913,21 +3913,8 @@ func (fs *fileStore) selectSkipLastBlock(bi int, start, stop uint32) (int, error
 }
 
 // Optimized way for getting all num pending matching a filter subject.
-// Lock should be held.
-func (fs *fileStore) numFilteredPending(filter string, ss *SimpleState) error {
-	return fs.numFilteredPendingWithLast(filter, true, ss)
-}
-
-// Optimized way for getting all num pending matching a filter subject and first sequence only.
-// Lock should be held.
-func (fs *fileStore) numFilteredPendingNoLast(filter string, ss *SimpleState) error {
-	return fs.numFilteredPendingWithLast(filter, false, ss)
-}
-
-// Optimized way for getting all num pending matching a filter subject.
-// Optionally look up last sequence. Sometimes do not need last and this avoids cost.
 // Read lock should be held.
-func (fs *fileStore) numFilteredPendingWithLast(filter string, last bool, ss *SimpleState) error {
+func (fs *fileStore) numFilteredPending(filter string, ss *SimpleState) error {
 	isAll := filter == _EMPTY_ || filter == fwcs
 
 	// If isAll we do not need to do anything special to calculate the first and last and total.
@@ -4002,14 +3989,12 @@ func (fs *fileStore) numFilteredPendingWithLast(filter string, last bool, ss *Si
 			go fs.updateFirstBlock(filter, wc, i, fmb)
 		}
 	}
-	// Now gather last sequence if asked to do so.
-	if last {
-		_, l, err := fs.lastSeqLocked(filter)
-		if err != nil {
-			return err
-		}
-		ss.Last = l
+	// Now gather last sequence.
+	_, l, err := fs.lastSeqLocked(filter)
+	if err != nil {
+		return err
 	}
+	ss.Last = l
 	return nil
 }
 
@@ -9980,6 +9965,7 @@ type blockWalk struct {
 	fs   *fileStore
 	next uint64 // Sequences below this have been scanned, can be moved forward to skip ahead.
 	last uint64 // Once the walk is done, the last sequence that is safe to report as scanned.
+	stop bool   // Once the walk is done, whether it ended because the store closes.
 }
 
 // Yields the blocks holding sequences from w.next onwards, along with the sequence to scan each from.
@@ -9988,7 +9974,8 @@ func (w *blockWalk) blocks() iter.Seq2[*msgBlock, uint64] {
 	return func(yield func(*msgBlock, uint64) bool) {
 		fs := w.fs
 		fs.mu.RLock()
-		for !fs.isClosed() {
+		// A store that closes closes its blocks first, and a closed block's messages look removed.
+		for !fs.closing && !fs.isClosed() {
 			// Messages below the first sequence may have been removed while we were unlocked.
 			_, mb := fs.selectMsgBlockWithIndex(max(w.next, fs.state.FirstSeq))
 			if mb == nil {
@@ -10003,9 +9990,24 @@ func (w *blockWalk) blocks() iter.Seq2[*msgBlock, uint64] {
 			}
 			fs.mu.RLock()
 		}
-		w.last = fs.state.LastSeq
+		w.last, w.stop = fs.state.LastSeq, fs.closing || fs.isClosed()
 		fs.mu.RUnlock()
 	}
+}
+
+// canSkip reports whether the subject index can say where the walk goes on after its first block, mb, and
+// mb's index if so. The blocks may have changed while mb was scanned. mb has to be there still, with nothing
+// stored in it since: the index would name mb for such a message, as for the ones the scan has been past.
+// We should not do this at all if we are already on the last block.
+// Nor if the next block is the last one, since we can simply skip to it.
+// Read lock should be held.
+func (w *blockWalk) canSkip(mb *msgBlock) (int, bool) {
+	fs, lseq := w.fs, atomic.LoadUint64(&mb.last.seq)
+	if fs.closing || lseq >= w.next {
+		return -1, false
+	}
+	bi, smb := fs.selectMsgBlockWithIndex(lseq)
+	return bi, smb == mb && bi < len(fs.blks)-2
 }
 
 // LoadNextMsgMulti will find the next message matching any entry in the sublist.
@@ -10082,10 +10084,7 @@ func (fs *fileStore) LoadNextMsgMulti(sl *gsl.SimpleSublist, start uint64, smp *
 		}
 		first = false
 		fs.mu.RLock()
-		// We should not do this at all if we are already on the last block.
-		// Nor if the next block is the last one, since we can simply skip to it.
-		// Blocks may have changed while we were unlocked, so only check if mb is still there.
-		if bi, smb := fs.selectMsgBlockWithIndex(atomic.LoadUint64(&mb.last.seq)); smb == mb && bi < len(fs.blks)-2 {
+		if bi, ok := w.canSkip(mb); ok {
 			nbi, err := fs.checkSkipFirstBlockMulti(sl, bi)
 			// Nothing available.
 			if err == ErrStoreEOF {
@@ -10102,7 +10101,7 @@ func (fs *fileStore) LoadNextMsgMulti(sl *gsl.SimpleSublist, start uint64, smp *
 		}
 		fs.mu.RUnlock()
 	}
-	if fs.isClosed() {
+	if w.stop {
 		return nil, 0, ErrStoreClosed
 	}
 	return nil, w.last, ErrStoreEOF
@@ -10126,21 +10125,19 @@ func (fs *fileStore) LoadNextMsg(filter string, wc bool, start uint64, sm *Store
 
 	// If start is less than or equal to beginning of our stream, meaning our first call,
 	// let's check the psim to see if we can skip ahead.
-	if start <= fs.state.FirstSeq {
-		var ss SimpleState
-		if err := fs.numFilteredPendingNoLast(filter, &ss); err != nil {
-			fs.mu.RUnlock()
-			return nil, 0, err
-		}
+	var fblk uint32
+	if start <= fs.state.FirstSeq && filter != _EMPTY_ && filter != fwcs {
+		var lblk uint32
+		fblk, lblk = fs.filteredBlockRange(filter, wc)
 		// Nothing available.
-		if ss.Msgs == 0 {
+		if lblk == 0 {
 			lseq := fs.state.LastSeq
 			fs.mu.RUnlock()
 			return nil, lseq, ErrStoreEOF
 		}
 		// We can skip ahead.
-		if ss.First > start {
-			start = ss.First
+		if mb := fs.bim[fblk]; mb != nil {
+			start = max(start, atomic.LoadUint64(&mb.first.seq))
 		}
 	}
 
@@ -10157,6 +10154,11 @@ func (fs *fileStore) LoadNextMsg(filter string, wc bool, start uint64, sm *Store
 			if expireOk {
 				mb.tryForceExpireCache()
 			}
+			// The walk began at the first message, so mb holds the filter's first match. psim's fblk is lazy
+			// and can lag behind it. Moving it up takes the write lock, so do so in a go routine.
+			if fblk > 0 && mb.index > fblk {
+				go fs.updateFirstBlock(filter, wc, mb.index, mb)
+			}
 			return sm, sm.seq, nil
 		} else if err != ErrStoreMsgNotFound {
 			return nil, 0, err
@@ -10172,12 +10174,9 @@ func (fs *fileStore) LoadNextMsg(filter string, wc bool, start uint64, sm *Store
 		}
 		first = false
 		fs.mu.RLock()
-		// We should not do this at all if we are already on the last block.
-		// Nor if the next block is the last one, since we can simply skip to it.
-		// Also if we are a wildcard do not check if large subject space.
+		// If we are a wildcard do not check if large subject space.
 		const wcMaxSizeToCheck = 64 * 1024
-		// Blocks may have changed while we were unlocked, so only check if mb is still there.
-		if bi, smb := fs.selectMsgBlockWithIndex(atomic.LoadUint64(&mb.last.seq)); smb == mb && bi < len(fs.blks)-2 && (!wc || fs.psim.Size() < wcMaxSizeToCheck) {
+		if bi, ok := w.canSkip(mb); ok && (!wc || fs.psim.Size() < wcMaxSizeToCheck) {
 			nbi, err := fs.checkSkipFirstBlock(filter, wc, bi)
 			// Nothing available.
 			if err == ErrStoreEOF {
@@ -10194,7 +10193,7 @@ func (fs *fileStore) LoadNextMsg(filter string, wc bool, start uint64, sm *Store
 		}
 		fs.mu.RUnlock()
 	}
-	if fs.isClosed() {
+	if w.stop {
 		return nil, 0, ErrStoreClosed
 	}
 	return nil, w.last, ErrStoreEOF
