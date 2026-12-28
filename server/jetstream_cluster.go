@@ -6047,6 +6047,11 @@ func (js *jetStream) applyStreamEntries(mset *stream, n RaftNode, ce *CommittedE
 						s.sendAPIResponse(md.Client, mset.account(), md.Subject, md.Reply, _EMPTY_, s.jsonResponse(resp))
 					}
 				}
+				// A stop refused this delete. Don't count it as applied, or the final snapshot covers it
+				// and no restart repeats it.
+				if err == errStreamClosed && js.isShuttingDown() {
+					return 0, err
+				}
 			case purgeStreamOp:
 				sp, err := decodeStreamPurge(buf[1:])
 				if err != nil {
@@ -6089,6 +6094,10 @@ func (js *jetStream) applyStreamEntries(mset *stream, n RaftNode, ce *CommittedE
 						resp.Success = true
 						s.sendAPIResponse(sp.Client, mset.account(), sp.Subject, sp.Reply, _EMPTY_, s.jsonResponse(resp))
 					}
+				}
+				// Same as for a delete.
+				if err == errStreamClosed && js.isShuttingDown() {
+					return 0, err
 				}
 			default:
 				return 0, fmt.Errorf("unknown stream entry op type: %v", op)
