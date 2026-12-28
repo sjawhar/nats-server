@@ -15727,3 +15727,177 @@ func TestJetStreamConsumerNoWaitCountsQueuedRemovals(t *testing.T) {
 	require_NoError(t, err)
 	require_Equal(t, msg.Header.Get("Status"), "404")
 }
+
+// A new message signals each consumer that matches it. With one of them counting its pending messages the signal
+// waits, and neither another consumer nor a write waits behind it.
+func TestJetStreamConsumerSignalDoesNotBlockWriters(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+	nc, js := jsClientConnect(t, s)
+	defer nc.Close()
+
+	mset, blks := addStreamInBlocks(t, s)
+	added, release := addStalledConsumer(t, mset, blks[6], 16)
+	defer release()
+	_, err := js.Publish("foo", nil)
+	require_NoError(t, err)
+	requireWriteBesideNewConsumer(t, mset, js)
+	release()
+
+	// Six were stored before the count, and one while it ran.
+	o := require_ChanRead(t, added, 5*time.Second)
+	require_Equal(t, o.info().NumPending, 7)
+	// A signal after the count is counted once.
+	_, err = js.Publish("foo", nil)
+	require_NoError(t, err)
+	checkFor(t, 5*time.Second, 10*time.Millisecond, func() error {
+		if np := o.info().NumPending; np != 8 {
+			return fmt.Errorf("%d messages are pending, want 8", np)
+		}
+		return nil
+	})
+}
+
+// addWaitingConsumer adds a consumer for new messages of foo, and a pull request that waits for them.
+func addWaitingConsumer(t *testing.T, nc *nats.Conn, mset *stream) (*consumer, *nats.Subscription) {
+	t.Helper()
+	o, err := mset.addConsumer(&ConsumerConfig{
+		Durable:       "WAITING",
+		FilterSubject: "foo",
+		DeliverPolicy: DeliverNew,
+		AckPolicy:     AckExplicit,
+	})
+	require_NoError(t, err)
+	inbox := nats.NewInbox()
+	sub, err := nc.SubscribeSync(inbox)
+	require_NoError(t, err)
+	require_NoError(t, nc.PublishRequest("$JS.API.CONSUMER.MSG.NEXT.TEST.WAITING", inbox, []byte(`{"batch":10,"expires":60000000000}`)))
+	checkFor(t, 5*time.Second, time.Millisecond, func() error {
+		o.mu.RLock()
+		defer o.mu.RUnlock()
+		if o.waiting.isEmpty() {
+			return errors.New("the pull request has not arrived")
+		}
+		return nil
+	})
+	return o, sub
+}
+
+// A consumer that counts its pending messages doesn't keep new messages from the stream's other consumers.
+func TestJetStreamConsumerCountDoesNotDelayOtherConsumers(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+	nc, js := jsClientConnect(t, s)
+	defer nc.Close()
+
+	mset, blks := addStreamInBlocks(t, s)
+	_, waiting := addWaitingConsumer(t, nc, mset)
+	added, release := addStalledConsumer(t, mset, blks[6], 16)
+	defer release()
+	// The first message can reach the waiting consumer before the signal gets to the one that counts.
+	for _, data := range []string{"1", "2"} {
+		_, err := js.Publish("foo", []byte(data))
+		require_NoError(t, err)
+		msg, err := waiting.NextMsg(2 * time.Second)
+		if err != nil {
+			t.Fatalf("message %s waited for another consumer's count: %v", data, err)
+		}
+		require_Equal(t, string(msg.Data), data)
+	}
+	release()
+
+	// The count has both messages in it, and their signals come late.
+	require_Equal(t, require_ChanRead(t, added, 5*time.Second).info().NumPending, 8)
+	inbox := nats.NewInbox()
+	sub, err := nc.SubscribeSync(inbox)
+	require_NoError(t, err)
+	require_NoError(t, nc.PublishRequest("$JS.API.CONSUMER.MSG.NEXT.TEST.FAR", inbox, []byte(`{"batch":8}`)))
+	for i, want := range []uint64{16, 18, 19, 21, 22, 24, 25, 26} {
+		msg, err := sub.NextMsg(5 * time.Second)
+		require_NoError(t, err)
+		sseq, _, _, _, pending := ackReplyInfo(msg.Reply)
+		require_Equal(t, sseq, want)
+		require_Equal(t, pending, uint64(7-i))
+	}
+}
+
+// A signal can come after the consumer has looked for late signals and before it has let go of its lock and
+// waits for messages. It still wakes the consumer.
+func TestJetStreamConsumerIsWokenByASignalThatFoundItsLockTaken(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+	nc, js := jsClientConnect(t, s)
+	defer nc.Close()
+
+	mset, _ := addStreamInBlocks(t, s)
+	o, waiting := addWaitingConsumer(t, nc, mset)
+	o.mu.Lock()
+	unlock := sync.OnceFunc(o.mu.Unlock)
+	defer unlock()
+	late := o.signals.pop()
+	require_True(t, late.IsEmpty())
+	_, err := js.Publish("foo", []byte("1"))
+	require_NoError(t, err)
+	checkFor(t, 5*time.Second, time.Millisecond, func() error {
+		o.signals.mu.Lock()
+		defer o.signals.mu.Unlock()
+		if o.signals.seqs.IsEmpty() {
+			return errors.New("the signal has not come")
+		}
+		return nil
+	})
+	unlock()
+	msg, err := waiting.NextMsg(2 * time.Second)
+	require_NoError(t, err)
+	require_Equal(t, string(msg.Data), "1")
+}
+
+// Late signals count each message once, whether the consumer's own count has it already or not, and don't pile
+// up while the consumer is busy.
+func TestJetStreamConsumerLateSignalsCountEachMessageOnce(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+
+	mset, _ := addStreamInBlocks(t, s)
+	o, err := mset.addConsumer(&ConsumerConfig{Durable: "C", FilterSubject: "foo", AckPolicy: AckExplicit})
+	require_NoError(t, err)
+	require_Equal(t, o.info().NumPending, 16)
+
+	o.mu.Lock()
+	unlock := sync.OnceFunc(o.mu.Unlock)
+	defer unlock()
+	// publish stores messages and waits until the signals of all so far have come.
+	var stored int
+	publish := func(n int) {
+		t.Helper()
+		for range n {
+			require_NoError(t, mset.processJetStreamMsg("foo", _EMPTY_, nil, nil, 0, 0, nil, false, true))
+		}
+		stored += n
+		checkFor(t, 5*time.Second, time.Millisecond, func() error {
+			o.signals.mu.Lock()
+			defer o.signals.mu.Unlock()
+			if size := o.signals.seqs.Size(); size != stored {
+				return fmt.Errorf("%d of %d signals have come", size, stored)
+			}
+			return nil
+		})
+	}
+	publish(2)
+	np, err := o.streamNumPending()
+	require_NoError(t, err)
+	require_Equal(t, np, 18)
+	publish(2500)
+	o.signals.mu.Lock()
+	nodes := o.signals.seqs.Nodes()
+	o.signals.mu.Unlock()
+	require_LessThan(t, nodes, 4)
+	unlock()
+
+	checkFor(t, 5*time.Second, time.Millisecond, func() error {
+		if np := o.info().NumPending; np != 2518 {
+			return fmt.Errorf("%d messages are pending, want 2518", np)
+		}
+		return nil
+	})
+}
