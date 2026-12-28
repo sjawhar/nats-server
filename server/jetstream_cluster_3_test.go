@@ -10265,6 +10265,15 @@ func TestJetStreamClusterConsumerFilterUpdateDoesNotBlockAPIRequests(t *testing.
 	require_NoError(t, err)
 	o := mset.lookupConsumer("C")
 	require_NotNil(t, o)
+	// The server leads the consumer's group before it has counted the consumer's pending messages as its leader.
+	checkFor(t, 5*time.Second, time.Millisecond, func() error {
+		o.mu.RLock()
+		defer o.mu.RUnlock()
+		if o.qch == nil {
+			return errors.New("the consumer's leader has not started")
+		}
+		return nil
+	})
 
 	// The update's count of pending messages waits for this block.
 	fs := mset.store.(*fileStore)
@@ -10292,7 +10301,15 @@ func TestJetStreamClusterConsumerFilterUpdateDoesNotBlockAPIRequests(t *testing.
 		sjs.processClusterCreateConsumer(oca, ca, nil, true)
 		close(updated)
 	}()
-	waitForBlockWaiter(t, mb)
+	// The update has used js.mu once when it changes what wakes the consumer, and the count comes after that.
+	checkFor(t, 5*time.Second, time.Millisecond, func() error {
+		mset.clsMu.RLock()
+		defer mset.clsMu.RUnlock()
+		if !slices.Equal(o.sigSubs, []string{"bar"}) {
+			return errors.New("the update has not come to the consumer's filters")
+		}
+		return nil
+	})
 
 	// Keep the update from js.mu until the consumer's lock is taken again, as its delivery loop can do. The answer to
 	// the first request goes out in that time.
@@ -10300,10 +10317,16 @@ func TestJetStreamClusterConsumerFilterUpdateDoesNotBlockAPIRequests(t *testing.
 	unlockJS := sync.OnceFunc(sjs.mu.Unlock)
 	defer unlockJS()
 	release()
-	o.mu.Lock()
+	checkFor(t, 5*time.Second, time.Millisecond, func() error {
+		o.mu.Lock()
+		if o.cfg.FilterSubject != "bar" {
+			o.mu.Unlock()
+			return errors.New("the consumer is not updated")
+		}
+		return nil
+	})
 	unlock := sync.OnceFunc(o.mu.Unlock)
 	defer unlock()
-	require_Equal(t, o.cfg.FilterSubject, "bar")
 	oca.markResponded()
 	unlockJS()
 
