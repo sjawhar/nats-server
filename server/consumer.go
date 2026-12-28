@@ -5944,9 +5944,10 @@ func (o *consumer) streamNumPending() (uint64, error) {
 		o.npc, o.npf = 0, 0
 		return 0, nil
 	}
-	// Removals queued before the recalculation must not be counted again after it.
-	o.processStreamRemovalsLocked()
 	npc, npf, err := o.calculateNumPending()
+	// The recalculation can read many blocks, and leaves out what is removed meanwhile. So account for the
+	// removals queued until now before it replaces num pending, not after.
+	o.processStreamRemovalsLocked()
 	if err != nil {
 		return 0, err
 	}
