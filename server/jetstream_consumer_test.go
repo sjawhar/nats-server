@@ -11854,6 +11854,45 @@ func TestJetStreamConsumerNoWaitNoMessagesOnEos(t *testing.T) {
 	require_Equal(t, msg.Header.Get("Description"), "No Messages")
 }
 
+// A consumer's delivery loop holds its lock while it searches the stream. An update of the consumer's filters in
+// that time doesn't keep the list of consumers from another consumer or a write.
+func TestJetStreamConsumerFilterUpdateDoesNotBlockWriters(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+	nc, js := jsClientConnect(t, s)
+	defer nc.Close()
+
+	mset, _ := addStreamInBlocks(t, s)
+	o, err := mset.addConsumer(&ConsumerConfig{Durable: "C", FilterSubject: "foo", AckPolicy: AckExplicit})
+	require_NoError(t, err)
+
+	o.mu.Lock()
+	unlock := sync.OnceFunc(o.mu.Unlock)
+	defer unlock()
+	swapped := make(chan struct{})
+	go func() {
+		mset.swapSigSubs(o, []string{"live"})
+		close(swapped)
+	}()
+	requireWriteBesideNewConsumer(t, mset, js)
+	unlock()
+	<-swapped
+
+	signalled := func(subj string) (found bool) {
+		mset.clsMu.RLock()
+		defer mset.clsMu.RUnlock()
+		mset.csl.Match(subj, func(c *consumer) { found = found || c == o })
+		return found
+	}
+	require_True(t, signalled("live"))
+	require_False(t, signalled("foo"))
+	// A swap that comes after the consumer is gone leaves nothing behind.
+	require_NoError(t, o.delete())
+	mset.swapSigSubs(o, []string{"foo"})
+	require_False(t, signalled("live"))
+	require_False(t, signalled("foo"))
+}
+
 // https://github.com/nats-io/nats-server/issues/5373
 func TestJetStreamConsumerNoWaitNoMessagesOnEosWithDeliveredMsgs(t *testing.T) {
 	s := RunBasicJetStreamServer(t)

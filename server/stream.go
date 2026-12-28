@@ -9230,11 +9230,10 @@ func (mset *stream) removeConsumer(o *consumer) {
 // consumer lock should not be held.
 func (mset *stream) swapSigSubs(o *consumer, newFilters []string) {
 	mset.clsMu.Lock()
-	o.mu.Lock()
+	defer mset.clsMu.Unlock()
 
-	if o.closed || o.mset == nil {
-		o.mu.Unlock()
-		mset.clsMu.Unlock()
+	// Removed meanwhile.
+	if c, ok := mset.consumers[o.name]; !ok || c != o {
 		return
 	}
 
@@ -9261,8 +9260,6 @@ func (mset *stream) swapSigSubs(o *consumer, newFilters []string) {
 			o.sigSubs = append(o.sigSubs, filter)
 		}
 	}
-	o.mu.Unlock()
-	mset.clsMu.Unlock()
 }
 
 // lookupConsumer will retrieve a consumer by name.
