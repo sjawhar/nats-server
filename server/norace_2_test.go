@@ -35,6 +35,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"weak"
 
 	crand "crypto/rand"
 
@@ -4065,4 +4066,151 @@ func TestNoRaceNoDroppedMsgOnSubCloseForRouteOrLeafDelivery(t *testing.T) {
 	}
 	check(&qs2Count)
 	check(&qs3Count)
+}
+
+// A count of pending messages revives no block cache held only weakly while it holds the store's
+// lock. Once a garbage collection's mark phase has tried to end, a revival waits until the phase
+// ends (runtime gcMarkDone), so a count that revived a cache under the store's lock held the lock
+// through the mark, and a writer of the store, such as a new stream leader's ResetState, waited for
+// it. Here the block a count reads message by message has a cache held only weakly, which the test
+// keeps alive, while collections run over a heap of many pointers: a writer of the store waits far
+// less than the longest revival the control saw. The test cannot judge a machine whose marks are
+// too short, and skips there.
+func TestNoRaceFileStoreNumPendingRevivesNoCacheUnderTheStoreLock(t *testing.T) {
+	for _, multi := range []bool{false, true} {
+		t.Run(fmt.Sprintf("multi=%v", multi), func(t *testing.T) {
+			fs, err := newFileStore(
+				FileStoreConfig{StoreDir: t.TempDir(), BlockSize: 8 * 1024},
+				StreamConfig{Name: "TEST", Subjects: []string{"foo.x", "bar.x"}, Storage: FileStorage})
+			require_NoError(t, err)
+			defer fs.Stop()
+			msg := bytes.Repeat([]byte("A"), 900)
+			for i := range 2000 {
+				subj := "bar.x"
+				if i%2 == 0 {
+					subj = "foo.x"
+				}
+				_, _, err = fs.StoreMsg(subj, nil, msg, 0)
+				require_NoError(t, err)
+			}
+			require_NoError(t, fs.FlushAllPending())
+			// The count starts inside a block in the stream's second half, which it reads message by
+			// message, and counts the blocks after it from their subject state.
+			fs.mu.RLock()
+			mb := fs.blks[len(fs.blks)*3/4]
+			fs.mu.RUnlock()
+			sseq := atomic.LoadUint64(&mb.first.seq) + 3
+			sl := gsl.NewSublist[struct{}]()
+			require_NoError(t, sl.Insert("foo.x", struct{}{}))
+			count := func() (uint64, error) {
+				if multi {
+					total, _, err := fs.NumPendingMulti(sseq, sl, false)
+					return total, err
+				}
+				total, _, err := fs.NumPending(sseq, "foo.x", false)
+				return total, err
+			}
+			want, err := count()
+			require_NoError(t, err)
+			// The block's cache is held only weakly, as a reader that let it go leaves it, and the
+			// test keeps it alive, so a count revives it rather than read the block in.
+			mb.mu.Lock()
+			require_NoError(t, mb.loadMsgsWithLock())
+			keep := mb.cache
+			mb.mu.Unlock()
+			weaken := func() {
+				mb.mu.Lock()
+				mb.ecache.Set(keep)
+				mb.ecache.Weaken()
+				mb.cache = nil
+				mb.mu.Unlock()
+			}
+
+			type node struct {
+				next *node
+				_    [3]uint64
+			}
+			procs := runtime.GOMAXPROCS(2)
+			defer runtime.GOMAXPROCS(procs)
+			var head *node
+			for range 8_000_000 {
+				head = &node{next: head}
+			}
+			target := new([1 << 10]byte)
+			wp := weak.Make(target)
+
+			stop := make(chan struct{})
+			var revival, writer atomic.Int64
+			var lastSeen atomic.Uint64
+			var wrong atomic.Pointer[uint64]
+			var countErr atomic.Pointer[error]
+			var wg sync.WaitGroup
+			// Watch measures the longest of a function's runs until stop is closed.
+			watch := func(longest *atomic.Int64, pause time.Duration, f func()) {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					for {
+						select {
+						case <-stop:
+							return
+						default:
+						}
+						began := time.Now()
+						f()
+						if took := int64(time.Since(began)); longest != nil && took > longest.Load() {
+							longest.Store(took)
+						}
+						time.Sleep(pause)
+					}
+				}()
+			}
+			// Collections over a heap the test keeps revising, so a mark's first try to end finds
+			// more work.
+			watch(nil, 0, func() { runtime.GC() })
+			watch(nil, time.Microsecond, func() {
+				for range 1000 {
+					head = &node{next: head.next}
+				}
+			})
+			// The control: the longest wait of a revival.
+			watch(&revival, time.Millisecond, func() { _ = wp.Value() })
+			// The measure: the longest wait of a writer of the store.
+			watch(&writer, 100*time.Microsecond, func() {
+				fs.mu.Lock()
+				lastSeen.Store(fs.state.LastSeq)
+				fs.mu.Unlock()
+			})
+			watch(nil, 0, func() {
+				weaken()
+				if total, err := count(); err != nil {
+					countErr.CompareAndSwap(nil, &err)
+				} else if total != want {
+					wrong.CompareAndSwap(nil, &total)
+				}
+			})
+			time.Sleep(4 * time.Second)
+			close(stop)
+			wg.Wait()
+			runtime.KeepAlive(head)
+			runtime.KeepAlive(target)
+			runtime.KeepAlive(keep)
+			require_Equal(t, lastSeen.Load(), 2000)
+
+			if errp := countErr.Load(); errp != nil {
+				t.Fatalf("a count failed: %v", *errp)
+			}
+			if n := wrong.Load(); n != nil {
+				t.Fatalf("a count was %d, want %d", *n, want)
+			}
+			longest, waited := time.Duration(revival.Load()), time.Duration(writer.Load())
+			t.Logf("the longest revival waited %v; the longest wait of a writer of the store %v", longest, waited)
+			if longest < 100*time.Millisecond {
+				t.Skipf("the longest revival waited %v: this machine's marks are too short to judge", longest)
+			}
+			if waited > longest/2 {
+				t.Fatalf("a writer of the store waited %v, as long as a mark (a revival waited %v)", waited, longest)
+			}
+		})
+	}
 }
