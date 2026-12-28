@@ -16057,3 +16057,104 @@ func TestJetStreamConsumerLateSignalsCountEachMessageOnce(t *testing.T) {
 		return nil
 	})
 }
+
+// addSearchingConsumer adds a consumer on "foo" from sequence 2, of which 14 messages wait, and a pull request for one
+// message. The consumer's search waits for the first block, where nothing matches, until the test calls release. It
+// finds message 4 next, and then 6.
+func addSearchingConsumer(t *testing.T, nc *nats.Conn, mset *stream, blks []*msgBlock) (o *consumer, sub *nats.Subscription, release func()) {
+	t.Helper()
+	_, err := mset.removeMsg(3)
+	require_NoError(t, err)
+	o, err = mset.addConsumer(&ConsumerConfig{
+		Durable:       "C",
+		FilterSubject: "foo",
+		DeliverPolicy: DeliverByStartSequence,
+		OptStartSeq:   2,
+		AckPolicy:     AckExplicit,
+	})
+	require_NoError(t, err)
+	require_Equal(t, o.info().NumPending, 14)
+	inbox := nats.NewInbox()
+	sub, err = nc.SubscribeSync(inbox)
+	require_NoError(t, err)
+
+	blks[0].mu.RLock()
+	release = sync.OnceFunc(blks[0].mu.RUnlock)
+	require_NoError(t, nc.PublishRequest("$JS.API.CONSUMER.MSG.NEXT.TEST.C", inbox, []byte("1")))
+	waitForBlockWaiter(t, blks[0])
+	return o, sub, release
+}
+
+// A search lets the stream store and remove messages beside it, and the delivered message tells how many wait then.
+func TestJetStreamConsumerCountsWhatChangedDuringASearch(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+	nc, js := jsClientConnect(t, s)
+	defer nc.Close()
+
+	mset, blks := addStreamInBlocks(t, s)
+	o, sub, release := addSearchingConsumer(t, nc, mset, blks)
+	defer release()
+	_, err := mset.removeMsg(4)
+	require_NoError(t, err)
+	for range 2 {
+		_, err = js.Publish("foo", nil)
+		require_NoError(t, err)
+	}
+	checkFor(t, 5*time.Second, time.Millisecond, func() error {
+		o.signals.mu.Lock()
+		defer o.signals.mu.Unlock()
+		if size := o.signals.seqs.Size(); size != 2 {
+			return fmt.Errorf("%d of 2 signals have come", size)
+		}
+		return nil
+	})
+	release()
+
+	msg, err := sub.NextMsg(5 * time.Second)
+	require_NoError(t, err)
+	seq, _, _, _, pending := ackReplyInfo(msg.Reply)
+	require_Equal(t, seq, 6)
+	require_Equal(t, pending, 14) // 14 before, one removed, two stored, and one delivered.
+	require_Equal(t, o.info().NumPending, 14)
+}
+
+// A message that is removed right after the search has found it is delivered, and taken off once.
+func TestJetStreamConsumerCountsAMessageRemovedAtItsDeliveryOnce(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+	nc, _ := jsClientConnect(t, s)
+	defer nc.Close()
+
+	mset, blks := addStreamInBlocks(t, s)
+	o, sub, release := addSearchingConsumer(t, nc, mset, blks)
+	defer release()
+	// The message stays in the store, so that the search finds it.
+	o.decStreamPending(4, "foo")
+	release()
+
+	msg, err := sub.NextMsg(5 * time.Second)
+	require_NoError(t, err)
+	seq, _, _, _, pending := ackReplyInfo(msg.Reply)
+	require_Equal(t, seq, 4)
+	require_Equal(t, pending, 13)
+	info := o.info()
+	require_Equal(t, info.NumPending, 13)
+	require_Equal(t, info.NumAckPending, 0)
+}
+
+// Consumer info includes a message whose signal waits, before the acknowledgement loop gets to it.
+func TestJetStreamConsumerInfoCountsWaitingSignals(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+
+	mset, _ := addStreamInBlocks(t, s)
+	o, err := mset.addConsumer(&ConsumerConfig{Durable: "C", FilterSubject: "foo", AckPolicy: AckExplicit})
+	require_NoError(t, err)
+	require_Equal(t, o.info().NumPending, 16)
+	// Without waking the loop, which would otherwise account for it first at times.
+	o.signals.mu.Lock()
+	o.signals.seqs.Insert(25)
+	o.signals.mu.Unlock()
+	require_Equal(t, o.info().NumPending, 17)
+}
