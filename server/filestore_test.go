@@ -21449,59 +21449,41 @@ func (c numPendingStall) goOnWithoutDisk(t *testing.T) (free func()) {
 	return free
 }
 
-// A snapshot of the stream's state holds the store's lock for reading and goes over the blocks. The stream's apply loop
-// takes it, which stores the messages too, so no writer may be waiting that the count would stand behind.
+// The stream's apply loop takes the snapshots of the stream's state, and stores the messages too. So no writer may be
+// waiting that the count would stand behind.
 func TestFileStoreNumPendingLetsAStateSnapshotPassBetweenBlocks(t *testing.T) {
 	forEachNumPendingStall(t, []uint64{60, 150}, func(t *testing.T, c numPendingStall) {
 		// Without a deleted message the snapshot needs no block.
 		_, err := c.fs.RemoveMsg(2)
 		require_NoError(t, err)
 
-		// The snapshot comes to a block that the count has counted, and stays there until the count has moved on.
-		c.counted.mu.Lock()
-		resume := sync.OnceFunc(c.counted.mu.Unlock)
-		defer resume()
-		snapshot := make(chan error, 1)
-		go func() {
-			_, err := c.fs.EncodedStreamState(0, false)
-			snapshot <- err
-		}()
-		checkFor(t, 5*time.Second, time.Millisecond, func() error {
-			if c.fs.mu.TryLock() {
-				c.fs.mu.Unlock()
-				return errors.New("the snapshot does not hold the store's lock")
-			}
-			return nil
-		})
-		free := c.goOnWithoutDisk(t)
+		free := c.requireSnapshotPasses(t, "the count")
 		defer free()
-
-		resume()
-		select {
-		case err := <-snapshot:
-			require_NoError(t, err)
-		case <-time.After(2 * time.Second):
-			t.Fatal("a snapshot of the stream's state waited for a block that the count reads")
-		}
 		free()
 		total, _ := c.result()
 		require_Equal(t, total, (200-c.sseq+1)/2)
 	})
 }
 
-// Counts, holders of the store's lock that go over the blocks, and stores wait for each other. None waits for good, nor
-// when the store closes. The count starts in the middle: near either end it reads only a few blocks.
+// Counts, searches, holders of the store's lock that go over the blocks, and stores wait for each other. None waits for
+// good, nor when the store closes. The count starts in the middle: near either end it reads only a few blocks.
 func TestFileStoreNumPendingAndBlockWalksEndWhenStoreCloses(t *testing.T) {
 	fs, err := newFileStore(
 		FileStoreConfig{StoreDir: t.TempDir(), BlockSize: 1024},
 		StreamConfig{Name: "TEST", Subjects: []string{"foo.*"}, Storage: FileStorage})
 	require_NoError(t, err)
 	defer fs.Stop()
-	for i := range 300 {
-		_, _, err := fs.StoreMsg(fmt.Sprintf("foo.%d", i%2), nil, bytes.Repeat([]byte("A"), 100), 0)
+	// The messages on "foo.2" lie at both ends, so a search for the second one reads every block between them.
+	store := func(subj string) {
+		_, _, err := fs.StoreMsg(subj, nil, bytes.Repeat([]byte("A"), 100), 0)
 		require_NoError(t, err)
 	}
-	_, err = fs.RemoveMsg(2)
+	store("foo.2")
+	for i := range 300 {
+		store(fmt.Sprintf("foo.%d", i%2))
+	}
+	store("foo.2")
+	_, err = fs.RemoveMsg(3)
 	require_NoError(t, err)
 
 	closing := func() bool {
@@ -21510,7 +21492,7 @@ func TestFileStoreNumPendingAndBlockWalksEndWhenStoreCloses(t *testing.T) {
 		return fs.closing
 	}
 	var wg sync.WaitGroup
-	var rounds [4]atomic.Uint64
+	var rounds [5]atomic.Uint64
 	for i, op := range []func() error{
 		func() error {
 			fs.mu.RLock()
@@ -21529,6 +21511,13 @@ func TestFileStoreNumPendingAndBlockWalksEndWhenStoreCloses(t *testing.T) {
 			total, _, err := fs.NumPending(151, "foo.0", false)
 			if err == nil && total < 75 {
 				err = fmt.Errorf("the count is %d", total)
+			}
+			return err
+		},
+		func() error {
+			sm, _, err := fs.LoadNextMsg("foo.2", false, 2, nil)
+			if err == nil && sm.seq != 302 {
+				err = fmt.Errorf("the search found %d", sm.seq)
 			}
 			return err
 		},
@@ -21574,4 +21563,79 @@ func TestFileStoreNumPendingAndBlockWalksEndWhenStoreCloses(t *testing.T) {
 		close(ended)
 	}()
 	require_ChanRead(t, ended, 10*time.Second)
+}
+
+// requireSnapshotPasses fails when a snapshot of the stream's state, which holds the store's lock for reading and goes
+// over the blocks, waits for a block that the reader, a count or a search, takes after the one that it waits for. The
+// disk gives nothing until the test calls free.
+func (c numPendingStall) requireSnapshotPasses(t *testing.T, reader string) (free func()) {
+	t.Helper()
+	// The snapshot comes to a block that the reader is done with, and stays there until the reader has moved on.
+	c.counted.mu.Lock()
+	resume := sync.OnceFunc(c.counted.mu.Unlock)
+	defer resume()
+	snapshot := make(chan error, 1)
+	go func() {
+		_, err := c.fs.EncodedStreamState(0, false)
+		snapshot <- err
+	}()
+	checkFor(t, 5*time.Second, time.Millisecond, func() error {
+		if c.fs.mu.TryLock() {
+			c.fs.mu.Unlock()
+			return errors.New("the snapshot does not hold the store's lock")
+		}
+		return nil
+	})
+	free = c.goOnWithoutDisk(t)
+
+	resume()
+	select {
+	case err := <-snapshot:
+		require_NoError(t, err)
+	case <-time.After(2 * time.Second):
+		t.Fatalf("a snapshot of the stream's state waited for a block that %s reads", reader)
+	}
+	return free
+}
+
+// A search reads one block after the other, as a count does, and must let a snapshot of the stream's state pass too.
+func TestFileStoreLoadNextMsgLetsAStateSnapshotPassBetweenBlocks(t *testing.T) {
+	forEachLoadNextMsg(t, func(t *testing.T, load func(fs *fileStore, start uint64) (*StoreMsg, uint64, error)) {
+		// The messages searched for lie at both ends, so the search reads every block between them.
+		fs := newBlocksOf(t, []string{"bar"}, []string{"foo", "foo"}, []string{"foo"}, []string{"foo"}, []string{"foo"}, []string{"foo"}, []string{"bar"})
+		// Without a deleted message the snapshot needs no block.
+		_, err := fs.RemoveMsg(3)
+		require_NoError(t, err)
+		require_NoError(t, fs.FlushAllPending())
+		fs.mu.RLock()
+		blks := slices.Clone(fs.blks)
+		fs.mu.RUnlock()
+		for _, mb := range blks {
+			mb.mu.Lock()
+			mb.fss = nil
+			mb.clearCacheAndOffset()
+			mb.mu.Unlock()
+		}
+
+		c := numPendingStall{fs: fs, counted: blks[2], held: blks[3], next: blks[4]}
+		c.held.mu.RLock()
+		c.release = sync.OnceFunc(c.held.mu.RUnlock)
+		defer c.release()
+		type result struct {
+			sm  *StoreMsg
+			err error
+		}
+		loaded := make(chan result, 1)
+		go func() {
+			sm, _, err := load(fs, 2)
+			loaded <- result{sm, err}
+		}()
+		waitForBlockWaiter(t, c.held)
+		free := c.requireSnapshotPasses(t, "the search")
+		defer free()
+		free()
+		r := require_ChanRead(t, loaded, 5*time.Second)
+		require_NoError(t, r.err)
+		require_Equal(t, r.sm.seq, 8)
+	})
 }

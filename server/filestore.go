@@ -10206,7 +10206,7 @@ type blockWalk struct {
 }
 
 // Yields the blocks holding sequences from w.next onwards, along with the sequence to scan each from.
-// Read lock must not be held, it is only held while finding each block.
+// The fs lock must not be held, it is only held while finding each block.
 func (w *blockWalk) blocks() iter.Seq2[*msgBlock, uint64] {
 	return func(yield func(*msgBlock, uint64) bool) {
 		fs := w.fs
@@ -10225,6 +10225,9 @@ func (w *blockWalk) blocks() iter.Seq2[*msgBlock, uint64] {
 			if !yield(mb, from) {
 				return
 			}
+			// Stand behind whoever holds the store's lock before the next block, as countBlocks does.
+			fs.mu.Lock()
+			fs.mu.Unlock() //nolint:staticcheck // Only the wait counts.
 			fs.mu.RLock()
 		}
 		w.last, w.stop = fs.state.LastSeq, fs.closing || fs.isClosed()
