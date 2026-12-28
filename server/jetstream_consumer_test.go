@@ -15593,6 +15593,92 @@ func TestJetStreamConsumerCountsARemovalBeforeDeliveringPastIt(t *testing.T) {
 	require_Equal(t, npc, int64(3))
 }
 
+// addStreamInBlocks adds a file stream TEST for foo, bar and live, with eight blocks of a foo, a bar and a foo
+// each, so block i holds the sequences 3i+1 to 3i+3. No block is in memory, and an empty one comes last.
+func addStreamInBlocks(t *testing.T, s *Server) (*stream, []*msgBlock) {
+	t.Helper()
+	mset, err := s.globalAccount().addStream(&StreamConfig{
+		Name:        "TEST",
+		Subjects:    []string{"foo", "bar", "live"},
+		Storage:     FileStorage,
+		AllowDirect: true,
+	})
+	require_NoError(t, err)
+	fs := mset.store.(*fileStore)
+	for range 8 {
+		for _, subj := range []string{"foo", "bar", "foo"} {
+			require_NoError(t, mset.processJetStreamMsg(subj, _EMPTY_, nil, nil, 0, 0, nil, false, true))
+		}
+		fs.mu.Lock()
+		_, err = fs.newMsgBlockForWrite()
+		fs.mu.Unlock()
+		require_NoError(t, err)
+	}
+	fs.mu.RLock()
+	blks := slices.Clone(fs.blks)
+	fs.mu.RUnlock()
+	for _, mb := range blks[:len(blks)-1] {
+		mb.mu.Lock()
+		mb.fss = nil
+		mb.clearCacheAndOffset()
+		mb.mu.Unlock()
+	}
+	return mset, blks
+}
+
+// addStalledConsumer adds a consumer of foo that starts at sseq, and answers once its count of pending messages
+// waits for mb, whose lock the test holds until it calls release. The consumer comes when its count is done. A test
+// that fails has to call release too, before the server shuts down.
+func addStalledConsumer(t *testing.T, mset *stream, mb *msgBlock, sseq uint64) (added chan *consumer, release func()) {
+	t.Helper()
+	mb.mu.RLock()
+	release = sync.OnceFunc(mb.mu.RUnlock)
+	added = make(chan *consumer, 1)
+	go func() {
+		o, err := mset.addConsumer(&ConsumerConfig{
+			Durable:       "FAR",
+			FilterSubject: "foo",
+			DeliverPolicy: DeliverByStartSequence,
+			OptStartSeq:   sseq,
+			AckPolicy:     AckExplicit,
+		})
+		if err != nil {
+			t.Errorf("adding the consumer failed: %v", err)
+		}
+		added <- o
+	}()
+	waitForBlockWaiter(t, mb)
+	return added, release
+}
+
+// requireWriteBesideNewConsumer adds a consumer and publishes, with a consumer's lock held by the caller. Adding
+// a consumer takes the stream's lock and then waits for the list of consumers, so whoever keeps the list while
+// it waits for that consumer stops every write.
+func requireWriteBesideNewConsumer(t *testing.T, mset *stream, js nats.JetStreamContext) {
+	t.Helper()
+	// Give what waits for the consumer time to take the list, if it does.
+	_ = checkForErr(500*time.Millisecond, time.Millisecond, func() error {
+		if mset.clsMu.TryLock() {
+			mset.clsMu.Unlock()
+			return errors.New("the list is free")
+		}
+		return nil
+	})
+	added := make(chan error, 1)
+	go func() {
+		_, err := mset.addConsumer(&ConsumerConfig{Durable: "OTHER", FilterSubject: "bar", AckPolicy: AckExplicit})
+		added <- err
+	}()
+	select {
+	case err := <-added:
+		require_NoError(t, err)
+	case <-time.After(500 * time.Millisecond):
+	}
+	if _, err := js.Publish("live", nil, nats.AckWait(2*time.Second)); err != nil {
+		t.Fatalf("a write waited for one consumer: %v", err)
+	}
+}
+
 // A NoWait pull request is decided after the consumer has accounted for the stream's queued
 // removals, so a request for a filter with nothing left gets 404, not 408.
 func TestJetStreamConsumerNoWaitCountsQueuedRemovals(t *testing.T) {
