@@ -8309,8 +8309,7 @@ func TestFileStoreNumPendingLetsAWriterPassBetweenBlocks(t *testing.T) {
 		defer unlock()
 		go func() {
 			c.fs.mu.Lock()
-			//lint:ignore SA2001 only that it waits counts
-			c.fs.mu.Unlock()
+			c.fs.mu.Unlock() //nolint:staticcheck // Only that it waits counts.
 		}()
 		checkFor(t, 5*time.Second, time.Millisecond, func() error {
 			if c.fs.mu.TryRLock() {

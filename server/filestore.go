@@ -4491,8 +4491,7 @@ func (fs *fileStore) countBlocks(blks []*msgBlock, matching func(fss *stree.Subj
 		// Stand behind a writer that waits for the store's lock. Its holder can be going over the blocks in this
 		// order, and would otherwise wait for each of the blocks that are read in here.
 		fs.mu.RLock()
-		//lint:ignore SA2001 only the wait counts
-		fs.mu.RUnlock()
+		fs.mu.RUnlock() //nolint:staticcheck // Only the wait counts.
 		mb.mu.Lock()
 		need, ptr := !mb.closed && mb.fssNotLoaded() && mb.cache == nil, mb.ecache
 		mb.mu.Unlock()

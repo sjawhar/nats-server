@@ -11935,19 +11935,19 @@ func TestJetStreamConsumerFilterUpdateDoesNotBlockWriters(t *testing.T) {
 	unlock()
 	<-swapped
 
-	signalled := func(subj string) (found bool) {
+	signaled := func(subj string) (found bool) {
 		mset.clsMu.RLock()
 		defer mset.clsMu.RUnlock()
 		mset.csl.Match(subj, func(c *consumer) { found = found || c == o })
 		return found
 	}
-	require_True(t, signalled("live"))
-	require_False(t, signalled("foo"))
+	require_True(t, signaled("live"))
+	require_False(t, signaled("foo"))
 	// A swap that comes after the consumer is gone leaves nothing behind.
 	require_NoError(t, o.delete())
 	mset.swapSigSubs(o, []string{"foo"})
-	require_False(t, signalled("live"))
-	require_False(t, signalled("foo"))
+	require_False(t, signaled("live"))
+	require_False(t, signaled("foo"))
 }
 
 // https://github.com/nats-io/nats-server/issues/5373

@@ -7340,7 +7340,7 @@ func (o *consumer) signalSubs() []string {
 	return subs
 }
 
-// streamSignals holds the sequences of new messages that a consumer has yet to be signalled for.
+// streamSignals holds the sequences of new messages that a consumer has yet to be signaled for.
 // A set takes one bit for each of the stream's messages in its range, however long the consumer is busy.
 type streamSignals struct {
 	mu   sync.Mutex
