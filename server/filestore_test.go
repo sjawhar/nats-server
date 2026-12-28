@@ -8279,10 +8279,22 @@ func TestFileStoreNumPendingIsExactWhenBlocksChangeMeanwhile(t *testing.T) {
 			c.release()
 		}},
 		{"stored", func(t *testing.T, c numPendingStall) {
-			// Stored when every block is counted, and the count waits for the store's lock.
+			// Stored when every block is counted, and the count waits for the store's lock. It passes through that lock
+			// before each block, so take the lock when the count is at its last block.
+			c.last.mu.RLock()
+			unlock := sync.OnceFunc(c.last.mu.RUnlock)
+			defer unlock()
+			c.release()
+			checkFor(t, 5*time.Second, time.Millisecond, func() error {
+				if c.last.mu.TryRLock() {
+					c.last.mu.RUnlock()
+					return errors.New("the count has not reached its last block")
+				}
+				return nil
+			})
 			c.fs.mu.Lock()
 			defer c.fs.mu.Unlock()
-			c.release()
+			unlock()
 			checkFor(t, 5*time.Second, time.Millisecond, func() error {
 				c.last.mu.RLock()
 				defer c.last.mu.RUnlock()
