@@ -124,6 +124,10 @@ const (
 	stallClientMinDuration = 2 * time.Millisecond
 	stallClientMaxDuration = 5 * time.Millisecond
 	stallTotalAllowed      = 10 * time.Millisecond
+
+	// How long a connection may stay open to flush what is pending when it is
+	// closed for one of the reasons in hasCloseDeadline().
+	closeDeadline = 500 * time.Millisecond
 )
 
 var readLoopReportThreshold = readLoopReport
@@ -226,6 +230,17 @@ const (
 	ProxyNotTrusted
 	ProxyRequired
 )
+
+// hasCloseDeadline returns true for the reasons where the client is told to go
+// away, so it can't be left to decide for how long the connection stays open.
+func (reason ClosedState) hasCloseDeadline() bool {
+	switch reason {
+	case Kicked, Revocation, AuthenticationExpired, AuthenticationViolation, ProxyNotTrusted, ProxyRequired:
+		return true
+	default:
+		return false
+	}
+}
 
 // Some flags passed to processMsgResults
 const pmrNoFlag int = 0
@@ -360,6 +375,10 @@ type outbound struct {
 	lft time.Duration      // Last flush time for Write.
 	stc chan struct{}      // Stall chan we create to slow down producers on overrun, e.g. fan-in.
 	cw  *s2.Writer
+
+	// Deadline for all remaining writes, set if closed for a reason that has a close
+	// deadline. Can be read without the client lock.
+	cdl atomic.Pointer[time.Time]
 }
 
 const nbMaxVectorSize = 1024 // == IOV_MAX on Linux/Darwin and most other Unices (except Solaris/AIX)
@@ -1912,6 +1931,11 @@ func (c *client) flushOutbound() bool {
 		// rather than the total write, such that the configured deadline
 		// can be tuned to a known maximum quantity (64MB).
 		nc.SetWriteDeadline(time.Now().Add(wdl))
+		// The lock is not held here. markConnAsClosed() stores the close deadline
+		// before it sets it, so either we see it now, or it replaces the one above.
+		if cdl := c.out.cdl.Load(); cdl != nil {
+			nc.SetWriteDeadline(*cdl)
+		}
 		wn, err = wnb.WriteTo(nc)
 
 		// Update accounting, move wnb slice onwards if needed, or stop
@@ -2034,6 +2058,11 @@ func (c *client) flushOutbound() bool {
 // Returns a boolean to indicate if the connection has been closed or not.
 // Lock is held on entry.
 func (c *client) handleWriteTimeout(written, attempted int64, numChunks int) bool {
+	// The time to close the connection is up, that does not make it a slow consumer.
+	if c.out.cdl.Load() != nil {
+		c.flags.set(skipFlushOnClose)
+		return true
+	}
 	if tlsConn, ok := c.nc.(*tls.Conn); ok {
 		if !tlsConn.ConnectionState().HandshakeComplete {
 			// Likely a TLSTimeout error instead...
@@ -2131,6 +2160,12 @@ func (c *client) markConnAsClosed(reason ClosedState) {
 		return
 	}
 	c.flags.set(connMarkedClosed)
+	if c.nc != nil && reason.hasCloseDeadline() {
+		cdl := time.Now().Add(closeDeadline)
+		c.out.cdl.Store(&cdl)
+		// There may be a flush in progress, blocked with its own write deadline.
+		c.nc.SetWriteDeadline(cdl)
+	}
 	// For a websocket client, unless we are told not to flush, enqueue
 	// a websocket CloseMessage based on the reason.
 	if !skipFlush && c.isWebsocket() && !c.ws.closeSent {
@@ -4608,6 +4643,13 @@ func (c *client) processInboundClientMsg(msg []byte) (bool, bool) {
 		c.mu.Unlock()
 		return false, false
 	}
+	// The connection stays open until the final flush is done, but nothing from the
+	// client should be routed anymore. MQTT has its own check when it processes a
+	// packet, because the will message is published after the connection is closed.
+	if c.kind == CLIENT && !c.isMqtt() && c.flags.isSet(connMarkedClosed) {
+		c.mu.Unlock()
+		return false, false
+	}
 	acc := c.acc
 	genidAddr := &acc.sl.genid
 
@@ -6404,10 +6446,19 @@ func (c *client) flushAndClose(minimalFlush bool) {
 		// Starting with Go 1.16, the low level close will set its own deadline
 		// of 5 seconds, so setting our own deadline does not work. Instead,
 		// we will close the TLS connection in separate go routine.
+		// That deadline is for the close alert. If ours is earlier, close the
+		// underlying connection then, regardless if the alert could be sent.
 		nc := c.nc
 		c.nc = nil
-		if _, ok := nc.(*tls.Conn); ok {
-			go func() { nc.Close() }()
+		if tc, ok := nc.(*tls.Conn); ok {
+			cdl := c.out.cdl.Load()
+			go func() {
+				if cdl != nil {
+					t := time.AfterFunc(time.Until(*cdl), func() { tc.NetConn().Close() })
+					defer t.Stop()
+				}
+				tc.Close()
+			}()
 		} else {
 			nc.Close()
 		}

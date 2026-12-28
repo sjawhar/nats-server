@@ -4939,6 +4939,51 @@ func TestMQTTWill(t *testing.T) {
 	}
 }
 
+func TestMQTTClosedClientStopsRouting(t *testing.T) {
+	o := testMQTTDefaultOptions()
+	s := testMQTTRunServer(t, o)
+	defer testMQTTShutdownServer(s)
+
+	nc, js := jsClientConnect(t, s)
+	defer nc.Close()
+	sub := natsSubSync(t, nc, "late.*")
+	natsFlush(t, nc)
+
+	mc, r := testMQTTConnect(t, &mqttConnInfo{
+		clientID:  "slow",
+		cleanSess: true,
+		will:      &mqttWill{topic: []byte("late/will"), message: []byte("bye")},
+	}, o.MQTT.Host, o.MQTT.Port)
+	defer mc.Close()
+	testMQTTCheckConnAck(t, r, mqttConnAckRCConnectionAccepted, false)
+
+	// The server holds this message until it gets the PUBREL.
+	testMQTTSendPublishPacket(t, mc, 2, false, false, "late/2", 3, []byte("msg"))
+	testMQTTReadPIPacket(mqttPacketPubRec, t, r, 3)
+
+	// The connection stays open for as long as the close lets the flush take.
+	c := testMQTTGetClient(t, s, "slow")
+	testStartSlowFlush(t, c)
+	require_NoError(t, s.DisconnectClientByID(c.cid))
+	w := newMQTTWriter(0)
+	testMQTTWritePublishPacket(t, w, 0, false, false, "late/0", 0, []byte("msg"))
+	testMQTTWritePublishPacket(t, w, 1, false, false, "late/1", 2, []byte("msg"))
+	w.WriteByte(mqttPacketPubRel | 0x2)
+	w.WriteVarInt(2)
+	w.WriteUint16(3)
+	_, err := testMQTTWrite(mc, w.Bytes())
+	require_NoError(t, err)
+
+	// The will is the only message that is routed.
+	require_Equal(t, natsNexMsg(t, sub, 5*time.Second).Subject, "late.will")
+	_, err = sub.NextMsg(100 * time.Millisecond)
+	require_Error(t, err, nats.ErrTimeout)
+	for _, subj := range []string{"late.1", "late.2"} {
+		_, err := js.GetLastMsg(mqttStreamName, mqttStreamSubjectPrefix+subj)
+		require_Error(t, err, nats.ErrMsgNotFound)
+	}
+}
+
 func TestMQTTWillOnShutdown(t *testing.T) {
 	for _, test := range []struct {
 		name      string

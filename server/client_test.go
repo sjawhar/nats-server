@@ -29,6 +29,7 @@ import (
 	"regexp"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -2790,6 +2791,378 @@ func TestFlushOutboundRouteSlowConsumerCountedOnce(t *testing.T) {
 	require_False(t, c.isClosed())
 	require_Equal(t, atomic.LoadInt64(&s.slowConsumers), 1)
 	require_Equal(t, s.scStats.routes.Load(), 1)
+}
+
+// The 500ms that a connection has to close, and a margin for a loaded machine.
+const testCloseLimit = 1500 * time.Millisecond
+
+type testSlowClient struct {
+	s    *Server
+	c    *client
+	acc  *Account
+	ac   *jwt.AccountClaims
+	user string
+}
+
+type testSlowClientResult struct {
+	closedAfter   time.Duration // Since the start of the close, or the whole wait if still open.
+	lateSent      int           // Messages published after the close started...
+	lateRouted    int           // ...and those that a subscriber received.
+	reason        string
+	slowConsumers int64
+}
+
+var testSlowClientCloses = []struct {
+	name   string
+	reason ClosedState
+	close  func(t *testing.T, sc *testSlowClient)
+}{
+	{"kicked", Kicked, testKickSlowClient},
+	{"expired", AuthenticationExpired, func(_ *testing.T, sc *testSlowClient) {
+		sc.c.setExpirationTimer(0)
+	}},
+	{"revoked", Revocation, func(_ *testing.T, sc *testSlowClient) {
+		sc.ac.Revoke(sc.user)
+		sc.s.UpdateAccountClaims(sc.acc, sc.ac)
+	}},
+	{"violation", AuthenticationViolation, func(_ *testing.T, sc *testSlowClient) {
+		sc.ac.Limits.DisallowBearer = true
+		sc.s.UpdateAccountClaims(sc.acc, sc.ac)
+	}},
+}
+
+func testKickSlowClient(t *testing.T, sc *testSlowClient) {
+	t.Helper()
+	require_NoError(t, sc.s.DisconnectClientByID(sc.c.cid))
+}
+
+// Queues 32MB in 64 batches, and waits for the flush of all of it to be in progress.
+// That is more than the socket buffers hold, so the flush lasts until the client has
+// read most of it.
+func testStartSlowFlush(t *testing.T, c *client) {
+	t.Helper()
+	buf := make([]byte, nbPoolSizeSmall)
+	c.mu.Lock()
+	for range 64 * nbMaxVectorSize {
+		c.queueOutbound(buf)
+	}
+	c.flushSignal()
+	c.mu.Unlock()
+	checkFor(t, 10*time.Second, time.Millisecond, func() error {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if !c.flags.isSet(flushOutbound) || len(c.out.nb) > 0 {
+			return fmt.Errorf("flush is not in progress")
+		}
+		return nil
+	})
+}
+
+// Closes a client during a slow flush, while it publishes until its connection is
+// closed. From the close on, it reads each batch within 500ms, but needs seconds for
+// all of them. If noRead is set, it does not read at all.
+// The transport is "tcp", "tls" or "websocket", the latter over TLS.
+func testCloseSlowClient(t *testing.T, transport string, noRead bool, wait time.Duration, closeClient func(*testing.T, *testSlowClient)) testSlowClientResult {
+	t.Helper()
+
+	opts := testWSOptions()
+	setupAddTrusted(opts)
+	opts.AccountResolver = &MemAccResolver{}
+	if transport == "tls" {
+		opts.TLSConfig = opts.Websocket.TLSConfig.Clone()
+		opts.AllowNonTLS = true
+	}
+	s := RunServer(opts)
+	defer s.Shutdown()
+
+	akp, _ := nkeys.CreateAccount()
+	apub, _ := akp.PublicKey()
+	ac := jwt.NewAccountClaims(apub)
+	ajwt, err := ac.Encode(oKp)
+	require_NoError(t, err)
+	addAccountToMemResolver(s, apub, ajwt)
+	acc, err := s.LookupAccount(apub)
+	require_NoError(t, err)
+
+	_, creds := createUser(t, akp)
+	nc := natsConnect(t, s.ClientURL(), nats.UserCredentials(creds), func(o *nats.Options) error {
+		o.TLSConfig = &tls.Config{InsecureSkipVerify: true}
+		return nil
+	})
+	defer nc.Close()
+	late := natsSubSync(t, nc, "late")
+	natsFlush(t, nc)
+
+	var (
+		conn net.Conn
+		br   *bufio.Reader
+		info []byte
+	)
+	if transport == "websocket" {
+		conn, br, info = testNewWSClient(t, testWSClientOptions{host: opts.Websocket.Host, port: opts.Websocket.Port})
+	} else {
+		conn, err = net.Dial("tcp", net.JoinHostPort(opts.Host, fmt.Sprintf("%d", opts.Port)))
+		require_NoError(t, err)
+		br = bufio.NewReader(conn)
+		info, err = br.ReadBytes('\n')
+		require_NoError(t, err)
+		if transport == "tls" {
+			conn = tls.Client(conn, &tls.Config{InsecureSkipVerify: true})
+			br = bufio.NewReader(conn)
+		}
+	}
+	defer conn.Close()
+	send := func(proto string) error {
+		b := []byte(proto)
+		if transport == "websocket" {
+			b = testWSCreateClientMsg(wsBinaryMessage, 1, true, false, b)
+		}
+		_, err := conn.Write(b)
+		return err
+	}
+
+	ukp, _ := nkeys.CreateUser()
+	upub, _ := ukp.PublicKey()
+	uc := jwt.NewUserClaims(upub)
+	uc.BearerToken = true
+	ujwt, err := uc.Encode(akp)
+	require_NoError(t, err)
+	require_NoError(t, send(fmt.Sprintf("CONNECT {\"verbose\":false,\"jwt\":%q}\r\n", ujwt)))
+
+	var sent atomic.Int64
+	closed := make(chan time.Time, 1)
+	go func() {
+		for n := int64(1); ; n++ {
+			sent.Store(n)
+			if err := send(fmt.Sprintf("PUB late 8\r\n%08d\r\n", n)); err != nil {
+				closed <- time.Now()
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}()
+	natsNexMsg(t, late, 10*time.Second)
+
+	var si serverInfo
+	require_NoError(t, json.Unmarshal(info[5:], &si))
+	c := s.getClient(si.CID)
+	require_NotNil(t, c)
+	testStartSlowFlush(t, c)
+
+	if !noRead {
+		go func() {
+			buf := make([]byte, 32*1024)
+			for {
+				if _, err := io.ReadFull(br, buf); err != nil {
+					return
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+		}()
+	}
+
+	start := time.Now()
+	closeClient(t, &testSlowClient{s: s, c: c, acc: acc, ac: ac, user: upub})
+	checkFor(t, 10*time.Second, time.Millisecond, func() error {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if !c.isClosed() {
+			return fmt.Errorf("client is not closed")
+		}
+		return nil
+	})
+	before := sent.Load()
+
+	var res testSlowClientResult
+	select {
+	case at := <-closed:
+		res.closedAfter = at.Sub(start)
+	case <-time.After(wait):
+		res.closedAfter = time.Since(start)
+	}
+	res.lateSent = int(sent.Load() - before)
+	natsPub(t, nc, "late", []byte("done"))
+	for {
+		m := natsNexMsg(t, late, 10*time.Second)
+		if string(m.Data) == "done" {
+			break
+		}
+		n, err := strconv.ParseInt(string(m.Data), 10, 64)
+		require_NoError(t, err)
+		if n > before {
+			res.lateRouted++
+		}
+	}
+	checkFor(t, 10*time.Second, 5*time.Millisecond, func() error {
+		for _, cc := range s.closed.closedClients() {
+			if cc.Cid == si.CID {
+				res.reason = cc.Reason
+				return nil
+			}
+		}
+		return fmt.Errorf("closed client not found")
+	})
+	res.slowConsumers = s.NumSlowConsumers()
+	return res
+}
+
+func TestClientClosedStopsRouting(t *testing.T) {
+	for _, transport := range []string{"tcp", "websocket"} {
+		for _, test := range testSlowClientCloses {
+			t.Run(transport+"/"+test.name, func(t *testing.T) {
+				res := testCloseSlowClient(t, transport, false, 2*time.Second, test.close)
+				require_True(t, res.lateSent > 0)
+				require_Equal(t, res.lateRouted, 0)
+			})
+		}
+	}
+}
+
+func TestClientClosedTotalDeadline(t *testing.T) {
+	for _, transport := range []string{"tcp", "websocket"} {
+		for _, test := range testSlowClientCloses {
+			t.Run(transport+"/"+test.name, func(t *testing.T) {
+				res := testCloseSlowClient(t, transport, false, 15*time.Second, test.close)
+				require_LessThan(t, res.closedAfter, testCloseLimit)
+			})
+		}
+	}
+}
+
+func TestClientClosedTotalDeadlineReasons(t *testing.T) {
+	for _, test := range []struct {
+		reason   ClosedState
+		deadline bool
+	}{
+		{Kicked, true},
+		{AuthenticationExpired, true},
+		{Revocation, true},
+		{AuthenticationViolation, true},
+		{ProxyNotTrusted, true},
+		{ProxyRequired, true},
+		{ClientClosed, false},
+		{MaxPayloadExceeded, false},
+	} {
+		t.Run(test.reason.String(), func(t *testing.T) {
+			res := testCloseSlowClient(t, "tcp", false, 2*time.Second, func(_ *testing.T, sc *testSlowClient) {
+				sc.c.closeConnection(test.reason)
+			})
+			if test.deadline {
+				require_LessThan(t, res.closedAfter, testCloseLimit)
+			} else {
+				require_LessThan(t, testCloseLimit, res.closedAfter)
+			}
+		})
+	}
+}
+
+func TestClientClosedCutsBlockedWrite(t *testing.T) {
+	for _, transport := range []string{"plain", "tls"} {
+		t.Run(transport, func(t *testing.T) {
+			opts := DefaultOptions()
+			if transport == "tls" {
+				opts.TLSConfig = testWSOptions().Websocket.TLSConfig
+			}
+			s := RunServer(opts)
+			defer s.Shutdown()
+
+			cli, srv := net.Pipe()
+			defer cli.Close()
+			cli.SetDeadline(time.Now().Add(30 * time.Second))
+			go s.createClient(srv)
+			info, err := bufio.NewReader(cli).ReadBytes('\n')
+			require_NoError(t, err)
+			var si serverInfo
+			require_NoError(t, json.Unmarshal(info[5:], &si))
+
+			conn := cli
+			if transport == "tls" {
+				conn = tls.Client(cli, &tls.Config{InsecureSkipVerify: true})
+			}
+			go conn.Write([]byte("CONNECT {\"verbose\":false}\r\nPING\r\n"))
+			pong, err := bufio.NewReader(conn).ReadString('\n')
+			require_NoError(t, err)
+			require_Equal(t, pong, pongProto)
+
+			c := s.getClient(si.CID)
+			require_NotNil(t, c)
+			c.mu.Lock()
+			c.queueOutbound(make([]byte, nbPoolSizeSmall))
+			c.flushSignal()
+			c.mu.Unlock()
+			// A write to a pipe returns once all of it is read, so after a single
+			// byte the server is in a write that stays blocked.
+			_, err = cli.Read(make([]byte, 1))
+			require_NoError(t, err)
+
+			start := time.Now()
+			require_NoError(t, s.DisconnectClientByID(si.CID))
+			for err == nil {
+				_, err = conn.Write([]byte(pingProto))
+			}
+			require_LessThan(t, time.Since(start), testCloseLimit)
+		})
+	}
+}
+
+func TestClientClosedDoesNotWaitForTLSCloseAlert(t *testing.T) {
+	res := testCloseSlowClient(t, "tls", true, 20*time.Second, testKickSlowClient)
+	require_LessThan(t, res.closedAfter, testCloseLimit)
+}
+
+// For a connection that is cut at a record boundary, crypto/tls returns io.EOF, just as
+// it does for a close alert. Under a TLS connection, this gives a cut its own error.
+type testConnCutError struct {
+	net.Conn
+}
+
+func (c testConnCutError) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if err == io.EOF {
+		err = fmt.Errorf("connection ended without a TLS close alert")
+	}
+	return n, err
+}
+
+func TestClientClosedSendsTLSCloseAlert(t *testing.T) {
+	opts := DefaultOptions()
+	opts.TLSConfig = testWSOptions().Websocket.TLSConfig
+	s := RunServer(opts)
+	defer s.Shutdown()
+
+	nc, err := net.Dial("tcp", s.Addr().String())
+	require_NoError(t, err)
+	defer nc.Close()
+	nc.SetDeadline(time.Now().Add(30 * time.Second))
+	info, err := bufio.NewReader(nc).ReadBytes('\n')
+	require_NoError(t, err)
+	var si serverInfo
+	require_NoError(t, json.Unmarshal(info[5:], &si))
+
+	conn := tls.Client(testConnCutError{nc}, &tls.Config{InsecureSkipVerify: true})
+	_, err = conn.Write([]byte("CONNECT {\"verbose\":false}\r\nPING\r\n"))
+	require_NoError(t, err)
+	br := bufio.NewReader(conn)
+	pong, err := br.ReadString('\n')
+	require_NoError(t, err)
+	require_Equal(t, pong, pongProto)
+
+	require_NoError(t, s.DisconnectClientByID(si.CID))
+	for err == nil {
+		_, err = br.ReadString('\n')
+	}
+	require_Equal(t, err, io.EOF)
+}
+
+func TestClientClosedIsNotSlowConsumer(t *testing.T) {
+	for _, test := range testSlowClientCloses {
+		t.Run(test.name, func(t *testing.T) {
+			res := testCloseSlowClient(t, "tcp", true, 15*time.Second, test.close)
+			require_LessThan(t, res.closedAfter, 15*time.Second)
+			require_Equal(t, res.reason, test.reason.String())
+			require_Equal(t, res.slowConsumers, 0)
+		})
+	}
 }
 
 type captureNoticeLogger struct {

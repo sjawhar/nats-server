@@ -4540,11 +4540,25 @@ func mqttNewDeliverablePubRel(pi uint16) (natsMsg []byte, headerLen int) {
 	return buf.Bytes(), buf.Len()
 }
 
+// Returns true if the connection was marked as closed. It is still read from until
+// the final flush is done, but PUBLISH and PUBREL packets are then ignored. If their
+// sender reconnects, it sends again those that it did not get a response for.
+//
+// No lock held on entry.
+func (c *client) mqttIsMarkedClosed() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.flags.isSet(connMarkedClosed)
+}
+
 // Process the PUBLISH packet.
 //
 // Runs from the client's readLoop.
 // No lock held on entry.
 func (s *Server) mqttProcessPub(c *client, pp *mqttPublish) error {
+	if c.mqttIsMarkedClosed() {
+		return nil
+	}
 	qos := mqttGetQoS(pp.flags)
 
 	// Enforce max_payload using existing client max payload logic (mpay) by
@@ -5088,6 +5102,9 @@ func (c *client) mqttQoS2InternalSubject(pi uint16) string {
 // Runs from the client's readLoop.
 // No lock held on entry.
 func (s *Server) mqttProcessPubRel(c *client, pi uint16) error {
+	if c.mqttIsMarkedClosed() {
+		return nil
+	}
 	var pp *mqttPublish
 	var heldSeq uint64
 	if exchange, held := c.mqtt.qos2Exchanges[pi]; held {
