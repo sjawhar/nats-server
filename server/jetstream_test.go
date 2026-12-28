@@ -17336,12 +17336,17 @@ func TestJetStreamDanglingMessageAutoCleanup(t *testing.T) {
 			nc, js = jsClientConnect(t, s)
 			defer nc.Close()
 
-			si, err := js.StreamInfo("TEST")
-			require_NoError(t, err)
-
-			if si.State.Msgs != 10 {
-				t.Fatalf("Expected auto-cleanup to have worked but got %d msgs vs 10", si.State.Msgs)
-			}
+			// The start runs the cleanup in the background.
+			checkFor(t, 10*time.Second, 50*time.Millisecond, func() error {
+				si, err := js.StreamInfo("TEST")
+				if err != nil {
+					return err
+				}
+				if si.State.Msgs != 10 {
+					return fmt.Errorf("expected auto-cleanup to have worked but got %d msgs vs 10", si.State.Msgs)
+				}
+				return nil
+			})
 		})
 	}
 }
