@@ -4490,9 +4490,14 @@ func (c blockCounts) matches(mb *msgBlock) (uint64, bool) {
 // weakly is taken back holding no lock: a revival can wait for a garbage collection's mark phase to end, and a count
 // holding the store's lock may wait for the block's lock.
 // Lock should not be held.
-func countBlocks(blks []*msgBlock, matching func(fss *stree.SubjectTree[SimpleState]) uint64) blockCounts {
+func (fs *fileStore) countBlocks(blks []*msgBlock, matching func(fss *stree.SubjectTree[SimpleState]) uint64) blockCounts {
 	counts := make(blockCounts, len(blks))
 	for _, mb := range blks {
+		// Stand behind a writer that waits for the store's lock. Its holder can be going over the blocks in this
+		// order, and would otherwise wait for each of the blocks that are read in here.
+		fs.mu.RLock()
+		//lint:ignore SA2001 only the wait counts
+		fs.mu.RUnlock()
 		mb.mu.Lock()
 		need, ptr := !mb.closed && mb.fssNotLoaded() && mb.cache == nil, mb.ecache
 		mb.mu.Unlock()
@@ -4633,7 +4638,7 @@ func (fs *fileStore) numPendingMultiBlocks(sseq uint64, sl *gsl.SimpleSublist, l
 // Optimized for stream num pending calculations for consumers.
 func (fs *fileStore) NumPending(sseq uint64, filter string, lastPerSubject bool) (total, validThrough uint64, err error) {
 	blks, up, chosen := fs.numPendingBlocks(sseq, filter, lastPerSubject)
-	counts := countBlocks(blks, func(fss *stree.SubjectTree[SimpleState]) (n uint64) {
+	counts := fs.countBlocks(blks, func(fss *stree.SubjectTree[SimpleState]) (n uint64) {
 		fss.Match(stringToBytes(filter), func(_ []byte, ss *SimpleState) { n += ss.Msgs })
 		return n
 	})
@@ -5002,7 +5007,7 @@ func (fs *fileStore) NumPending(sseq uint64, filter string, lastPerSubject bool)
 // Subjects should not overlap, this property is held when doing multi-filtered consumers.
 func (fs *fileStore) NumPendingMulti(sseq uint64, sl *gsl.SimpleSublist, lastPerSubject bool) (total, validThrough uint64, err error) {
 	blks, up, chosen := fs.numPendingMultiBlocks(sseq, sl, lastPerSubject)
-	counts := countBlocks(blks, func(fss *stree.SubjectTree[SimpleState]) (n uint64) {
+	counts := fs.countBlocks(blks, func(fss *stree.SubjectTree[SimpleState]) (n uint64) {
 		stree.IntersectGSL(fss, sl, func(_ []byte, ss *SimpleState) bool {
 			n += ss.Msgs
 			return true
