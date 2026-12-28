@@ -10963,6 +10963,33 @@ func TestJetStreamConsumerPullNoWaitBatchLargerThanPending(t *testing.T) {
 	t.Run("R3", func(t *testing.T) { test(t, 3) })
 }
 
+// The removal of whole blocks has every consumer count its pending messages again. With one of them busy that
+// waits, and neither a new consumer nor a write waits behind it.
+func TestJetStreamConsumerRecountAfterBlockRemovalDoesNotBlockWriters(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+	nc, js := jsClientConnect(t, s)
+	defer nc.Close()
+
+	mset, blks := addStreamInBlocks(t, s)
+	all, err := mset.addConsumer(&ConsumerConfig{Durable: "ALL", FilterSubject: "foo", AckPolicy: AckExplicit})
+	require_NoError(t, err)
+	require_Equal(t, all.info().NumPending, 16)
+	added, release := addStalledConsumer(t, mset, blks[6], 16)
+	defer release()
+	compacted := make(chan error, 1)
+	go func() {
+		_, err := mset.store.Compact(4)
+		compacted <- err
+	}()
+	requireWriteBesideNewConsumer(t, mset, js)
+	release()
+
+	require_NoError(t, require_ChanRead(t, compacted, 5*time.Second))
+	require_Equal(t, require_ChanRead(t, added, 5*time.Second).info().NumPending, 6)
+	require_Equal(t, all.info().NumPending, 14)
+}
+
 func TestJetStreamConsumerNotInactiveDuringAckWait(t *testing.T) {
 	test := func(t *testing.T, replicas int) {
 		c := createJetStreamClusterExplicit(t, "R3S", 3)
