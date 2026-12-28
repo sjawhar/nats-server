@@ -11150,6 +11150,32 @@ func TestLeafNodePermissionWithGateways(t *testing.T) {
 	}
 }
 
+func TestLeafNodeClosedStopsRouting(t *testing.T) {
+	for _, test := range testSlowClientCloses {
+		t.Run(test.name, func(t *testing.T) {
+			res := testCloseSlowClient(t, "leafnode", false, 15*time.Second, test.close)
+			require_True(t, res.lateSent > 0)
+			require_Equal(t, res.lateRouted, 0)
+			require_LessThan(t, res.closedAfter, testCloseLimit)
+			require_Equal(t, res.reason, test.reason.String())
+		})
+	}
+}
+
+// What a leafnode sent before it knows that its connection is being closed should not
+// be lost if it is not told to go away.
+func TestLeafNodeOrderlyCloseKeepsRouting(t *testing.T) {
+	for _, reason := range []ClosedState{ServerShutdown, ClientClosed} {
+		t.Run(reason.String(), func(t *testing.T) {
+			res := testCloseSlowClient(t, "leafnode", false, 2*time.Second, func(_ *testing.T, sc *testSlowClient) {
+				sc.c.closeConnection(reason)
+			})
+			require_True(t, res.lateRouted > 0)
+			require_LessThan(t, testCloseLimit, res.closedAfter)
+		})
+	}
+}
+
 // Test that the inbound LMSG path checks for subject permissions.
 // Normally, a leaf node will check for ACLs before sending LMSG messages.
 // If it doesn't we still need to perform ACL checks on the hub side.

@@ -2861,7 +2861,8 @@ func testStartSlowFlush(t *testing.T, c *client) {
 // Closes a client during a slow flush, while it publishes until its connection is
 // closed. From the close on, it reads each batch within 500ms, but needs seconds for
 // all of them. If noRead is set, it does not read at all.
-// The transport is "tcp", "tls" or "websocket", the latter over TLS.
+// The transport is "tcp", "tls" or "websocket", the latter over TLS, or "leafnode" for
+// a leafnode over TCP.
 func testCloseSlowClient(t *testing.T, transport string, noRead bool, wait time.Duration, closeClient func(*testing.T, *testSlowClient)) testSlowClientResult {
 	t.Helper()
 
@@ -2871,6 +2872,11 @@ func testCloseSlowClient(t *testing.T, transport string, noRead bool, wait time.
 	if transport == "tls" {
 		opts.TLSConfig = opts.Websocket.TLSConfig.Clone()
 		opts.AllowNonTLS = true
+	}
+	if transport == "leafnode" {
+		opts.LeafNode.Host = "127.0.0.1"
+		opts.LeafNode.Port = -1
+		opts.LeafNode.Compression.Mode = CompressionOff
 	}
 	s := RunServer(opts)
 	defer s.Shutdown()
@@ -2901,7 +2907,11 @@ func testCloseSlowClient(t *testing.T, transport string, noRead bool, wait time.
 	if transport == "websocket" {
 		conn, br, info = testNewWSClient(t, testWSClientOptions{host: opts.Websocket.Host, port: opts.Websocket.Port})
 	} else {
-		conn, err = net.Dial("tcp", net.JoinHostPort(opts.Host, fmt.Sprintf("%d", opts.Port)))
+		host, port := opts.Host, opts.Port
+		if transport == "leafnode" {
+			host, port = opts.LeafNode.Host, opts.LeafNode.Port
+		}
+		conn, err = net.Dial("tcp", net.JoinHostPort(host, fmt.Sprintf("%d", port)))
 		require_NoError(t, err)
 		br = bufio.NewReader(conn)
 		info, err = br.ReadBytes('\n')
@@ -2929,12 +2939,16 @@ func testCloseSlowClient(t *testing.T, transport string, noRead bool, wait time.
 	require_NoError(t, err)
 	require_NoError(t, send(fmt.Sprintf("CONNECT {\"verbose\":false,\"jwt\":%q}\r\n", ujwt)))
 
+	pub := "PUB"
+	if transport == "leafnode" {
+		pub = "LMSG"
+	}
 	var sent atomic.Int64
 	closed := make(chan time.Time, 1)
 	go func() {
 		for n := int64(1); ; n++ {
 			sent.Store(n)
-			if err := send(fmt.Sprintf("PUB late 8\r\n%08d\r\n", n)); err != nil {
+			if err := send(fmt.Sprintf("%s late 8\r\n%08d\r\n", pub, n)); err != nil {
 				closed <- time.Now()
 				return
 			}
@@ -2946,6 +2960,9 @@ func testCloseSlowClient(t *testing.T, transport string, noRead bool, wait time.
 	var si serverInfo
 	require_NoError(t, json.Unmarshal(info[5:], &si))
 	c := s.getClient(si.CID)
+	if transport == "leafnode" {
+		c = s.GetLeafNode(si.CID)
+	}
 	require_NotNil(t, c)
 	testStartSlowFlush(t, c)
 

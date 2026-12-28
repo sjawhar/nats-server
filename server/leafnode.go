@@ -3526,6 +3526,13 @@ func (c *client) processInboundLeafMsg(msg []byte) {
 		return
 	}
 
+	// The connection stays open until the final flush is done, but nothing from a
+	// leafnode that was told to go away should be routed anymore. If it is closed for
+	// another reason, such as a shutdown, what it already sent still is.
+	if c.out.cdl.Load() != nil {
+		return
+	}
+
 	// Check that leaf messages respect the subject permissions.
 	if c.perms != nil && !c.leafMsgAllowed() {
 		c.leafPubPermViolation(c.pa.subject)
