@@ -5913,7 +5913,8 @@ func (o *consumer) checkNumPending() (uint64, error) {
 		// since we can't know whether anyone will call it or not. The previous num
 		// pending calculation that this replaces had the same problem though.
 		if o.sseq > state.LastSeq {
-			o.npc = 0
+			// Raise the floor too, or a signal of these messages that is still to come would count one again.
+			o.npc, o.npf = 0, state.LastSeq
 		} else if npc > 0 {
 			o.npc = int64(min(npc, state.Msgs, state.LastSeq-o.sseq+1))
 		}
