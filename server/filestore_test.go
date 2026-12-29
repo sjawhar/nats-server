@@ -9842,8 +9842,8 @@ func TestFileStoreNumPendingLetsAWriterPassBetweenBlocks(t *testing.T) {
 	})
 }
 
-// A count of the last message of each subject, and any count in a stream that keeps one message per subject, is of one
-// moment. Nothing is stored or removed meanwhile, so a key-value watcher gets the exact number of its first values. It
+// A count of last messages and the sequence returned with it are of one moment. A consumer adds every later message
+// itself, so a pair of two moments would make it count one twice or never. While every last message is known, the count
 // waits for no block.
 func TestFileStoreNumPendingOfLastMessagesIsOfOneMoment(t *testing.T) {
 	for _, test := range []struct {
@@ -9873,14 +9873,16 @@ func TestFileStoreNumPendingOfLastMessagesIsOfOneMoment(t *testing.T) {
 				sl := gsl.NewSublist[struct{}]()
 				require_NoError(t, sl.Insert("foo.*", struct{}{}))
 				type result struct {
-					total uint64
-					err   error
+					total, validThrough uint64
+					err                 error
 				}
+				before := result{total: 200 - sseq + 1, validThrough: 200}
+				after := result{total: before.total + 1, validThrough: 201}
 				count := func() (r result) {
 					if multi {
-						r.total, _, r.err = fs.NumPendingMulti(sseq, sl, test.lastPerSubject)
+						r.total, r.validThrough, r.err = fs.NumPendingMulti(sseq, sl, test.lastPerSubject)
 					} else {
-						r.total, _, r.err = fs.NumPending(sseq, "foo.*", test.lastPerSubject)
+						r.total, r.validThrough, r.err = fs.NumPending(sseq, "foo.*", test.lastPerSubject)
 					}
 					return r
 				}
@@ -9890,9 +9892,26 @@ func TestFileStoreNumPendingOfLastMessagesIsOfOneMoment(t *testing.T) {
 				done := make(chan result, 1)
 				go func() { done <- count() }()
 				r := require_ChanRead(t, done, 5*time.Second)
-				require_NoError(t, r.err)
-				require_Equal(t, r.total, 200-sseq+1)
+				require_Equal(t, r, before)
 				release()
+
+				fs.rebuildState(nil)
+				held.mu.RLock()
+				release = sync.OnceFunc(held.mu.RUnlock)
+				defer release()
+				go func() { done <- count() }()
+				waitForBlockWaiter(t, held)
+				stored := make(chan error, 1)
+				go func() {
+					_, _, err := fs.StoreMsg("foo.200", nil, msg, 0)
+					stored <- err
+				}()
+				require_NoError(t, require_ChanRead(t, stored, 5*time.Second))
+				release()
+				r = require_ChanRead(t, done, 5*time.Second)
+				if r != before && r != after {
+					t.Fatalf("count and sequence are of two moments: %+v", r)
+				}
 
 				// The subjects that count get new last messages all the time, so a count over some time would see some of
 				// them twice or not at all. Now and then the store has to look for the last messages.
@@ -9905,7 +9924,11 @@ func TestFileStoreNumPendingOfLastMessagesIsOfOneMoment(t *testing.T) {
 							return
 						default:
 						}
-						if _, _, err := fs.StoreMsg(fmt.Sprintf("foo.%d", sseq-1+i%(200-sseq+1)), nil, msg, 0); err != nil {
+						subj := sseq - 1 + i%(200-sseq+1)
+						if i%100 == 0 {
+							subj = 201 + i/100
+						}
+						if _, _, err := fs.StoreMsg(fmt.Sprintf("foo.%d", subj), nil, msg, 0); err != nil {
 							stopped <- err
 							return
 						}
@@ -9916,8 +9939,8 @@ func TestFileStoreNumPendingOfLastMessagesIsOfOneMoment(t *testing.T) {
 				}()
 				for range 300 {
 					r := count()
-					require_NoError(t, r.err)
-					require_Equal(t, r.total, 200-sseq+1)
+					added := (r.validThrough - after.validThrough + 99) / 100
+					require_Equal(t, r, result{total: after.total + added, validThrough: r.validThrough})
 				}
 				close(stop)
 				require_NoError(t, <-stopped)
