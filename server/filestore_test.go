@@ -1375,6 +1375,680 @@ func TestFileStoreStreamTruncateDeletedWithCompactedPrefix(t *testing.T) {
 	})
 }
 
+// storeInBlocks stores a message for each subject, with each list in a block of its own. The last list's block stays
+// the last one.
+func storeInBlocks(t *testing.T, fs *fileStore, blocks ...[]string) {
+	t.Helper()
+	for i, subjs := range blocks {
+		if i > 0 {
+			fs.mu.Lock()
+			_, err := fs.newMsgBlockForWrite()
+			fs.mu.Unlock()
+			require_NoError(t, err)
+		}
+		for _, subj := range subjs {
+			_, _, err := fs.StoreMsg(subj, nil, []byte("ok"), 0)
+			require_NoError(t, err)
+		}
+	}
+}
+
+// forgetBlocks drops what the store holds of its blocks in memory, as it does itself once they are idle.
+func forgetBlocks(t *testing.T, fs *fileStore) []*msgBlock {
+	t.Helper()
+	require_NoError(t, fs.FlushAllPending())
+	fs.mu.RLock()
+	defer fs.mu.RUnlock()
+	for _, mb := range fs.blks {
+		mb.mu.Lock()
+		mb.fss = nil
+		mb.clearCacheAndOffset()
+		mb.mu.Unlock()
+	}
+	return slices.Clone(fs.blks)
+}
+
+// blocksRead returns which of the blocks, counted from 1, are read from the disk meanwhile.
+func blocksRead(blks []*msgBlock, do func()) (read []int) {
+	loads := func(mb *msgBlock) uint64 {
+		mb.mu.RLock()
+		defer mb.mu.RUnlock()
+		return mb.cloads
+	}
+	before := make([]uint64, len(blks))
+	for i, mb := range blks {
+		before[i] = loads(mb)
+	}
+	do()
+	for i, mb := range blks {
+		if loads(mb) > before[i] {
+			read = append(read, i+1)
+		}
+	}
+	return read
+}
+
+// indexAnswers asks the store what it answers from its index of subjects. A count of at most one message per subject
+// relies on the subject's exact last block, so these come first, before a load of the last message can correct it.
+// They are left out if exactLast is false.
+func indexAnswers(t *testing.T, fs *fileStore, subjs []string, starts []uint64, exactLast bool) map[string]string {
+	t.Helper()
+	answers := make(map[string]string)
+	note := func(answer any, err error, question string, args ...any) {
+		answers[fmt.Sprintf(question, args...)] = fmt.Sprintf("%+v, error %v", answer, err)
+	}
+	seqOf := func(sm *StoreMsg) uint64 {
+		if sm == nil {
+			return 0
+		}
+		return sm.seq
+	}
+	sl := gsl.NewSimpleSublist()
+	for i := 0; i < len(subjs); i += 2 {
+		require_NoError(t, sl.Insert(subjs[i], struct{}{}))
+	}
+	filters := append(slices.Clone(subjs), "s.*", ">")
+
+	for _, last := range []bool{true, false} {
+		if !exactLast && (last || fs.cfg.MaxMsgsPer == 1) {
+			continue
+		}
+		for _, start := range starts {
+			for _, filter := range filters {
+				total, _, err := fs.NumPending(start, filter, last)
+				note(total, err, "NumPending(%d, %s, %v)", start, filter, last)
+			}
+			total, _, err := fs.NumPendingMulti(start, sl, last)
+			note(total, err, "NumPendingMulti(%d, %v)", start, last)
+			total, _, err = fs.NumPendingMulti(start, nil, last)
+			note(total, err, "NumPendingMulti(%d, all, %v)", start, last)
+		}
+	}
+	for _, filter := range filters {
+		note(fs.SubjectsTotals(filter), nil, "SubjectsTotals(%s)", filter)
+		note(fs.SubjectsState(filter), nil, "SubjectsState(%s)", filter)
+		seqs, err := fs.MultiLastSeqs([]string{filter}, 0, 0)
+		note(seqs, err, "MultiLastSeqs(%s)", filter)
+		for _, start := range starts {
+			ss, err := fs.FilteredState(start, filter)
+			note(ss, err, "FilteredState(%d, %s)", start, filter)
+			seqs, err := fs.MultiLastSeqs([]string{filter}, start, 0)
+			note(seqs, err, "MultiLastSeqs(%s, %d)", filter, start)
+			sm, _, err := fs.LoadNextMsg(filter, subjectHasWildcard(filter), start, nil)
+			note(seqOf(sm), err, "LoadNextMsg(%s, %d)", filter, start)
+			sm, _, err = fs.LoadPrevMsg(filter, subjectHasWildcard(filter), start, nil)
+			note(seqOf(sm), err, "LoadPrevMsg(%s, %d)", filter, start)
+		}
+		var smv StoreMsg
+		sm, err := fs.LoadLastMsg(filter, &smv)
+		note(seqOf(sm), err, "LoadLastMsg(%s)", filter)
+	}
+	seqs, err := fs.MultiLastSeqs(slices.Clone(subjs), 0, 0)
+	note(seqs, err, "MultiLastSeqs(all)")
+	seqs, err = fs.AllLastSeqs()
+	note(seqs, err, "AllLastSeqs()")
+	return answers
+}
+
+// requireIndexMatchesRebuild fails if the index of subjects answers differently from one built anew from all blocks.
+func requireIndexMatchesRebuild(t *testing.T, fs *fileStore, subjs []string, starts []uint64, exactLast bool) {
+	t.Helper()
+	got := indexAnswers(t, fs, subjs, starts, exactLast)
+	fs.mu.Lock()
+	size, tsl := fs.psim.Size(), fs.tsl
+	err := fs.resetGlobalPerSubjectInfo()
+	rebuiltSize, rebuiltTsl := fs.psim.Size(), fs.tsl
+	fs.mu.Unlock()
+	require_NoError(t, err)
+	require_Equal(t, size, rebuiltSize)
+	require_Equal(t, tsl, rebuiltTsl)
+	for question, want := range indexAnswers(t, fs, subjs, starts, exactLast) {
+		if got[question] != want {
+			t.Errorf("%s: got %s, a rebuilt index says %s", question, got[question], want)
+		}
+	}
+	if t.Failed() {
+		t.FailNow()
+	}
+}
+
+// A server that starts after a crash truncates its streams, when their blocks can be long gone from memory. Reading all
+// of them for the index of subjects makes that start take as long as reading the whole stream.
+func TestFileStoreTruncateReadsOnlyCutBlocks(t *testing.T) {
+	testFileStoreAllPermutations(t, func(t *testing.T, fcfg FileStoreConfig) {
+		cfg := StreamConfig{Name: "zzz", Subjects: []string{"s.*"}, Storage: FileStorage}
+		fs, err := newFileStoreWithCreated(fcfg, cfg, time.Now(), prf(&fcfg), nil)
+		require_NoError(t, err)
+		defer fs.Stop()
+
+		blocks := make([][]string, 10)
+		for i := range blocks {
+			blocks[i] = []string{"s.a", fmt.Sprintf("s.%d", i), fmt.Sprintf("s.%d", i/2)}
+		}
+		storeInBlocks(t, fs, blocks...)
+		blks := forgetBlocks(t, fs)
+		require_Len(t, len(blks), 10)
+
+		// Sequence 26 is in the middle of the ninth block. The tenth is removed.
+		read := blocksRead(blks[:9], func() { require_NoError(t, fs.Truncate(26)) })
+		if !slices.Equal(read, []int{9}) {
+			t.Fatalf("Expected only block 9 to be read, got %v", read)
+		}
+	})
+}
+
+// A count of at most one message per subject has to look for the last message of the subjects that lost theirs. That's
+// only in the blocks from the starting one on that the truncate left, and only until they expire from memory again.
+func TestFileStoreTruncateNumPendingReads(t *testing.T) {
+	fs, err := newFileStore(
+		FileStoreConfig{StoreDir: t.TempDir()},
+		StreamConfig{Name: "zzz", Subjects: []string{"s.*"}, Storage: FileStorage})
+	require_NoError(t, err)
+	defer fs.Stop()
+
+	// Each of 20 blocks has the only message of its subject, and the cut block has a later one for all of them.
+	blocks := make([][]string, 21)
+	for i := range blocks[:20] {
+		blocks[i] = []string{fmt.Sprintf("s.%d", i+1), "s.k"}
+		blocks[20] = append(blocks[20], blocks[i][0])
+	}
+	storeInBlocks(t, fs, blocks...)
+	require_NoError(t, fs.Truncate(40))
+	// Stored after the cut, so these have nothing to look for.
+	storeInBlocks(t, fs, nil, []string{"s.x"}, []string{"s.x"})
+
+	sl := gsl.NewSimpleSublist()
+	require_NoError(t, sl.Insert("s.*", struct{}{}))
+	for _, multi := range []bool{false, true} {
+		blks := forgetBlocks(t, fs)
+		require_Len(t, len(blks), 22)
+		count := func() (total uint64) {
+			t.Helper()
+			var err error
+			// The second message of block 11. Of its two subjects, only s.k has one later.
+			if multi {
+				total, _, err = fs.NumPendingMulti(22, sl, true)
+			} else {
+				total, _, err = fs.NumPending(22, "s.*", true)
+			}
+			require_NoError(t, err)
+			return total
+		}
+		read := blocksRead(blks, func() { require_Equal(t, count(), 11) })
+		t.Logf("NumPendingMulti=%v: the first count reads blocks %v", multi, read)
+		require_True(t, len(read) > 0 && read[0] == 11 && read[len(read)-1] <= 20)
+		read = blocksRead(blks, func() { require_Equal(t, count(), 11) })
+		t.Logf("NumPendingMulti=%v: the next count reads blocks %v", multi, read)
+		require_True(t, len(read) == 0 || slices.Equal(read, []int{11}))
+	}
+}
+
+// Once a subject has a new last message there is nothing to look for, so that a count reads its starting block alone.
+func TestFileStoreTruncateNumPendingReadsAfterStore(t *testing.T) {
+	cfg := StreamConfig{Name: "zzz", Subjects: []string{"s.*"}, Storage: FileStorage}
+	fcfg := FileStoreConfig{StoreDir: t.TempDir()}
+	fs, err := newFileStore(fcfg, cfg)
+	require_NoError(t, err)
+	defer func() { fs.Stop() }()
+
+	storeInBlocks(t, fs, []string{"s.a", "s.k"}, []string{"s.k", "s.b"}, []string{"s.a"})
+	require_NoError(t, fs.Truncate(4))
+	total, _, err := fs.NumPending(4, "s.*", true)
+	require_NoError(t, err)
+	require_Equal(t, total, 1)
+	storeInBlocks(t, fs, nil, []string{"s.a"}, []string{"s.k"})
+
+	for _, restarted := range []bool{false, true} {
+		if restarted {
+			require_NoError(t, fs.Stop())
+			fs, err = newFileStore(fcfg, cfg)
+			require_NoError(t, err)
+		}
+		blks := forgetBlocks(t, fs)
+		require_Len(t, len(blks), 4)
+		read := blocksRead(blks, func() {
+			total, _, err := fs.NumPending(4, "s.*", true)
+			require_NoError(t, err)
+			require_Equal(t, total, 3)
+		})
+		if !slices.Equal(read, []int{2}) {
+			t.Fatalf("Expected only block 2 to be read, got %v, restarted: %v", read, restarted)
+		}
+	}
+	requireIndexMatchesRebuild(t, fs, []string{"s.a", "s.b", "s.k"}, []uint64{1, 2, 3, 4, 5, 6, 7}, true)
+}
+
+func TestFileStoreTruncateIndexMatchesRebuild(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		blocks [][]string
+		remove []uint64
+		// Rewrites the block of the truncated sequence without its removed messages.
+		compact bool
+		// Truncates with the last blocks as the removals leave them, not with an index built anew.
+		outdated bool
+		truncate uint64
+	}{
+		{name: "OnlyMessageOfSubject", truncate: 3,
+			blocks: [][]string{{"s.a", "s.b"}, {"s.a", "s.k", "s.b"}}},
+		{name: "LastMessageWithEarlierInSameBlock", truncate: 3,
+			blocks: [][]string{{"s.a"}, {"s.k", "s.b", "s.k", "s.b"}}},
+		{name: "LastMessageWithEarlierInPreviousBlock", truncate: 4,
+			blocks: [][]string{{"s.a"}, {"s.k", "s.a"}, {"s.b", "s.k", "s.a"}}},
+		{name: "LastMessageWithEarlierFarBack", truncate: 7,
+			blocks: [][]string{{"s.k", "s.a"}, {"s.a", "s.b"}, {"s.b", "s.a"}, {"s.b", "s.k", "s.a"}}},
+		{name: "MiddleOfOneSubject", truncate: 4,
+			blocks: [][]string{{"s.a", "s.a"}, {"s.a", "s.a", "s.a", "s.a"}}},
+		{name: "EdgeOfBlock", truncate: 4,
+			blocks: [][]string{{"s.k", "s.a"}, {"s.a", "s.b"}, {"s.a", "s.c"}, {"s.k", "s.b"}}},
+		{name: "TruncatedSequenceRemoved", truncate: 5, remove: []uint64{5},
+			blocks: [][]string{{"s.k", "s.a"}, {"s.a", "s.b", "s.k", "s.b"}}},
+		{name: "NothingLeftInBlock", truncate: 4, remove: []uint64{3, 4}, compact: true,
+			blocks: [][]string{{"s.k", "s.a"}, {"s.k", "s.b", "s.a"}, {"s.k", "s.c"}}},
+		{name: "NothingLeftInStore", truncate: 1, remove: []uint64{1},
+			blocks: [][]string{{"s.k", "s.a"}, {"s.k"}}},
+		{name: "BeforeFirstSequence", truncate: 1, remove: []uint64{1, 2},
+			blocks: [][]string{{"s.k", "s.a"}, {"s.k"}}},
+		{name: "LastMessageRemovedBefore", truncate: 3, remove: []uint64{5}, outdated: true,
+			blocks: [][]string{{"s.k", "s.a"}, {"s.a"}, {"s.a", "s.k", "s.b"}}},
+	} {
+		// The messages after the truncated sequence are all there, or every second one is removed.
+		for _, deleted := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/Deleted=%v", test.name, deleted), func(t *testing.T) {
+				cfg := StreamConfig{Name: "zzz", Subjects: []string{"s.*"}, Storage: FileStorage}
+				fs, err := newFileStore(FileStoreConfig{StoreDir: t.TempDir()}, cfg)
+				require_NoError(t, err)
+				defer fs.Stop()
+				storeInBlocks(t, fs, test.blocks...)
+
+				var state StreamState
+				fs.FastState(&state)
+				remove := slices.Clone(test.remove)
+				for seq := test.truncate + 1; deleted && seq <= state.LastSeq; seq += 2 {
+					if !slices.Contains(remove, seq) {
+						remove = append(remove, seq)
+					}
+				}
+				for _, seq := range remove {
+					removed, err := fs.RemoveMsg(seq)
+					require_NoError(t, err)
+					require_True(t, removed)
+				}
+				if test.compact {
+					smb := fs.selectMsgBlock(test.truncate)
+					smb.mu.Lock()
+					err = smb.compact()
+					smb.mu.Unlock()
+					require_NoError(t, err)
+				}
+				if !test.outdated {
+					fs.mu.Lock()
+					err = fs.resetGlobalPerSubjectInfo()
+					fs.mu.Unlock()
+					require_NoError(t, err)
+				}
+				forgetBlocks(t, fs)
+				require_NoError(t, fs.Truncate(test.truncate))
+
+				subjs := []string{"s.a", "s.b", "s.c", "s.k"}
+				starts := make([]uint64, state.LastSeq+1)
+				for i := range starts {
+					starts[i] = uint64(i + 1)
+				}
+				// What the store writes down must give the same answers after a restart.
+				require_NoError(t, fs.forceWriteFullState())
+				restarted := FileStoreConfig{StoreDir: t.TempDir()}
+				require_NoError(t, os.CopyFS(restarted.StoreDir, os.DirFS(fs.fcfg.StoreDir)))
+				requireIndexMatchesRebuild(t, fs, subjs, starts, true)
+
+				rfs, err := newFileStore(restarted, cfg)
+				require_NoError(t, err)
+				defer rfs.Stop()
+				rfs.mu.RLock()
+				dirty := rfs.dirty
+				rfs.mu.RUnlock()
+				require_Equal(t, dirty, 0)
+				requireIndexMatchesRebuild(t, rfs, subjs, starts, true)
+			})
+		}
+	}
+}
+
+func TestFileStoreTruncateIndexMatchesRebuildOnRandomStores(t *testing.T) {
+	dir, seed := t.TempDir(), uint64(time.Now().UnixNano())
+	for i := range uint64(200) {
+		t.Run(fmt.Sprintf("Seed=%d", seed+i), func(t *testing.T) {
+			rng := rand.New(rand.NewPCG(seed+i, 0))
+			fcfg := FileStoreConfig{
+				StoreDir:    filepath.Join(dir, strconv.FormatUint(i, 10)),
+				BlockSize:   100 + rng.Uint64N(400),
+				AsyncFlush:  rng.IntN(4) == 0,
+				Cipher:      []StoreCipher{NoCipher, NoCipher, AES, ChaCha}[rng.IntN(4)],
+				Compression: []StoreCompression{NoCompression, S2Compression}[rng.IntN(2)],
+			}
+			cfg := StreamConfig{Name: "zzz", Subjects: []string{"s.*"}, Storage: FileStorage, MaxMsgsPer: []int64{0, 0, 1, 3}[rng.IntN(4)]}
+			created := time.Now()
+			open := func() *fileStore {
+				fs, err := newFileStoreWithCreated(fcfg, cfg, created, prf(&fcfg), nil)
+				require_NoError(t, err)
+				t.Cleanup(func() { fs.Stop() })
+				return fs
+			}
+			fs := open()
+			restart := func(index bool) {
+				require_NoError(t, fs.Stop())
+				if !index {
+					require_NoError(t, os.RemoveAll(filepath.Join(fcfg.StoreDir, msgDir, streamStreamStateFile)))
+				}
+				fs = open()
+			}
+
+			// The first subjects are frequent and the last ones rare.
+			subjs := make([]string, 1+rng.IntN(12))
+			for i := range subjs {
+				subjs[i] = fmt.Sprintf("s.%d", i)
+			}
+			store := func(n int) {
+				for range n {
+					subj := subjs[min(rng.IntN(len(subjs)), rng.IntN(len(subjs)))]
+					_, _, err := fs.StoreMsg(subj, nil, make([]byte, rng.IntN(40)), 0)
+					require_NoError(t, err)
+				}
+			}
+			var state StreamState
+			store(1)
+			for range 20 + rng.IntN(100) {
+				var err error
+				fs.FastState(&state)
+				switch seq := state.FirstSeq + rng.Uint64N(state.LastSeq+2-state.FirstSeq); rng.IntN(20) {
+				case 0:
+					_, err = fs.SkipMsg(state.LastSeq + 1)
+				case 1, 2, 3:
+					_, err = fs.RemoveMsg(seq)
+				case 4:
+					_, err = fs.EraseMsg(seq)
+				default:
+					store(1)
+				}
+				if err != ErrStoreMsgNotFound && err != ErrStoreEOF {
+					require_NoError(t, err)
+				}
+			}
+			if rng.IntN(6) == 0 {
+				_, err := fs.Compact(state.FirstSeq + rng.Uint64N(10))
+				require_NoError(t, err)
+			}
+			if rng.IntN(2) == 0 {
+				restart(rng.IntN(2) == 0)
+			}
+
+			// Removing a subject's last message leaves its last block as it was. An answer that relies on that block is
+			// off then, before any truncate, so only compare these when starting from an exact index.
+			exactLast := rng.IntN(3) > 0
+			if exactLast {
+				fs.mu.Lock()
+				err := fs.resetGlobalPerSubjectInfo()
+				fs.mu.Unlock()
+				require_NoError(t, err)
+			}
+			for range 1 + rng.IntN(3) {
+				if rng.IntN(4) > 0 {
+					forgetBlocks(t, fs)
+				}
+				fs.FastState(&state)
+				if state.LastSeq == 0 {
+					break
+				}
+				require_NoError(t, fs.Truncate(state.LastSeq-rng.Uint64N(min(40, state.LastSeq))))
+				if rng.IntN(2) == 0 {
+					store(rng.IntN(20))
+				}
+			}
+			switch rng.IntN(4) {
+			case 0, 1:
+				restart(true)
+			case 2:
+				// Recovery removes messages of an earlier block by their tombstones, with the same effect.
+				restart(false)
+				exactLast = false
+			}
+
+			fs.FastState(&state)
+			starts := []uint64{1, state.FirstSeq, state.LastSeq, state.LastSeq + 1}
+			for range 5 {
+				starts = append(starts, 1+rng.Uint64N(state.LastSeq+1))
+			}
+			rng.Shuffle(len(starts), func(i, j int) { starts[i], starts[j] = starts[j], starts[i] })
+			requireIndexMatchesRebuild(t, fs, subjs, starts, exactLast)
+		})
+	}
+	// Blocks are still compressed in the background.
+	time.Sleep(100 * time.Millisecond)
+}
+
+// A block that the cut leaves alone isn't read. If it can't be, then its readers learn so, as at any other time, and
+// the stream can still be written to.
+func TestFileStoreTruncateLeavesUnreadableBlockToItsReaders(t *testing.T) {
+	fs, err := newFileStore(
+		FileStoreConfig{StoreDir: t.TempDir()},
+		StreamConfig{Name: "zzz", Subjects: []string{"s.*"}, Storage: FileStorage})
+	require_NoError(t, err)
+	defer fs.Stop()
+	storeInBlocks(t, fs, []string{"s.a", "s.b"}, []string{"s.a"}, []string{"s.b", "s.a"})
+	blks := forgetBlocks(t, fs)
+	require_NoError(t, os.Remove(blks[0].mfn))
+
+	require_NoError(t, fs.Truncate(4))
+	require_True(t, reflect.DeepEqual(fs.SubjectsTotals(fwcs), map[string]uint64{"s.a": 2, "s.b": 2}))
+	_, _, err = fs.StoreMsg("s.a", nil, nil, 0)
+	require_NoError(t, err)
+	_, err = fs.LoadMsg(1, nil)
+	require_Error(t, err, errNoBlkData)
+}
+
+// What a cut block held is not known if it can't be read, or if it has lost its last message. The index must not keep
+// its messages.
+func TestFileStoreTruncateDamagedCutBlock(t *testing.T) {
+	shorten := func(fn string) error {
+		fi, err := os.Stat(fn)
+		if err != nil {
+			return err
+		}
+		return os.Truncate(fn, fi.Size()-1)
+	}
+	for _, test := range []struct {
+		name     string
+		damage   func(fn string) error
+		truncate uint64
+		totals   map[string]uint64
+	}{
+		{"RemovedBlockGone", os.Remove, 2, map[string]uint64{"s.a": 1, "s.b": 1}},
+		{"RemovedBlockShortened", shorten, 2, map[string]uint64{"s.a": 1, "s.b": 1}},
+		{"SelectedBlockShortened", shorten, 3, map[string]uint64{"s.a": 2, "s.b": 1}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			fs, err := newFileStore(
+				FileStoreConfig{StoreDir: t.TempDir()},
+				StreamConfig{Name: "zzz", Subjects: []string{"s.*"}, Storage: FileStorage})
+			require_NoError(t, err)
+			defer fs.Stop()
+			storeInBlocks(t, fs, []string{"s.a", "s.b"}, []string{"s.a", "s.d", "s.c"}, []string{"s.b"})
+			blks := forgetBlocks(t, fs)
+			require_NoError(t, test.damage(blks[1].mfn))
+
+			require_NoError(t, fs.Truncate(test.truncate))
+			require_True(t, reflect.DeepEqual(fs.SubjectsTotals(fwcs), test.totals))
+			// The store's state follows the damaged block in the background.
+			checkFor(t, 5*time.Second, 10*time.Millisecond, func() error {
+				var state StreamState
+				fs.FastState(&state)
+				if state.Msgs != test.truncate {
+					return fmt.Errorf("unexpected state: %+v", state)
+				}
+				return nil
+			})
+			requireIndexMatchesRebuild(t, fs, []string{"s.a", "s.b", "s.c", "s.d"}, []uint64{1, 2, 3, 4}, true)
+		})
+	}
+}
+
+// A server can be killed again while it truncates. The next start truncates what it finds then, to the same content.
+func TestFileStoreTruncateAgainAfterKill(t *testing.T) {
+	testFileStoreAllPermutations(t, func(t *testing.T, fcfg FileStoreConfig) {
+		cfg := StreamConfig{Name: "zzz", Subjects: []string{"s.*"}, Storage: FileStorage}
+		created := time.Now()
+		open := func(dir string) *fileStore {
+			t.Helper()
+			fcfg := fcfg
+			fcfg.StoreDir = dir
+			fs, err := newFileStoreWithCreated(fcfg, cfg, created, prf(&fcfg), nil)
+			require_NoError(t, err)
+			t.Cleanup(func() { fs.Stop() })
+			return fs
+		}
+		fs := open(fcfg.StoreDir)
+		storeInBlocks(t, fs, []string{"s.k", "s.a"}, []string{"s.a", "s.b"}, []string{"s.b", "s.k", "s.a", "s.c"},
+			[]string{"s.c", "s.b"}, []string{"s.a", "s.d"})
+		// Its tombstone is in the last block, so the truncate has to store it again.
+		removed, err := fs.RemoveMsg(3)
+		require_NoError(t, err)
+		require_True(t, removed)
+		blks := forgetBlocks(t, fs)
+		require_Len(t, len(blks), 5)
+
+		var killed []string
+		kill := func() {
+			t.Helper()
+			dir := t.TempDir()
+			require_NoError(t, copyDir(t, dir, fs.fcfg.StoreDir))
+			killed = append(killed, dir)
+		}
+		hold := func(mb *msgBlock) (release func()) {
+			mb.mu.RLock()
+			release = sync.OnceFunc(mb.mu.RUnlock)
+			t.Cleanup(release)
+			return release
+		}
+		// The truncate reads the selected block, starts a new one after the last, then cuts from the last block down.
+		selected, last, middle := hold(blks[2]), hold(blks[4]), hold(blks[3])
+		done := make(chan error, 1)
+		go func() { done <- fs.Truncate(6) }()
+		waitForBlockWaiter(t, blks[2])
+		kill()
+		selected()
+		waitForBlockWaiter(t, blks[4])
+		kill()
+		last()
+		waitForBlockWaiter(t, blks[3])
+		kill()
+		selected = hold(blks[2])
+		middle()
+		waitForBlockWaiter(t, blks[2])
+		kill()
+		selected()
+		require_NoError(t, <-done)
+		kill()
+
+		want := map[uint64]string{1: "s.k", 2: "s.a", 4: "s.b", 5: "s.b", 6: "s.k"}
+		for i, dir := range killed {
+			fs := open(dir)
+			var state StreamState
+			fs.FastState(&state)
+			// The blocks go one after the other, so the copies differ.
+			require_Equal(t, state.LastSeq, []uint64{12, 12, 10, 8, 6}[i])
+			if state.LastSeq > 6 {
+				require_NoError(t, fs.Truncate(6))
+			}
+			fs.FastState(&state)
+			require_Equal(t, state.LastSeq, 6)
+			require_Equal(t, state.Msgs, uint64(len(want)))
+			got := make(map[uint64]string)
+			for seq := uint64(1); seq <= 6; seq++ {
+				sm, err := fs.LoadMsg(seq, nil)
+				if err == nil {
+					got[seq] = sm.subj
+				} else if err != ErrStoreMsgNotFound && err != errDeletedMsg {
+					require_NoError(t, err)
+				}
+			}
+			require_True(t, reflect.DeepEqual(got, want))
+			// Recovery alone leaves the last block of a removed message's subject as it was.
+			requireIndexMatchesRebuild(t, fs, []string{"s.a", "s.b", "s.c", "s.d", "s.k"}, []uint64{1, 2, 3, 4, 5, 6, 7}, false)
+		}
+	})
+}
+
+// A consumer that gets one message per subject counts what it has left when its server starts. A subject that only has
+// an earlier message left after the cut must not be counted again.
+func TestFileStoreTruncateConsumerPendingAfterRestart(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer func() { s.Shutdown() }()
+	nc, js := jsClientConnect(t, s)
+	defer nc.Close()
+
+	_, err := js.AddStream(&nats.StreamConfig{Name: "TEST", Subjects: []string{"s.*"}})
+	require_NoError(t, err)
+	mset, err := s.GlobalAccount().lookupStream("TEST")
+	require_NoError(t, err)
+	storeInBlocks(t, mset.store.(*fileStore), []string{"s.k", "s.a"}, []string{"s.a", "s.b"}, []string{"s.b", "s.k", "s.a"})
+	require_NoError(t, mset.prepareForWALReplay(&StreamReplicatedState{LastSeq: 5}))
+
+	sub, err := js.PullSubscribe("s.*", "C", nats.DeliverLastPerSubject())
+	require_NoError(t, err)
+	msgs, err := sub.Fetch(1)
+	require_NoError(t, err)
+	require_Len(t, len(msgs), 1)
+	require_Equal(t, msgs[0].Subject, "s.k")
+	require_NoError(t, msgs[0].AckSync())
+
+	sd := s.JetStreamConfig().StoreDir
+	nc.Close()
+	s.Shutdown()
+	s = RunJetStreamServerOnPort(-1, sd)
+	nc, js = jsClientConnect(t, s)
+	defer nc.Close()
+	ci, err := js.ConsumerInfo("TEST", "C")
+	require_NoError(t, err)
+	require_Equal(t, ci.NumPending, 2)
+}
+
+// Keys waits for as many messages as its consumer has pending when it is created.
+func TestFileStoreTruncateKVKeysEnds(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer func() { s.Shutdown() }()
+	nc, js := jsClientConnect(t, s)
+	defer nc.Close()
+
+	_, err := js.CreateKeyValue(&nats.KeyValueConfig{Bucket: "B", History: 5, Storage: nats.FileStorage})
+	require_NoError(t, err)
+	mset, err := s.GlobalAccount().lookupStream("KV_B")
+	require_NoError(t, err)
+	storeInBlocks(t, mset.store.(*fileStore),
+		[]string{"$KV.B.a", "$KV.B.k"}, []string{"$KV.B.a", "$KV.B.b"}, []string{"$KV.B.b", "$KV.B.k", "$KV.B.a"})
+	// The last value of k is cut, and the one before is two blocks back.
+	require_NoError(t, mset.prepareForWALReplay(&StreamReplicatedState{LastSeq: 5}))
+
+	requireKeys := func() {
+		t.Helper()
+		kv, err := js.KeyValue("B")
+		require_NoError(t, err)
+		start := time.Now()
+		keys, err := kv.Keys()
+		require_NoError(t, err)
+		require_True(t, slices.Equal(keys, []string{"a", "b", "k"}))
+		// The client gives up waiting after 5 seconds.
+		require_True(t, time.Since(start) < 4*time.Second)
+	}
+	requireKeys()
+	sd := s.JetStreamConfig().StoreDir
+	nc.Close()
+	s.Shutdown()
+	s = RunJetStreamServerOnPort(-1, sd)
+	nc, js = jsClientConnect(t, s)
+	defer nc.Close()
+	requireKeys()
+}
+
 func TestFileStoreRemovePartialRecovery(t *testing.T) {
 	testFileStoreAllPermutations(t, func(t *testing.T, fcfg FileStoreConfig) {
 		cfg := StreamConfig{Name: "zzz", Subjects: []string{"foo"}, Storage: FileStorage}
