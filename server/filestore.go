@@ -214,6 +214,7 @@ type fileStore struct {
 	fsld        chan struct{}
 	cmu         sync.RWMutex
 	cfs         []ConsumerStore
+	rcfs        map[string]struct{} // Deleted consumers whose directory we could not move yet.
 	werr        error
 	sips        int
 	dirty       int
@@ -336,6 +337,12 @@ const (
 	consumerDir = "obs"
 	// Index file for a consumer.
 	consumerState = "o.dat"
+	// This is where we move the directory of a deleted consumer before we remove it, followed by a unique name.
+	deletedConsumerPre = "__obs__"
+	// This is where we keep the directories of consumers that lack their metadata, or that are not the assigned one.
+	lostConsumerDir = "__lost_obs__"
+	// How many of those we keep per stream.
+	maxLostConsumers = 64
 	// The suffix that will be given to a new temporary block for compression or when rewriting the full file.
 	blkTmpSuffix = ".tmp"
 	// The suffix of a meta file that is staged until its checksum is written.
@@ -500,6 +507,13 @@ func newFileStoreWithCreatedAndMode(fcfg FileStoreConfig, cfg StreamConfig, crea
 	}
 	if err := mkdirAllWithOptionalSync(dios, odir, defaultDirPerms, syncDirs); err != nil {
 		return nil, fmt.Errorf("could not create consumer storage directory - %v", err)
+	}
+	// Finish the deletes of consumers that a stop interrupted.
+	entries, _ := os.ReadDir(fcfg.StoreDir)
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), deletedConsumerPre) {
+			_ = os.RemoveAll(filepath.Join(fcfg.StoreDir, e.Name()))
+		}
 	}
 
 	// Create highway hash for message blocks. Use sha256 of directory as key.
@@ -14408,8 +14422,10 @@ type consumerFileStore struct {
 	qch     chan struct{}
 	fdch    chan struct{}
 	writing bool
+	wcond   *sync.Cond // Signals that a write has ended.
 	dirty   bool
 	closed  bool
+	deleted bool
 }
 
 func (fs *fileStore) ConsumerStore(name string, created time.Time, cfg *ConsumerConfig) (ConsumerStore, error) {
@@ -14433,11 +14449,32 @@ func (fs *fileStore) ConsumerStore(name string, created time.Time, cfg *Consumer
 		return o, nil
 	}
 
+	// An earlier consumer of that name can have failed to move its directory.
+	fs.cmu.RLock()
+	_, blocked := fs.rcfs[name]
+	fs.cmu.RUnlock()
+	if blocked {
+		dir, err := fs.detachConsumerDir(name)
+		if err != nil {
+			return nil, fmt.Errorf("could not move earlier consumer directory - %v", err)
+		}
+		// Our caller holds the stream's lock, so don't wait for the disk here.
+		go fs.removeDetachedDir(dir)
+	}
+	stored, ok, err := fs.recoverConsumerMeta(name)
+	if err != nil {
+		return nil, err
+	}
+
 	odir := filepath.Join(fs.fcfg.StoreDir, consumerDir, name)
 	if err := mkdirAllWithOptionalSync(fs.dios, odir, defaultDirPerms, fs.syncAlways.Load() || fs.syncOnFlush.Load()); err != nil {
 		return nil, fmt.Errorf("could not create consumer directory - %v", err)
 	}
 	csi := &FileConsumerInfo{Name: name, Created: created, ConsumerConfig: *cfg}
+	if ok && !stored.IsZero() {
+		// This identifies the consumer, so it must not change when we write the metadata again.
+		csi.Created = stored
+	}
 	fs.mu.RLock()
 	sname := fs.cfg.Name
 	fs.mu.RUnlock()
@@ -14449,6 +14486,7 @@ func (fs *fileStore) ConsumerStore(name string, created time.Time, cfg *Consumer
 		odir: odir,
 		ifn:  filepath.Join(odir, consumerState),
 	}
+	o.wcond = sync.NewCond(&o.mu)
 	key := sha256.Sum256([]byte(sname + "/" + name))
 	hh, err := highwayhash.NewDigest64(key[:])
 	if err != nil {
@@ -15116,6 +15154,7 @@ func (o *consumerFileStore) writeStateLocked(buf []byte, current bool) error {
 		o.dirty = true
 	}
 	o.writing = false
+	o.wcond.Broadcast()
 	return err
 }
 
@@ -15123,7 +15162,7 @@ func (o *consumerFileStore) writeStateLocked(buf []byte, current bool) error {
 func (o *consumerFileStore) updateConfig(cfg ConsumerConfig) error {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	o.cfg = &FileConsumerInfo{ConsumerConfig: cfg}
+	o.cfg.ConsumerConfig = cfg
 	return o.writeConsumerMeta()
 }
 
@@ -15527,35 +15566,261 @@ func (o *consumerFileStore) StreamDelete() error {
 
 func (o *consumerFileStore) delete(streamDeleted bool) error {
 	o.mu.Lock()
-	if o.closed {
+	// Not if it is only closed: a shutdown can have stopped it before us, and its directory still has to go.
+	if o.deleted {
 		o.mu.Unlock()
 		return nil
 	}
+	o.deleted = true
 	if o.qch != nil {
 		close(o.qch)
 		o.qch = nil
 	}
 
-	odir := o.odir
 	o.odir = _EMPTY_
 	o.closed = true
+	o.waitOnWrite()
 	fs := o.fs
 	o.mu.Unlock()
 
-	// If our stream was not deleted this will remove the directories.
-	if odir != _EMPTY_ && !streamDeleted {
-		if err := removeAllWithRetry(o.fs.dios, odir); err != nil {
-			return err
-		}
+	// The directories go with those of our stream if that was deleted.
+	if streamDeleted {
+		return nil
 	}
-
-	if !streamDeleted {
-		if err := fs.RemoveConsumer(o); err != nil {
-			return err
-		}
+	if err := fs.RemoveConsumer(o); err != nil {
+		return err
 	}
-
+	var dir string
+	err := retryForSecond(func() (err error) {
+		dir, err = fs.detachConsumerDir(o.name)
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	fs.removeDetachedDir(dir)
 	return nil
+}
+
+// setAside moves the directory of a store that is in use to those that we keep, and lets the store go on there.
+func (o *consumerFileStore) setAside(reason string) error {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.waitOnWrite()
+	if o.closed {
+		return nil
+	}
+	if err := o.fs.setAsideConsumer(o.name, reason); err != nil {
+		return err
+	}
+	o.odir = filepath.Join(o.fs.fcfg.StoreDir, lostConsumerDir, o.name)
+	o.ifn = filepath.Join(o.odir, consumerState)
+	return nil
+}
+
+// waitOnWrite waits for a state write that is under way. That has the path already, so it could end up with the next
+// consumer of the same name. Lock should be held, and is released while this waits.
+func (o *consumerFileStore) waitOnWrite() {
+	for o.writing {
+		o.wcond.Wait()
+	}
+}
+
+// retryForSecond calls f until it succeeds, for up to one second like removeAllWithRetry.
+func retryForSecond(f func() error) error {
+	err := f()
+	for ttl := time.Now().Add(time.Second); err != nil && time.Now().Before(ttl); {
+		time.Sleep(10 * time.Millisecond)
+		err = f()
+	}
+	return err
+}
+
+// detachConsumerDir moves the directory of a deleted consumer out of reach of its name, and returns its new place. If it
+// was removed in place, a crash could leave a state without metadata, which the next consumer of that name would take for
+// its own. If this fails, ConsumerStore has to do it before it can use the name.
+func (fs *fileStore) detachConsumerDir(name string) (string, error) {
+	dir := filepath.Join(fs.fcfg.StoreDir, deletedConsumerPre+nuid.Next())
+	err := fs.moveConsumerDir(name, dir)
+	fs.cmu.Lock()
+	defer fs.cmu.Unlock()
+	if err != nil {
+		if fs.rcfs == nil {
+			fs.rcfs = make(map[string]struct{})
+		}
+		fs.rcfs[name] = struct{}{}
+		return _EMPTY_, err
+	}
+	delete(fs.rcfs, name)
+	return dir, nil
+}
+
+// removeDetachedDir removes the directory of a deleted consumer. The next start removes what we can't.
+func (fs *fileStore) removeDetachedDir(dir string) {
+	if err := removeAllWithRetry(fs.dios, dir); err != nil {
+		fs.mu.RLock()
+		fs.warn("Could not remove directory %q of a deleted consumer: %v", dir, err)
+		fs.mu.RUnlock()
+	}
+}
+
+// setAsideConsumerDir moves a consumer's directory out of reach of its name, and keeps it.
+// There is one for each name, and the oldest makes room.
+func (fs *fileStore) setAsideConsumerDir(name string) error {
+	lost := filepath.Join(fs.fcfg.StoreDir, lostConsumerDir)
+	if err := mkdirAllWithOptionalSync(fs.dios, lost, defaultDirPerms, fs.syncAlways.Load() || fs.syncOnFlush.Load()); err != nil {
+		return err
+	}
+	remove := func(name string) error {
+		fs.dios.acquire()
+		defer fs.dios.release()
+		return os.RemoveAll(filepath.Join(lost, name))
+	}
+	if err := remove(name); err != nil {
+		return err
+	}
+	entries, err := os.ReadDir(lost)
+	if err != nil {
+		return err
+	}
+	if len(entries) >= maxLostConsumers {
+		oldest := slices.MinFunc(entries, func(a, b os.DirEntry) int {
+			return dirEntryModTime(a).Compare(dirEntryModTime(b))
+		})
+		if err := remove(oldest.Name()); err != nil {
+			return err
+		}
+		fs.mu.RLock()
+		fs.warn("Removed the directory %q of consumer %q to make room", filepath.Join(lost, oldest.Name()), oldest.Name())
+		fs.mu.RUnlock()
+	}
+	return fs.moveConsumerDir(name, filepath.Join(lost, name))
+}
+
+// moveConsumerDir renames a consumer's directory, if there is one.
+func (fs *fileStore) moveConsumerDir(name, to string) error {
+	from := filepath.Join(fs.fcfg.StoreDir, consumerDir, name)
+	err := renameWithOptionalSync(fs.dios, from, to, fs.syncAlways.Load() || fs.syncOnFlush.Load())
+	if os.IsNotExist(err) {
+		return nil
+	}
+	return err
+}
+
+// recoverConsumerMeta returns when the consumer in the directory of that name was created, and not ok if a consumer starts
+// with a new directory. A consumer has its meta.inf and meta.sum before its first state, so only a removal in place that a
+// crash cut short leaves a state without them. Without usable metadata we can't tell whose state it is, so we set the
+// directory aside.
+func (fs *fileStore) recoverConsumerMeta(name string) (created time.Time, ok bool, err error) {
+	fs.mu.RLock()
+	key := sha256.Sum256([]byte(fs.cfg.Name + "/" + name))
+	fs.mu.RUnlock()
+	odir := filepath.Join(fs.fcfg.StoreDir, consumerDir, name)
+	if err = recoverStagedMeta(fs.dios, odir, key[:], fs.syncAlways.Load() || fs.syncOnFlush.Load()); err != nil {
+		return created, false, err
+	}
+	if created, ok, err = fs.storedConsumerCreated(name); err != nil {
+		return created, false, err
+	}
+	if _, err = os.Stat(filepath.Join(odir, JetStreamMetaFileSum)); ok && !os.IsNotExist(err) {
+		return created, err == nil, err
+	}
+	return created, false, fs.setAsideConsumer(name, "has no usable metadata")
+}
+
+// setAsideConsumer sets a consumer's directory aside, and logs why and which position it had.
+func (fs *fileStore) setAsideConsumer(name, reason string) error {
+	// If it is gone from there already, an earlier try can have set it aside, and that has to stay.
+	if _, err := os.Stat(filepath.Join(fs.fcfg.StoreDir, consumerDir, name)); os.IsNotExist(err) {
+		return nil
+	}
+	position := "its position can't be read"
+	if buf, err := fs.readConsumerFile(name, consumerState); err == nil {
+		if state, err := decodeConsumerState(buf); err == nil {
+			position = fmt.Sprintf("it had delivered sequence %d and ack floor %d", state.Delivered.Stream, state.AckFloor.Stream)
+		}
+	}
+	if err := fs.setAsideConsumerDir(name); err != nil {
+		return err
+	}
+	fs.mu.RLock()
+	dir := filepath.Join(fs.fcfg.StoreDir, lostConsumerDir, name)
+	fs.warn("Consumer %q %s, moved its directory to %q: %s", name, reason, dir, position)
+	fs.mu.RUnlock()
+	return nil
+}
+
+// storedConsumerCreated reads the creation time in a consumer's directory. It is not ok if there is no metadata, or if that
+// is damaged. A key that doesn't open is an error, since the metadata can be fine.
+func (fs *fileStore) storedConsumerCreated(name string) (created time.Time, ok bool, err error) {
+	buf, err := fs.readConsumerFile(name, JetStreamMetaFile)
+	if os.IsNotExist(err) || err == errCorruptState {
+		return created, false, nil
+	} else if err != nil {
+		return created, false, err
+	}
+	// Only the time, since a newer server can have written a config that we don't understand.
+	var info struct{ Created time.Time }
+	if err := json.Unmarshal(buf, &info); err != nil {
+		return created, false, nil
+	}
+	return info.Created, true, nil
+}
+
+// readConsumerFile reads a consumer's meta.inf or state. If the consumer has a key, it can be encrypted with either cipher.
+// It returns errCorruptState if the key opens, but not the file.
+func (fs *fileStore) readConsumerFile(name, file string) ([]byte, error) {
+	odir := filepath.Join(fs.fcfg.StoreDir, consumerDir, name)
+	buf, err := os.ReadFile(filepath.Join(odir, file))
+	if err != nil {
+		return nil, err
+	}
+	ekey, err := os.ReadFile(filepath.Join(odir, JetStreamMetaFileKey))
+	if os.IsNotExist(err) {
+		return buf, nil
+	} else if err != nil {
+		return nil, err
+	} else if fs.prf == nil {
+		return nil, errNoMainKey
+	}
+	fs.mu.RLock()
+	sname := fs.cfg.Name
+	fs.mu.RUnlock()
+	rb, err := fs.prf([]byte(sname + tsep + name))
+	if err != nil {
+		return nil, err
+	}
+	for _, sc := range []StoreCipher{AES, ChaCha} {
+		var seed []byte
+		if seed, err = openWithCipher(sc, rb, ekey); err == nil {
+			if buf, err = openWithCipher(sc, seed, buf); err != nil {
+				return nil, errCorruptState
+			}
+			return buf, nil
+		}
+	}
+	return nil, err
+}
+
+// openWithCipher decrypts what was sealed with a key made from seed, with its nonce in front.
+func openWithCipher(sc StoreCipher, seed, buf []byte) ([]byte, error) {
+	aek, err := genEncryptionKey(sc, seed)
+	if err != nil {
+		return nil, err
+	}
+	ns := aek.NonceSize()
+	if len(buf) < ns {
+		return nil, errBadKeySize
+	}
+	return aek.Open(nil, buf[:ns], buf[ns:], nil)
+}
+
+func dirEntryModTime(e os.DirEntry) time.Time {
+	fi, err := e.Info()
+	if err != nil {
+		return time.Time{}
+	}
+	return fi.ModTime()
 }
 
 func (fs *fileStore) AddConsumer(o ConsumerStore) error {

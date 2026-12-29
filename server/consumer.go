@@ -15,6 +15,7 @@ package server
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -523,7 +524,9 @@ type consumer struct {
 	lat               time.Time
 	lwqic             time.Time
 	closed            bool
+	deleted           bool // Closed by a delete, and not by a stop.
 	restoring         bool
+	superseded        bool // Its store was set aside, so the next consumer of its name replaces it. Guarded by mset.mu.
 	restoreLeader     bool
 	restoreTerm       uint64
 
@@ -1129,9 +1132,23 @@ func (mset *stream) addConsumerWithAssignmentAndMode(config *ConsumerConfig, ona
 
 	// Hold mset lock here.
 	mset.mu.Lock()
+	name := cmp.Or(config.Durable, oname, config.Name)
+	if ch := mset.deleting[name]; ch != nil {
+		// The delete of an earlier consumer needs the lock too. The stream's config can change until it is over, so start over.
+		mset.mu.Unlock()
+		<-ch
+		return mset.addConsumerWithAssignmentAndMode(config, oname, ca, isRecovering, action, pedantic, restoring)
+	}
 	if mset.client == nil || mset.store == nil || mset.consumers == nil {
 		mset.mu.Unlock()
 		return nil, NewJSStreamInvalidError()
+	}
+
+	// A superseded consumer stays until we take its place below, all in one hold of the lock. So the stream always has the
+	// interest of one of us, also if we fail before that.
+	old := mset.consumers[name]
+	if old != nil && !old.superseded {
+		old = nil
 	}
 
 	// If this one is durable and already exists, we let that be ok as long as only updating what should be allowed.
@@ -1142,7 +1159,7 @@ func (mset *stream) addConsumerWithAssignmentAndMode(config *ConsumerConfig, ona
 		cName = config.Name
 	}
 	if cName != _EMPTY_ {
-		if eo, ok := mset.consumers[cName]; ok {
+		if eo, ok := mset.consumers[cName]; ok && eo != old {
 			if action == ActionCreate {
 				ocfg := eo.config()
 				copyConsumerMetadata(config, &ocfg)
@@ -1213,7 +1230,11 @@ func (mset *stream) addConsumerWithAssignmentAndMode(config *ConsumerConfig, ona
 			mset.mu.Unlock()
 			return nil, NewJSConsumerWQConsumerNotDeliverAllError()
 		}
-		if mset.numLimitableConsumers() > 0 {
+		others := mset.numLimitableConsumers()
+		if old != nil && !old.direct && !old.sourcing {
+			others--
+		}
+		if others > 0 {
 			subjects := gatherSubjectFilters(config.FilterSubject, config.FilterSubjects)
 			if len(subjects) == 0 {
 				mset.mu.Unlock()
@@ -1318,7 +1339,7 @@ func (mset *stream) addConsumerWithAssignmentAndMode(config *ConsumerConfig, ona
 	}
 
 	// Check if we already have this one registered.
-	if eo, ok := mset.consumers[o.name]; ok {
+	if eo, ok := mset.consumers[o.name]; ok && eo != old {
 		mset.mu.Unlock()
 		if !o.isDurable() || !o.isPushMode() {
 			_ = o.stop()
@@ -1506,7 +1527,15 @@ func (mset *stream) addConsumerWithAssignmentAndMode(config *ConsumerConfig, ona
 		o.setRateLimit(config.RateLimit)
 	}
 
-	mset.setConsumer(o)
+	// In one hold of this lock too, since the interest checks take only this one.
+	mset.clsMu.Lock()
+	if old != nil {
+		mset.removeConsumerLocked(old)
+		// Not a delete, that also removes the messages that no other consumer needs. We can need them.
+		defer old.stop()
+	}
+	mset.setConsumerLocked(o)
+	mset.clsMu.Unlock()
 	mset.mu.Unlock()
 
 	if config.Sourcing && standalone {
@@ -6969,9 +6998,15 @@ func (o *consumer) stopWithFlags(dflag, sdflag, doSignal, advisory bool) error {
 
 	o.mu.Lock()
 	if o.closed {
+		stopped := !o.deleted && o.offlineReason == _EMPTY_
 		o.mu.Unlock()
+		if dflag && !sdflag && stopped {
+			// A stop came before us, so this must not pass for a delete.
+			return errConsumerClosed
+		}
 		return nil
 	}
+	o.deleted = dflag
 	// The messages of a purge that we have not seen to must not come back as pending.
 	if !dflag {
 		o.processNotedPurgesLocked()
@@ -7074,6 +7109,10 @@ func (o *consumer) stopWithFlags(dflag, sdflag, doSignal, advisory bool) error {
 	if mset != nil {
 		mset.mu.Lock()
 		mset.removeConsumer(o)
+		// The name is free now, but its directory is ours until our store is gone.
+		if dflag && !sdflag {
+			defer mset.startConsumerDelete(o.name)()
+		}
 		// No need for cfgMu's lock since mset.mu.Lock superseeds it.
 		rp = mset.cfg.Retention
 		mset.mu.Unlock()

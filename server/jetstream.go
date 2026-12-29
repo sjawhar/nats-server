@@ -1331,7 +1331,15 @@ func (a *Account) EnableJetStream(limits map[string]JetStreamAccountLimits, tq c
 			metafile := filepath.Join(odir, ofi.Name(), JetStreamMetaFile)
 			metasum := filepath.Join(odir, ofi.Name(), JetStreamMetaFileSum)
 			key := sha256.Sum256([]byte(mset.name() + "/" + ofi.Name()))
-			if err := recoverStagedMeta(s.diskIOSemaphore(), filepath.Join(odir, ofi.Name()), key[:], js.config.SyncAlways); err != nil {
+			if fs, ok := mset.store.(*fileStore); ok {
+				if _, ok, err := fs.recoverConsumerMeta(ofi.Name()); err != nil {
+					s.Warnf("    Error recovering consumer metafile %q: %v", metafile, err)
+					continue
+				} else if !ok {
+					continue
+				}
+			} else if err := recoverStagedMeta(s.diskIOSemaphore(), filepath.Join(odir, ofi.Name()), key[:], js.config.SyncAlways); err != nil {
+				// An offline stream has no store.
 				s.Warnf("    Error recovering consumer metafile %q: %v", metafile, err)
 				continue
 			}

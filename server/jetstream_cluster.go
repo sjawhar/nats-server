@@ -7894,6 +7894,26 @@ func (js *jetStream) processClusterCreateConsumer(oca, ca *consumerAssignment, s
 
 	// Check if we already have this consumer running.
 	o := mset.lookupConsumer(consumer)
+	// This comes before the consumer's group and monitor start, so that neither its log nor a snapshot gets a state
+	// that isn't the assigned consumer's.
+	if o, err = mset.checkRecoveredConsumer(o, ca); err != nil {
+		s.Warnf("Consumer create failed for '%s > %s > %s': %v", accName, stream, consumer, err)
+		err = errConsumerStoreFailed
+		js.mu.Lock()
+		ca.err = err
+		if !ca.hasResponded() && !js.metaRecovering {
+			result := &consumerAssignmentResult{
+				Account:  accName,
+				Stream:   stream,
+				Consumer: consumer,
+				Response: &JSApiConsumerCreateResponse{ApiResponse: ApiResponse{Type: JSApiConsumerCreateResponseType}},
+			}
+			result.Response.Error = NewJSConsumerCreateError(err, Unless(err))
+			s.sendInternalMsgLocked(consumerAssignmentSubj, _EMPTY_, nil, result)
+		}
+		js.mu.Unlock()
+		return
+	}
 	// Updates that are local stay local until the migration switches them to the log, also on a group remap.
 	// A consumer only recovered from disk has no assignment yet, and isn't local, like for streams.
 	wasLocal := o != nil && o.consumerAssignment() != nil && !o.IsClustered()
@@ -8226,6 +8246,53 @@ func (js *jetStream) processClusterCreateConsumer(oca, ca *consumerAssignment, s
 			}
 		}
 	}
+}
+
+// checkRecoveredConsumer returns o if it is the consumer that ca assigns, and nil if ca has to create that.
+// A durable that is only on disk has no assignment yet. If it was created at another time than ca, it can be an earlier
+// consumer of that name whose removal we missed, and ca must not go on from its position. So its store is set aside.
+// If the consumer is replicated, its Raft group has the state. The earlier one stays with the stream until ca's replaces it.
+func (mset *stream) checkRecoveredConsumer(o *consumer, ca *consumerAssignment) (*consumer, error) {
+	if o != nil && o.consumerAssignment() != nil {
+		return o, nil
+	}
+	mset.mu.RLock()
+	fs, ok := mset.store.(*fileStore)
+	superseded := o != nil && o.superseded
+	mset.mu.RUnlock()
+	if superseded {
+		// The create for ca failed before.
+		return nil, nil
+	}
+	if !ok || !isDurableConsumer(ca.Config) {
+		return o, nil
+	}
+	reason := func(created time.Time) string {
+		return fmt.Sprintf("was created at %v, but the assigned one at %v", created, ca.Created)
+	}
+	if o == nil {
+		// The start can have failed to recover it.
+		created, ok, err := fs.storedConsumerCreated(ca.Name)
+		if !ok || created.Equal(ca.Created) {
+			return nil, err
+		}
+		return nil, retryForSecond(func() error { return fs.setAsideConsumer(ca.Name, reason(created)) })
+	}
+
+	o.mu.RLock()
+	created := o.created
+	store, ok := o.store.(*consumerFileStore)
+	o.mu.RUnlock()
+	if !ok || created.Equal(ca.Created) {
+		return o, nil
+	}
+	if err := retryForSecond(func() error { return store.setAside(reason(created)) }); err != nil {
+		return nil, err
+	}
+	mset.mu.Lock()
+	o.superseded = true
+	mset.mu.Unlock()
+	return nil, nil
 }
 
 // deleteRaftGroupStore removes a Raft group's store, through its node if still running.

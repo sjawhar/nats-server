@@ -24781,8 +24781,18 @@ func TestJetStreamOfflineStreamAndConsumerAfterDowngrade(t *testing.T) {
 		Metadata: map[string]string{"_nats.req.level": strconv.Itoa(math.MaxInt)},
 	})
 	require_NoError(t, err)
+	mset, err := s.globalAccount().lookupStream("DowngradeStreamTest")
+	require_NoError(t, err)
+	o, err := mset.addConsumer(&ConsumerConfig{
+		Durable:  "INTERRUPTED",
+		Metadata: map[string]string{"_nats.req.level": strconv.Itoa(math.MaxInt)},
+	})
+	require_NoError(t, err)
+	meta := filepath.Join(o.store.(*consumerFileStore).odir, JetStreamMetaFile)
 
 	s.Shutdown()
+	// As if the server had stopped between the two steps of writing the consumer's metadata.
+	require_NoError(t, os.Rename(meta, meta+metaTmpSuffix))
 	s = RunJetStreamServerOnPort(port, sd)
 	defer s.Shutdown()
 
@@ -24814,10 +24824,11 @@ func TestJetStreamOfflineStreamAndConsumerAfterDowngrade(t *testing.T) {
 	require_Len(t, len(sl.Offline), 1)
 	require_Equal(t, sl.Offline["DowngradeStreamTest"], offlineReason)
 
-	mset, err := s.globalAccount().lookupStream("DowngradeStreamTest")
+	mset, err = s.globalAccount().lookupStream("DowngradeStreamTest")
 	require_NoError(t, err)
 	require_True(t, mset.closed.Load())
 	require_Equal(t, mset.offlineReason, offlineReason)
+	require_Len(t, len(mset.getPublicConsumers()), 1)
 	require_NoError(t, mset.delete())
 
 	s.Shutdown()
@@ -24875,6 +24886,14 @@ func TestJetStreamOfflineStreamAndConsumerAfterDowngrade(t *testing.T) {
 	require_Equal(t, cl.Missing[0], "DowngradeConsumerTest")
 	require_Len(t, len(cl.Offline), 1)
 	require_Equal(t, cl.Offline["DowngradeConsumerTest"], offlineReason)
+
+	// The delete of an offline consumer is answered with success.
+	var cd JSApiConsumerDeleteResponse
+	msg, err = nc.Request(fmt.Sprintf(JSApiConsumerDeleteT, "DowngradeConsumerTest", "DowngradeConsumerTest"), nil, time.Second)
+	require_NoError(t, err)
+	require_NoError(t, json.Unmarshal(msg.Data, &cd))
+	require_True(t, cd.Error == nil)
+	require_True(t, cd.Success)
 }
 
 func TestJetStreamOfflineConsumerWithUnknownEnumAfterDowngrade(t *testing.T) {

@@ -637,6 +637,9 @@ type stream struct {
 	sigq  *ipQueue[*cMsg]                // Intra-process queue for the messages to signal to the consumers.
 	csl   *gsl.GenericSublist[*consumer] // Consumer subscription list.
 
+	// Names whose earlier consumer is off the list, but still being deleted. Closed when that is over.
+	deleting map[string]chan struct{}
+
 	// Set while a purge or a rollup removes messages from the store, with the main stream lock held.
 	purging atomic.Bool
 
@@ -9233,6 +9236,11 @@ func (mset *stream) numConsumers() int {
 func (mset *stream) setConsumer(o *consumer) {
 	mset.clsMu.Lock()
 	defer mset.clsMu.Unlock()
+	mset.setConsumerLocked(o)
+}
+
+// Lock and consumer list lock should be held.
+func (mset *stream) setConsumerLocked(o *consumer) {
 	if _, ok := mset.consumers[o.name]; ok {
 		return
 	}
@@ -9256,6 +9264,11 @@ func (mset *stream) setConsumer(o *consumer) {
 func (mset *stream) removeConsumer(o *consumer) {
 	mset.clsMu.Lock()
 	defer mset.clsMu.Unlock()
+	mset.removeConsumerLocked(o)
+}
+
+// Lock and consumer list lock should be held.
+func (mset *stream) removeConsumerLocked(o *consumer) {
 	if c, ok := mset.consumers[o.name]; !ok || c != o {
 		return
 	}
@@ -9277,6 +9290,22 @@ func (mset *stream) removeConsumer(o *consumer) {
 		for _, sub := range o.sigSubs {
 			mset.csl.Remove(sub, o)
 		}
+	}
+}
+
+// startConsumerDelete makes a create under that name wait until the returned function is called.
+// Lock should be held, but not for the returned function.
+func (mset *stream) startConsumerDelete(name string) (done func()) {
+	if mset.deleting == nil {
+		mset.deleting = make(map[string]chan struct{})
+	}
+	ch := make(chan struct{})
+	mset.deleting[name] = ch
+	return func() {
+		mset.mu.Lock()
+		delete(mset.deleting, name)
+		mset.mu.Unlock()
+		close(ch)
 	}
 }
 

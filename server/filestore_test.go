@@ -19797,6 +19797,167 @@ func TestFileStoreConsumerNoMetaWriteAfterClose(t *testing.T) {
 	}
 }
 
+func TestFileStoreConsumerLateStateWriteMissesRecreatedConsumer(t *testing.T) {
+	for _, op := range []string{"Delete", "StreamDelete"} {
+		t.Run(op, func(t *testing.T) {
+			fs, err := newFileStore(FileStoreConfig{StoreDir: t.TempDir()}, StreamConfig{Name: "TEST", Storage: FileStorage})
+			require_NoError(t, err)
+			defer fs.Stop()
+
+			cfg := &ConsumerConfig{Durable: "CONSUMER", AckPolicy: AckExplicit}
+			o, err := fs.ConsumerStore("CONSUMER", time.Now(), cfg)
+			require_NoError(t, err)
+
+			written := make(chan error, 1)
+			release := holdStateWrite(t, o.(*consumerFileStore), func() {
+				go func() { written <- o.SetStarting(80) }()
+			})
+			deleted := make(chan error, 1)
+			go func() {
+				if op == "Delete" {
+					deleted <- o.Delete()
+				} else {
+					deleted <- o.StreamDelete()
+				}
+			}()
+			select {
+			case err = <-deleted:
+			case <-time.After(250 * time.Millisecond):
+				release()
+				err = require_ChanRead(t, deleted, 5*time.Second)
+			}
+			require_NoError(t, err)
+			if op == "StreamDelete" {
+				require_NoError(t, os.RemoveAll(filepath.Join(fs.fcfg.StoreDir, consumerDir)))
+			}
+
+			o, err = fs.ConsumerStore("CONSUMER", time.Now(), cfg)
+			require_NoError(t, err)
+			release()
+			require_NoError(t, require_ChanRead(t, written, 5*time.Second))
+			require_NoError(t, o.Stop())
+
+			o, err = fs.ConsumerStore("CONSUMER", time.Now(), cfg)
+			require_NoError(t, err)
+			state, err := o.State()
+			require_NoError(t, err)
+			require_Equal(t, state.Delivered.Stream, 0)
+			require_Equal(t, state.AckFloor.Stream, 0)
+		})
+	}
+}
+
+func TestFileStoreConsumerDeletedAfterStop(t *testing.T) {
+	fcfg, cfg := FileStoreConfig{StoreDir: t.TempDir()}, StreamConfig{Name: "TEST", Storage: FileStorage}
+	fs, err := newFileStore(fcfg, cfg)
+	require_NoError(t, err)
+	ccfg := &ConsumerConfig{Durable: "CONSUMER", AckPolicy: AckExplicit}
+	o, err := fs.ConsumerStore("CONSUMER", time.Now(), ccfg)
+	require_NoError(t, err)
+	require_NoError(t, o.SetStarting(80))
+
+	// A shutdown stops all stores of the stream, also that of a consumer that is being deleted.
+	require_NoError(t, fs.Stop())
+	require_NoError(t, o.Delete())
+
+	fs, err = newFileStore(fcfg, cfg)
+	require_NoError(t, err)
+	defer fs.Stop()
+	o, err = fs.ConsumerStore("CONSUMER", time.Now(), ccfg)
+	require_NoError(t, err)
+	state, err := o.State()
+	require_NoError(t, err)
+	require_Equal(t, state.Delivered.Stream, 0)
+}
+
+func TestFileStoreConsumerKeptIfKeyDoesNotOpen(t *testing.T) {
+	for _, cipher := range []StoreCipher{AES, ChaCha} {
+		t.Run(cipher.String(), func(t *testing.T) {
+			fcfg := FileStoreConfig{StoreDir: t.TempDir(), Cipher: cipher}
+			key := prf(&fcfg)
+			fs, err := newFileStoreWithCreated(fcfg, StreamConfig{Name: "TEST", Storage: FileStorage}, time.Now(), key, nil)
+			require_NoError(t, err)
+			defer fs.Stop()
+			cfg := &ConsumerConfig{Durable: "CONSUMER", AckPolicy: AckExplicit}
+			o, err := fs.ConsumerStore("CONSUMER", time.Now(), cfg)
+			require_NoError(t, err)
+			require_NoError(t, o.SetStarting(80))
+			require_NoError(t, o.Stop())
+
+			otherKey := func(context []byte) ([]byte, error) { return key(append([]byte("other"), context...)) }
+			for _, fs.prf = range []keyGen{otherKey, nil} {
+				_, err = fs.ConsumerStore("CONSUMER", time.Now(), cfg)
+				require_Error(t, err)
+			}
+			fs.prf = key
+			o, err = fs.ConsumerStore("CONSUMER", time.Now(), cfg)
+			require_NoError(t, err)
+			state, err := o.State()
+			require_NoError(t, err)
+			require_Equal(t, state.Delivered.Stream, 80)
+		})
+	}
+}
+
+func TestFileStoreConsumerIncompleteDirectoryNotAdopted(t *testing.T) {
+	testFileStoreAllPermutations(t, func(t *testing.T, fcfg FileStoreConfig) {
+		fs, err := newFileStoreWithCreated(fcfg, StreamConfig{Name: "TEST", Storage: FileStorage}, time.Now(), prf(&fcfg), nil)
+		require_NoError(t, err)
+		defer fs.Stop()
+
+		cfg := &ConsumerConfig{Durable: "CONSUMER", AckPolicy: AckExplicit}
+		odir := filepath.Join(fcfg.StoreDir, consumerDir, "CONSUMER")
+		for _, missing := range []string{JetStreamMetaFile, JetStreamMetaFileSum} {
+			o, err := fs.ConsumerStore("CONSUMER", time.Now(), cfg)
+			require_NoError(t, err)
+			require_NoError(t, o.SetStarting(80))
+			require_NoError(t, o.Stop())
+			held, err := os.ReadFile(filepath.Join(odir, consumerState))
+			require_NoError(t, err)
+			require_NoError(t, os.Remove(filepath.Join(odir, missing)))
+
+			o, err = fs.ConsumerStore("CONSUMER", time.Now(), cfg)
+			require_NoError(t, err)
+			state, err := o.State()
+			require_NoError(t, err)
+			require_Equal(t, state.Delivered.Stream, 0)
+			require_NoError(t, o.Delete())
+
+			kept, err := os.ReadFile(filepath.Join(fcfg.StoreDir, "__lost_obs__", "CONSUMER", consumerState))
+			require_NoError(t, err)
+			require_True(t, bytes.Equal(kept, held))
+		}
+	})
+}
+
+func TestFileStoreConsumerIncompleteDirectoriesKeptUpToLimit(t *testing.T) {
+	fs, err := newFileStore(FileStoreConfig{StoreDir: t.TempDir()}, StreamConfig{Name: "TEST", Storage: FileStorage})
+	require_NoError(t, err)
+	defer fs.Stop()
+
+	const limit = 64
+	start := time.Now().Add(-time.Hour)
+	for i := range limit + 6 {
+		name := fmt.Sprintf("C%d", i)
+		odir := filepath.Join(fs.fcfg.StoreDir, consumerDir, name)
+		require_NoError(t, os.Mkdir(odir, defaultDirPerms))
+		require_NoError(t, os.WriteFile(filepath.Join(odir, consumerState), nil, defaultFilePerms))
+		ts := start.Add(time.Duration(i) * time.Second)
+		require_NoError(t, os.Chtimes(odir, ts, ts))
+		o, err := fs.ConsumerStore(name, time.Now(), &ConsumerConfig{Durable: name, AckPolicy: AckExplicit})
+		require_NoError(t, err)
+		require_NoError(t, o.Delete())
+	}
+	kept, err := os.ReadDir(filepath.Join(fs.fcfg.StoreDir, "__lost_obs__"))
+	require_NoError(t, err)
+	require_Len(t, len(kept), limit)
+	for _, e := range kept {
+		i, err := strconv.Atoi(strings.TrimPrefix(e.Name(), "C"))
+		require_NoError(t, err)
+		require_True(t, i >= 6)
+	}
+}
+
 func TestFileStoreDontLoadSubjectStateIfNotPurged(t *testing.T) {
 	fcfg := FileStoreConfig{StoreDir: t.TempDir()}
 	cfg := StreamConfig{Name: "zzz", Storage: FileStorage, Subjects: []string{">"}}

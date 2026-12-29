@@ -23,6 +23,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"math/rand/v2"
 	"net/url"
@@ -16625,4 +16626,413 @@ func TestJetStreamConsumerStopsAfterPurgeWhileBusy(t *testing.T) {
 			require_Equal(t, o.info().NumAckPending, test.want)
 		})
 	}
+}
+
+// addAckedConsumer adds the stream TEST with 64 messages, and CONSUMER, which has acked the first 50 of them.
+func addAckedConsumer(t *testing.T, js nats.JetStreamContext) {
+	t.Helper()
+	addStreamWithMsgs(t, js, &nats.StreamConfig{Name: "TEST", Subjects: []string{"foo"}}, 64)
+	_, err := js.AddConsumer("TEST", &nats.ConsumerConfig{Durable: "CONSUMER", AckPolicy: nats.AckExplicitPolicy})
+	require_NoError(t, err)
+	ackMsgs(t, js, "CONSUMER", 50)
+}
+
+func TestJetStreamConsumerIncompleteDirectorySetAsideAtStart(t *testing.T) {
+	all := &nats.ConsumerConfig{Durable: "CONSUMER", AckPolicy: nats.AckExplicitPolicy}
+	fromSeq := &nats.ConsumerConfig{Durable: "CONSUMER", AckPolicy: nats.AckExplicitPolicy, DeliverPolicy: nats.DeliverByStartSequencePolicy, OptStartSeq: 21}
+	for _, test := range []struct {
+		name    string
+		missing []string
+		cfg     *nats.ConsumerConfig
+		want    uint64
+	}{
+		{"NoMeta", []string{JetStreamMetaFile}, all, 1},
+		{"NoChecksum", []string{JetStreamMetaFileSum}, all, 1},
+		{"Neither", []string{JetStreamMetaFile, JetStreamMetaFileSum}, all, 1},
+		{"OtherStart", []string{JetStreamMetaFile, JetStreamMetaFileSum}, fromSeq, 21},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			s := RunBasicJetStreamServer(t)
+			defer func() { s.Shutdown() }()
+			nc, js := jsClientConnect(t, s)
+			defer func() { nc.Close() }()
+			addAckedConsumer(t, js)
+
+			sd := s.JetStreamConfig().StoreDir
+			nc.Close()
+			s.Shutdown()
+			s.WaitForShutdown()
+			sdir := filepath.Join(sd, globalAccountName, streamsDir, "TEST")
+			for _, f := range test.missing {
+				require_NoError(t, os.Remove(filepath.Join(sdir, consumerDir, "CONSUMER", f)))
+			}
+
+			opts := DefaultTestOptions
+			opts.Port, opts.JetStream, opts.StoreDir = -1, true, filepath.Dir(sd)
+			var err error
+			s, err = NewServer(&opts)
+			require_NoError(t, err)
+			l := &captureWarnLogger{warn: make(chan string, 100)}
+			s.SetLogger(l, false, false)
+			s.Start()
+			require_True(t, s.ReadyForConnections(10*time.Second))
+			nc, js = jsClientConnect(t, s)
+
+			_, err = js.ConsumerInfo("TEST", "CONSUMER")
+			require_Error(t, err, nats.ErrConsumerNotFound)
+			_, err = js.AddConsumer("TEST", test.cfg)
+			require_NoError(t, err)
+			requireNextMsg(t, js, "CONSUMER", test.want)
+
+			var warnings []string
+			for len(l.warn) > 0 {
+				if w := <-l.warn; strings.Contains(w, "CONSUMER") {
+					warnings = append(warnings, w)
+				}
+			}
+			require_Len(t, len(warnings), 1)
+			lost := filepath.Join(sdir, "__lost_obs__", "CONSUMER")
+			require_Contains(t, warnings[0], "[TEST]", `Consumer "CONSUMER"`, strconv.Quote(lost), "ack floor 50")
+			_, err = os.Stat(filepath.Join(lost, consumerState))
+			require_NoError(t, err)
+		})
+	}
+}
+
+func TestJetStreamConsumerDeletedDirectoryRemovedAtStart(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("needs a directory that can't be written to")
+	}
+	s := RunBasicJetStreamServer(t)
+	defer func() { s.Shutdown() }()
+	nc, js := jsClientConnect(t, s)
+	defer func() { nc.Close() }()
+	addAckedConsumer(t, js)
+
+	// The delete can move the directory, but not remove it.
+	sd := s.JetStreamConfig().StoreDir
+	odir := consumerStoreDir(sd, "CONSUMER")
+	stuck := filepath.Join(odir, "stuck")
+	require_NoError(t, os.Mkdir(stuck, defaultDirPerms))
+	require_NoError(t, os.WriteFile(filepath.Join(stuck, "file"), nil, defaultFilePerms))
+	require_NoError(t, os.Chmod(stuck, 0o500))
+	defer os.Chmod(stuck, defaultDirPerms)
+	require_NoError(t, js.DeleteConsumer("TEST", "CONSUMER"))
+	moved, err := filepath.Glob(filepath.Join(sd, globalAccountName, streamsDir, "TEST", "__obs__*"))
+	require_NoError(t, err)
+	require_Len(t, len(moved), 1)
+	require_NoError(t, os.Chmod(filepath.Join(moved[0], "stuck"), defaultDirPerms))
+	_, err = os.Stat(odir)
+	require_True(t, os.IsNotExist(err))
+
+	nc.Close()
+	s.Shutdown()
+	s.WaitForShutdown()
+	s = RunJetStreamServerOnPort(-1, sd)
+	_, err = os.Stat(moved[0])
+	require_True(t, os.IsNotExist(err))
+	nc, js = jsClientConnect(t, s)
+	_, err = js.ConsumerInfo("TEST", "CONSUMER")
+	require_Error(t, err, nats.ErrConsumerNotFound)
+	_, err = js.AddConsumer("TEST", &nats.ConsumerConfig{Durable: "CONSUMER", AckPolicy: nats.AckExplicitPolicy})
+	require_NoError(t, err)
+	requireNextMsg(t, js, "CONSUMER", 1)
+}
+
+func TestJetStreamConsumerRecreatedAfterFailedDelete(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("needs a directory that can't be written to")
+	}
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+	nc, js := jsClientConnect(t, s)
+	defer nc.Close()
+	addAckedConsumer(t, js)
+
+	mset, err := s.globalAccount().lookupStream("TEST")
+	require_NoError(t, err)
+	waitOnStateWritten(t, mset.lookupConsumer("CONSUMER").store.(*consumerFileStore))
+
+	odir := consumerStoreDir(s.JetStreamConfig().StoreDir, "CONSUMER")
+	require_NoError(t, os.Chmod(odir, 0o500))
+	defer os.Chmod(odir, defaultDirPerms)
+	require_Error(t, js.DeleteConsumer("TEST", "CONSUMER"))
+	cfg := &nats.ConsumerConfig{Durable: "CONSUMER", AckPolicy: nats.AckExplicitPolicy}
+	_, err = js.AddConsumer("TEST", cfg)
+	require_Error(t, err)
+
+	require_NoError(t, os.Chmod(odir, defaultDirPerms))
+	_, err = js.AddConsumer("TEST", cfg)
+	require_NoError(t, err)
+	requireNextMsg(t, js, "CONSUMER", 1)
+}
+
+func TestJetStreamConsumerDeleteFailsAfterShutdown(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+	nc, js := jsClientConnect(t, s)
+	defer nc.Close()
+	addAckedConsumer(t, js)
+	mset, err := s.globalAccount().lookupStream("TEST")
+	require_NoError(t, err)
+	o := mset.lookupConsumer("CONSUMER")
+
+	s.Shutdown()
+	s.WaitForShutdown()
+	require_Error(t, o.delete(), errConsumerClosed)
+	require_NoError(t, o.stop())
+}
+
+func TestJetStreamConsumerRecreatedBeforeDeleteReachesStore(t *testing.T) {
+	for _, test := range []struct{ retention, updated nats.RetentionPolicy }{
+		{nats.LimitsPolicy, nats.InterestPolicy},
+		{nats.InterestPolicy, nats.LimitsPolicy},
+	} {
+		t.Run(test.retention.String(), func(t *testing.T) {
+			s := RunBasicJetStreamServer(t)
+			defer func() { s.Shutdown() }()
+			nc, js := jsClientConnect(t, s)
+			defer func() { nc.Close() }()
+
+			scfg := &nats.StreamConfig{Name: "TEST", Subjects: []string{"foo"}, Retention: test.retention}
+			addStreamWithMsgs(t, js, scfg, 0)
+			// Has interest in all messages, so they stay.
+			_, err := js.AddConsumer("TEST", &nats.ConsumerConfig{Durable: "OTHER", AckPolicy: nats.AckExplicitPolicy})
+			require_NoError(t, err)
+			cfg := &nats.ConsumerConfig{Durable: "CONSUMER", AckPolicy: nats.AckExplicitPolicy}
+			_, err = js.AddConsumer("TEST", cfg)
+			require_NoError(t, err)
+			for range 64 {
+				_, err = js.Publish("foo", nil)
+				require_NoError(t, err)
+			}
+			ackMsgs(t, js, "CONSUMER", 50)
+
+			mset, err := s.globalAccount().lookupStream("TEST")
+			require_NoError(t, err)
+			o := mset.lookupConsumer("CONSUMER")
+			old := o.store.(*consumerFileStore)
+			waitOnStateWritten(t, old)
+
+			// The delete takes the consumer off the stream's list, and then comes to its store.
+			old.mu.Lock()
+			release := sync.OnceFunc(old.mu.Unlock)
+			defer release()
+			deleted, created := make(chan error, 1), make(chan error, 1)
+			go func() { deleted <- o.delete() }()
+			checkFor(t, 5*time.Second, time.Millisecond, func() error {
+				if mset.lookupConsumer("CONSUMER") != nil {
+					return errors.New("the stream still has the consumer")
+				}
+				return nil
+			})
+			nc2, js2 := jsClientConnect(t, s)
+			defer nc2.Close()
+			go func() {
+				_, err := js2.AddConsumer("TEST", cfg)
+				created <- err
+			}()
+			time.Sleep(250 * time.Millisecond)
+			requireNoWait(t, "the stream", func() error {
+				scfg.Retention = test.updated
+				_, err := js.UpdateStream(scfg)
+				return err
+			})
+			release()
+			require_NoError(t, require_ChanRead(t, deleted, 5*time.Second))
+			require_NoError(t, require_ChanRead(t, created, 5*time.Second))
+			ci, err := js.ConsumerInfo("TEST", "CONSUMER")
+			require_NoError(t, err)
+			require_Equal(t, ci.AckFloor.Stream, 0)
+			o = mset.lookupConsumer("CONSUMER")
+			o.mu.RLock()
+			retention := o.retention
+			o.mu.RUnlock()
+			require_Equal(t, retention, mset.config().Retention)
+
+			// The delete must not have taken the directory of the new consumer.
+			sd := s.JetStreamConfig().StoreDir
+			nc.Close()
+			nc2.Close()
+			s.Shutdown()
+			s.WaitForShutdown()
+			s = RunJetStreamServerOnPort(-1, sd)
+			nc, js = jsClientConnect(t, s)
+			requireNextMsg(t, js, "CONSUMER", 1)
+		})
+	}
+}
+
+func TestJetStreamConsumerRecreatedWhileDeleteWaitsForDisk(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer func() { s.Shutdown() }()
+	nc, js := jsClientConnect(t, s)
+	defer func() { nc.Close() }()
+	addAckedConsumer(t, js)
+
+	mset, err := s.globalAccount().lookupStream("TEST")
+	require_NoError(t, err)
+	old := mset.lookupConsumer("CONSUMER").store.(*consumerFileStore)
+	waitOnStateWritten(t, old)
+	release := holdStateWrite(t, old, func() { requireNextMsg(t, js, "CONSUMER", 51) })
+	defer release()
+
+	// The answer of the delete can get lost while the write waits.
+	if err := js.DeleteConsumer("TEST", "CONSUMER", nats.MaxWait(250*time.Millisecond)); err != nil {
+		require_Error(t, err, context.DeadlineExceeded)
+	}
+	nc2, js2 := jsClientConnect(t, s)
+	defer nc2.Close()
+	created := make(chan error, 1)
+	go func() {
+		_, err := js2.AddConsumer("TEST", &nats.ConsumerConfig{Durable: "CONSUMER", AckPolicy: nats.AckExplicitPolicy})
+		created <- err
+	}()
+	select {
+	case err = <-created:
+		release()
+	case <-time.After(250 * time.Millisecond):
+		release()
+		err = require_ChanRead(t, created, 5*time.Second)
+	}
+	require_NoError(t, err)
+	checkFor(t, 5*time.Second, 10*time.Millisecond, func() error {
+		old.mu.Lock()
+		defer old.mu.Unlock()
+		if old.writing {
+			return errors.New("the old state is still being written")
+		}
+		return nil
+	})
+
+	sd := s.JetStreamConfig().StoreDir
+	nc.Close()
+	nc2.Close()
+	s.Shutdown()
+	s.WaitForShutdown()
+	s = RunJetStreamServerOnPort(-1, sd)
+	nc, js = jsClientConnect(t, s)
+	requireNextMsg(t, js, "CONSUMER", 1)
+}
+
+func TestJetStreamConsumerEphemeralCreatedTimePreservedAfterRestartAndRestore(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer func() { s.Shutdown() }()
+	nc, js := jsClientConnect(t, s)
+	defer func() { nc.Close() }()
+
+	_, err := js.AddStream(&nats.StreamConfig{Name: "TEST", Subjects: []string{"foo"}})
+	require_NoError(t, err)
+	ci, err := js.AddConsumer("TEST", &nats.ConsumerConfig{Name: "EPHEMERAL", AckPolicy: nats.AckExplicitPolicy, InactiveThreshold: time.Hour})
+	require_NoError(t, err)
+	created := ci.Created
+
+	for range 2 {
+		sd := s.JetStreamConfig().StoreDir
+		nc.Close()
+		s.Shutdown()
+		s.WaitForShutdown()
+		s = RunJetStreamServerOnPort(-1, sd)
+		nc, js = jsClientConnect(t, s)
+		ci, err = js.ConsumerInfo("TEST", "EPHEMERAL")
+		require_NoError(t, err)
+		require_True(t, ci.Created.Equal(created))
+
+		stored := storedConsumerInfo(t, sd, "EPHEMERAL")
+		require_True(t, stored.Created.Equal(created))
+		require_Equal(t, stored.Name, "EPHEMERAL")
+	}
+
+	mset, err := s.globalAccount().lookupStream("TEST")
+	require_NoError(t, err)
+	snap, err := mset.store.Snapshot(5*time.Second, false, true)
+	require_NoError(t, err)
+	buf, err := io.ReadAll(snap.Reader)
+	require_NoError(t, err)
+	cfg := mset.config()
+	require_NoError(t, js.DeleteStream("TEST"))
+	require_True(t, performStreamRestore(t, nc, cfg, snap.State, buf))
+	require_True(t, storedConsumerInfo(t, s.JetStreamConfig().StoreDir, "EPHEMERAL").Created.Equal(created))
+}
+
+func TestJetStreamConsumerStateKeptAfterRestartUpdateAndRestore(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer func() { s.Shutdown() }()
+	nc, js := jsClientConnect(t, s)
+	defer func() { nc.Close() }()
+	addAckedConsumer(t, js)
+	leavePending(t, nc, js, "CONSUMER")
+	place, err := consumerPlace(s, "CONSUMER")
+	require_NoError(t, err)
+	before, err := js.ConsumerInfo("TEST", "CONSUMER")
+	require_NoError(t, err)
+	require_Equal(t, before.NumAckPending, 10)
+	require_Equal(t, before.NumRedelivered, 2)
+
+	check := func() {
+		t.Helper()
+		after, err := consumerPlace(s, "CONSUMER")
+		require_NoError(t, err)
+		require_Equal(t, after, place)
+		ci, err := js.ConsumerInfo("TEST", "CONSUMER")
+		require_NoError(t, err)
+		require_Equal(t, ci.NumAckPending, before.NumAckPending)
+		require_Equal(t, ci.NumRedelivered, before.NumRedelivered)
+	}
+	restart := func() {
+		t.Helper()
+		sd := s.JetStreamConfig().StoreDir
+		nc.Close()
+		s.Shutdown()
+		s.WaitForShutdown()
+		s = RunJetStreamServerOnPort(-1, sd)
+		nc, js = jsClientConnect(t, s)
+		check()
+	}
+	restart()
+	cfg := before.Config
+	cfg.Description = "updated"
+	_, err = js.UpdateConsumer("TEST", &cfg)
+	require_NoError(t, err)
+	check()
+	restart()
+	ci, err := js.ConsumerInfo("TEST", "CONSUMER")
+	require_NoError(t, err)
+	require_True(t, ci.Created.Equal(before.Created))
+	scfg, state, snapshot := performStreamBackup(t, nc, "TEST")
+	require_NoError(t, js.DeleteStream("TEST"))
+	require_True(t, performStreamRestore(t, nc, scfg, state, snapshot))
+	check()
+	restart()
+}
+
+func TestJetStreamConsumerStoredCreatedTimeKeptByEncryption(t *testing.T) {
+	storeDir := t.TempDir()
+	start := func(encryption string) *Server {
+		conf := createConfFile(t, fmt.Appendf(nil, `
+			listen: 127.0.0.1:-1
+			jetstream: {store_dir: %q, %s}
+		`, storeDir, encryption))
+		s, _ := RunServerWithConfig(conf)
+		return s
+	}
+	s := start(_EMPTY_)
+	defer func() { s.Shutdown() }()
+	nc, js := jsClientConnect(t, s)
+	addAckedConsumer(t, js)
+	ci, err := js.ConsumerInfo("TEST", "CONSUMER")
+	require_NoError(t, err)
+	nc.Close()
+
+	for _, encryption := range []string{`key: "s3cr3t!"`, `key: "s3cr3t!", cipher: "aes"`, `key: "s3cr3t!", cipher: "chacha"`} {
+		s.Shutdown()
+		s.WaitForShutdown()
+		s = start(encryption)
+		created, ok := storedConsumerCreated(t, s, "CONSUMER")
+		require_True(t, ok)
+		require_True(t, created.Equal(ci.Created))
+	}
+	nc, js = jsClientConnect(t, s)
+	defer nc.Close()
+	requireNextMsg(t, js, "CONSUMER", 51)
 }

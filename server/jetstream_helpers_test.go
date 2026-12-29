@@ -21,6 +21,8 @@ package server
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -31,12 +33,14 @@ import (
 	"net/url"
 	"os"
 	"path"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/minio/highwayhash"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 	"golang.org/x/time/rate"
@@ -2544,6 +2548,18 @@ func performStreamRestore(t *testing.T, nc *nats.Conn, sc StreamConfig, ss Strea
 		return false
 	}
 
+	send := func(chunk []byte) {
+		t.Helper()
+		// The answer can reach us before our server knows of the subscription on another one.
+		checkFor(t, 5*time.Second, 50*time.Millisecond, func() error {
+			_, err := nc.Request(res.DeliverSubject, chunk, time.Second)
+			if err == nats.ErrNoResponders {
+				return err
+			}
+			require_NoError(t, err)
+			return nil
+		})
+	}
 	reader := bytes.NewReader(archive)
 	buf := make([]byte, 128*1024)
 	for {
@@ -2552,13 +2568,9 @@ func performStreamRestore(t *testing.T, nc *nats.Conn, sc StreamConfig, ss Strea
 			break
 		}
 		require_NoError(t, err)
-
-		_, err = nc.Request(res.DeliverSubject, buf[:n], time.Second)
-		require_NoError(t, err)
+		send(buf[:n])
 	}
-
-	_, err = nc.Request(res.DeliverSubject, nil, time.Second)
-	require_NoError(t, err)
+	send(nil)
 	return true
 }
 
@@ -2655,4 +2667,352 @@ func requireNoWait(t *testing.T, what string, f func() error) {
 	case <-time.After(10 * time.Second):
 		t.Fatalf("%s waited for a busy consumer", what)
 	}
+}
+
+// holdStateWrite sets off a write of the consumer's state, and keeps it from the disk until release is called.
+func holdStateWrite(t *testing.T, o *consumerFileStore, write func()) (release func()) {
+	t.Helper()
+	slow := newDiskIOSemaphore(minConcurrentIOs)
+	for range slow.cap() {
+		slow.acquire()
+	}
+	release = sync.OnceFunc(func() {
+		for range slow.cap() {
+			slow.release()
+		}
+	})
+	t.Cleanup(release)
+
+	setStore := func(fs *fileStore) (prev *fileStore) {
+		o.mu.Lock()
+		defer o.mu.Unlock()
+		prev, o.fs = o.fs, fs
+		return prev
+	}
+	fs := setStore(&fileStore{dios: slow})
+	write()
+	checkFor(t, 5*time.Second, time.Millisecond, func() error {
+		if slow.waiters.Load() == 0 {
+			return errors.New("the write does not wait for the disk")
+		}
+		return nil
+	})
+	setStore(fs)
+	return release
+}
+
+// pullMsgs fetches n messages. The consumer's leader can answer its create before our server knows of its subscription, and
+// before it has all messages of the stream.
+func pullMsgs(t *testing.T, sub *nats.Subscription, n int) (msgs []*nats.Msg) {
+	t.Helper()
+	checkFor(t, 5*time.Second, 20*time.Millisecond, func() error {
+		more, err := sub.Fetch(n-len(msgs), nats.MaxWait(time.Second))
+		msgs = append(msgs, more...)
+		if err == nil && len(msgs) < n {
+			err = fmt.Errorf("got %d messages, want %d", len(msgs), n)
+		}
+		return err
+	})
+	return msgs
+}
+
+// requireNextMsg checks which message of the stream TEST the consumer gives next.
+func requireNextMsg(t *testing.T, js nats.JetStreamContext, consumer string, want uint64) {
+	t.Helper()
+	sub, err := js.PullSubscribe(_EMPTY_, _EMPTY_, nats.Bind("TEST", consumer))
+	require_NoError(t, err)
+	meta, err := pullMsgs(t, sub, 1)[0].Metadata()
+	require_NoError(t, err)
+	require_Equal(t, meta.Sequence.Stream, want)
+	require_NoError(t, sub.Unsubscribe())
+}
+
+// ackMsgs lets the consumer of the stream TEST deliver n messages, and acks them.
+func ackMsgs(t *testing.T, js nats.JetStreamContext, consumer string, n int) {
+	t.Helper()
+	sub, err := js.PullSubscribe(_EMPTY_, _EMPTY_, nats.Bind("TEST", consumer))
+	require_NoError(t, err)
+	for _, m := range pullMsgs(t, sub, n) {
+		require_NoError(t, m.AckSync())
+	}
+	require_NoError(t, sub.Unsubscribe())
+}
+
+// consumerPlace gives what a server has stored of the position of a consumer of the stream TEST.
+func consumerPlace(s *Server, consumer string) (string, error) {
+	mset, err := s.globalAccount().lookupStream("TEST")
+	if err != nil {
+		return _EMPTY_, err
+	}
+	o := mset.lookupConsumer(consumer)
+	if o == nil {
+		return _EMPTY_, fmt.Errorf("%s has no consumer %q", s, consumer)
+	}
+	state, err := o.store.State()
+	if err != nil {
+		return _EMPTY_, err
+	}
+	pending := make(map[uint64]uint64, len(state.Pending))
+	for seq, p := range state.Pending {
+		pending[seq] = p.Sequence
+	}
+	return fmt.Sprintf("delivered %+v, ack floor %+v, pending %v, redelivered %v", state.Delivered, state.AckFloor, pending, state.Redelivered), nil
+}
+
+// waitOnConsumerPlace waits until the servers that run a consumer of the stream TEST have stored the same position,
+// with that many messages delivered and pending, and returns it.
+func (c *cluster) waitOnConsumerPlace(consumer string, delivered uint64, pending int) (place string) {
+	c.t.Helper()
+	c.waitOnConsumerLeader(globalAccountName, "TEST", consumer)
+	checkFor(c.t, 20*time.Second, 100*time.Millisecond, func() error {
+		leader := c.consumerLeader(globalAccountName, "TEST", consumer)
+		if leader == nil {
+			return fmt.Errorf("no leader for consumer %q", consumer)
+		}
+		mset, err := leader.globalAccount().lookupStream("TEST")
+		if err != nil {
+			return err
+		}
+		o := mset.lookupConsumer(consumer)
+		if o == nil {
+			return fmt.Errorf("%s has no consumer %q", leader, consumer)
+		}
+		state, err := o.store.State()
+		if err != nil {
+			return err
+		} else if state.Delivered.Stream != delivered || len(state.Pending) != pending {
+			return fmt.Errorf("unexpected state: %+v", state)
+		}
+		if place, err = consumerPlace(leader, consumer); err != nil {
+			return err
+		}
+		for _, s := range c.servers {
+			if !s.Running() || !isConsumerMember(s, consumer) {
+				continue
+			}
+			if p, err := consumerPlace(s, consumer); err != nil {
+				return err
+			} else if p != place {
+				return fmt.Errorf("%s has consumer %q at %s, want %s", s, consumer, p, place)
+			}
+		}
+		return nil
+	})
+	return place
+}
+
+// makeConsumerLeader makes s the leader of a consumer of the stream TEST.
+func (c *cluster) makeConsumerLeader(nc *nats.Conn, consumer string, s *Server) {
+	c.t.Helper()
+	checkFor(c.t, 30*time.Second, 500*time.Millisecond, func() error {
+		if c.consumerLeader(globalAccountName, "TEST", consumer) == s {
+			return nil
+		}
+		req := fmt.Appendf(nil, `{"placement":{"preferred":%q}}`, s.Name())
+		_, err := nc.Request(fmt.Sprintf(JSApiConsumerLeaderStepDownT, "TEST", consumer), req, 2*time.Second)
+		return fmt.Errorf("%s does not lead consumer %q: %v", s, consumer, err)
+	})
+	// The consumer runs once it answers.
+	checkFor(c.t, 10*time.Second, 100*time.Millisecond, func() error {
+		_, err := nc.Request(fmt.Sprintf(JSApiConsumerInfoT, "TEST", consumer), nil, time.Second)
+		return err
+	})
+}
+
+// waitOnStateWritten waits until the consumer's state is on disk.
+func waitOnStateWritten(t *testing.T, o *consumerFileStore) {
+	t.Helper()
+	checkFor(t, 5*time.Second, 10*time.Millisecond, func() error {
+		o.mu.Lock()
+		defer o.mu.Unlock()
+		if o.dirty || o.writing {
+			return errors.New("the state is not written yet")
+		}
+		return nil
+	})
+}
+
+// groupDelivered gives the highest stream sequence that the Raft group of a consumer of the stream TEST has on the
+// server's disk as delivered: in its log, and in a snapshot that the server takes for this.
+func groupDelivered(s *Server, consumer string) (inLog, inSnapshot uint64, err error) {
+	mset, err := s.globalAccount().lookupStream("TEST")
+	if err != nil {
+		return 0, 0, err
+	}
+	o := mset.lookupConsumer(consumer)
+	if o == nil || o.raftNode() == nil {
+		return 0, 0, fmt.Errorf("%s doesn't run consumer %q yet", s, consumer)
+	}
+	n := o.raftNode().(*raft)
+	if inLog, err = deliveredInLog(n); err != nil {
+		return 0, 0, err
+	}
+	snap, err := o.store.EncodedState()
+	if err != nil {
+		return 0, 0, err
+	}
+	if err := n.InstallSnapshot(snap, false); err != nil && err != errNoSnapAvailable {
+		return 0, 0, err
+	}
+	n.Lock()
+	last, err := n.loadLastSnapshot()
+	applied := n.applied
+	n.Unlock()
+	if err != nil {
+		return 0, 0, err
+	} else if last.lastIndex != applied {
+		return 0, 0, fmt.Errorf("%s has a snapshot up to %d of %d", s, last.lastIndex, applied)
+	}
+	state, err := decodeConsumerState(last.data)
+	if err != nil {
+		return 0, 0, err
+	}
+	return inLog, state.Delivered.Stream, nil
+}
+
+func deliveredInLog(n *raft) (highest uint64, err error) {
+	n.RLock()
+	defer n.RUnlock()
+	var ss StreamState
+	n.wal.FastState(&ss)
+	for index := ss.FirstSeq; ss.Msgs > 0 && index <= ss.LastSeq; index++ {
+		ae, err := n.loadEntry(index)
+		if err != nil {
+			return 0, err
+		}
+		for _, e := range ae.entries {
+			var sseq uint64
+			if e.Type == EntrySnapshot {
+				state, err := decodeConsumerState(e.Data)
+				if err != nil {
+					return 0, err
+				}
+				sseq = state.Delivered.Stream
+			} else if e.Type == EntryNormal && entryOp(e.Data[0]) == updateDeliveredOp {
+				if _, sseq, _, _, err = decodeDeliveredUpdate(e.Data[1:]); err != nil {
+					return 0, err
+				}
+			}
+			highest = max(highest, sseq)
+		}
+	}
+	return highest, nil
+}
+
+// consumerStoreDir gives the directory of a consumer of the stream TEST.
+func consumerStoreDir(storeDir, consumer string) string {
+	return filepath.Join(storeDir, globalAccountName, streamsDir, "TEST", consumerDir, consumer)
+}
+
+func storedConsumerInfo(t *testing.T, storeDir, consumer string) (info FileConsumerInfo) {
+	t.Helper()
+	buf, err := os.ReadFile(filepath.Join(consumerStoreDir(storeDir, consumer), JetStreamMetaFile))
+	require_NoError(t, err)
+	require_NoError(t, json.Unmarshal(buf, &info))
+	return info
+}
+
+func setStoredConsumerCreated(t *testing.T, storeDir, consumer string, created time.Time) {
+	t.Helper()
+	info := storedConsumerInfo(t, storeDir, consumer)
+	info.Created = created
+	buf, err := json.Marshal(info)
+	require_NoError(t, err)
+	key := sha256.Sum256([]byte("TEST/" + consumer))
+	hh, err := highwayhash.NewDigest64(key[:])
+	require_NoError(t, err)
+	hh.Write(buf)
+	odir := consumerStoreDir(storeDir, consumer)
+	require_NoError(t, os.WriteFile(filepath.Join(odir, JetStreamMetaFile), buf, defaultFilePerms))
+	require_NoError(t, os.WriteFile(filepath.Join(odir, JetStreamMetaFileSum), []byte(hex.EncodeToString(hh.Sum(nil))), defaultFilePerms))
+}
+
+// giveMetaSnapshot stores the meta leader's snapshot on the disk of a stopped server, as if that was killed when it had
+// received the snapshot but not applied it. It returns the assignment of the consumer of the stream TEST in there.
+func (c *cluster) giveMetaSnapshot(storeDir, consumer string) *consumerAssignment {
+	c.t.Helper()
+	leader := c.leader()
+	js := leader.getJetStream()
+	snap, _, _, err := js.metaSnapshot()
+	require_NoError(c.t, err)
+	require_NoError(c.t, js.getMetaGroup().InstallSnapshot(snap, false))
+
+	dir := filepath.Join(DEFAULT_SYSTEM_ACCOUNT, defaultStoreDirName, defaultMetaGroupName, snapshotsDir)
+	snaps, err := os.ReadDir(filepath.Join(leader.JetStreamConfig().StoreDir, dir))
+	require_NoError(c.t, err)
+	require_Len(c.t, len(snaps), 1)
+	buf, err := os.ReadFile(filepath.Join(leader.JetStreamConfig().StoreDir, dir, snaps[0].Name()))
+	require_NoError(c.t, err)
+	require_NoError(c.t, os.MkdirAll(filepath.Join(storeDir, dir), defaultDirPerms))
+	require_NoError(c.t, os.WriteFile(filepath.Join(storeDir, dir, snaps[0].Name()), buf, defaultFilePerms))
+
+	streams, err := js.decodeMetaSnapshot(snap)
+	require_NoError(c.t, err)
+	ca := streams[globalAccountName]["TEST"].consumers[consumer]
+	require_NotNil(c.t, ca)
+	return ca
+}
+
+// isConsumerMember returns whether a consumer of the stream TEST is assigned to the server.
+func isConsumerMember(s *Server, consumer string) bool {
+	js := s.getJetStream()
+	js.mu.RLock()
+	defer js.mu.RUnlock()
+	ca := js.consumerAssignment(globalAccountName, "TEST", consumer)
+	return ca != nil && ca.Group.isMember(js.cluster.meta.ID())
+}
+
+func assignedConsumerCreated(t *testing.T, s *Server, consumer string) time.Time {
+	t.Helper()
+	js := s.getJetStream()
+	js.mu.RLock()
+	defer js.mu.RUnlock()
+	ca := js.consumerAssignment(globalAccountName, "TEST", consumer)
+	require_NotNil(t, ca)
+	return ca.Created
+}
+
+// storedConsumerCreated reads the creation time of a consumer of the stream TEST from the server's disk, if it has one.
+func storedConsumerCreated(t *testing.T, s *Server, consumer string) (created time.Time, ok bool) {
+	t.Helper()
+	odir := consumerStoreDir(s.JetStreamConfig().StoreDir, consumer)
+	buf, err := os.ReadFile(filepath.Join(odir, JetStreamMetaFile))
+	if os.IsNotExist(err) {
+		return created, false
+	}
+	require_NoError(t, err)
+	if key, err := os.ReadFile(filepath.Join(odir, JetStreamMetaFileKey)); err == nil {
+		buf, _, err = s.decryptMeta(s.getOpts().JetStreamCipher, key, buf, globalAccountName, "TEST"+tsep+consumer)
+		require_NoError(t, err)
+	}
+	var info FileConsumerInfo
+	require_NoError(t, json.Unmarshal(buf, &info))
+	return info.Created, true
+}
+
+func addStreamWithMsgs(t *testing.T, js nats.JetStreamContext, cfg *nats.StreamConfig, n int) {
+	t.Helper()
+	_, err := js.AddStream(cfg)
+	require_NoError(t, err)
+	for range n {
+		_, err = js.Publish(cfg.Subjects[0], nil)
+		require_NoError(t, err)
+	}
+}
+
+// leavePending lets the consumer of the stream TEST deliver ten messages, and the first two of them again. None is acked.
+func leavePending(t *testing.T, nc *nats.Conn, js nats.JetStreamContext, consumer string) {
+	t.Helper()
+	sub, err := js.PullSubscribe(_EMPTY_, _EMPTY_, nats.Bind("TEST", consumer))
+	require_NoError(t, err)
+	for _, m := range pullMsgs(t, sub, 10)[:2] {
+		_, err = nc.Request(m.Reply, AckNak, 5*time.Second)
+		require_NoError(t, err)
+	}
+	for _, m := range pullMsgs(t, sub, 2) {
+		meta, err := m.Metadata()
+		require_NoError(t, err)
+		require_Equal(t, meta.NumDelivered, 2)
+	}
+	require_NoError(t, sub.Unsubscribe())
 }

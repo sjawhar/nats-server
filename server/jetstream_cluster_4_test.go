@@ -13584,3 +13584,748 @@ func TestJetStreamClusterExpectedPerSubjectBlockLoadError(t *testing.T) {
 		return nil
 	})
 }
+
+// All members are down at once, and none has a consumer store when it starts again.
+func TestJetStreamClusterConsumerStateRestoredFromRaftGroup(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		snapshot  bool // While the consumer runs.
+		kill      bool // Without the snapshot of a clean stop.
+		snapshots int
+	}{
+		{"Snapshot", false, false, 1},
+		{"Log", false, true, 0},
+		{"SnapshotAndLog", true, true, 1},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			c := createJetStreamClusterExplicit(t, "R3S", 3)
+			defer c.shutdown()
+			nc, js := jsClientConnect(t, c.randomServer())
+			defer func() { nc.Close() }()
+
+			addStreamWithMsgs(t, js, &nats.StreamConfig{Name: "TEST", Subjects: []string{"foo"}, Replicas: 3}, 40)
+			_, err := js.AddConsumer("TEST", &nats.ConsumerConfig{Durable: "CONSUMER", AckPolicy: nats.AckExplicitPolicy, AckWait: time.Hour})
+			require_NoError(t, err)
+			_, err = js.AddConsumer("TEST", &nats.ConsumerConfig{Durable: "NEW", AckPolicy: nats.AckExplicitPolicy, DeliverPolicy: nats.DeliverNewPolicy})
+			require_NoError(t, err)
+			c.waitOnConsumerPlace("NEW", 40, 0)
+
+			ackMsgs(t, js, "CONSUMER", 10)
+			if test.snapshot {
+				c.waitOnConsumerPlace("CONSUMER", 10, 0)
+				for _, s := range c.servers {
+					for _, name := range []string{"CONSUMER", "NEW"} {
+						mset, err := s.globalAccount().lookupStream("TEST")
+						require_NoError(t, err)
+						o := mset.lookupConsumer(name)
+						snap, err := o.store.EncodedState()
+						require_NoError(t, err)
+						require_NoError(t, o.raftNode().InstallSnapshot(snap, false))
+					}
+				}
+			}
+			leavePending(t, nc, js, "CONSUMER")
+			for range 5 {
+				_, err = js.Publish("foo", nil)
+				require_NoError(t, err)
+			}
+
+			places, groups := make(map[string]string), make(map[string]string)
+			places["CONSUMER"] = c.waitOnConsumerPlace("CONSUMER", 20, 10)
+			places["NEW"] = c.waitOnConsumerPlace("NEW", 40, 0)
+			for name := range places {
+				mset, err := c.servers[0].globalAccount().lookupStream("TEST")
+				require_NoError(t, err)
+				groups[name] = mset.lookupConsumer(name).raftNode().Group()
+			}
+
+			dirs, killed := make([]string, len(c.servers)), make([]string, len(c.servers))
+			for i, s := range c.servers {
+				dirs[i] = s.JetStreamConfig().StoreDir
+				if test.kill {
+					killed[i] = t.TempDir()
+					require_NoError(t, copyDir(t, killed[i], dirs[i]))
+				}
+			}
+			nc.Close()
+			c.stopAll()
+			for i, sd := range dirs {
+				if test.kill {
+					require_NoError(t, os.RemoveAll(sd))
+					require_NoError(t, copyDir(t, sd, killed[i]))
+				}
+				for name, group := range groups {
+					require_NoError(t, os.RemoveAll(consumerStoreDir(sd, name)))
+					snaps, err := os.ReadDir(filepath.Join(sd, DEFAULT_SYSTEM_ACCOUNT, defaultStoreDirName, group, snapshotsDir))
+					require_True(t, err == nil || os.IsNotExist(err))
+					require_Len(t, len(snaps), test.snapshots)
+				}
+			}
+
+			c.restartAll()
+			nc, js = jsClientConnect(t, c.randomServer())
+			for name, want := range places {
+				for _, s := range c.servers {
+					c.makeConsumerLeader(nc, name, s)
+					place, err := consumerPlace(s, name)
+					require_NoError(t, err)
+					require_Equal(t, place, want)
+				}
+			}
+			requireNextMsg(t, js, "CONSUMER", 21)
+			requireNextMsg(t, js, "NEW", 41)
+		})
+	}
+}
+
+// returnWithOldConsumer stops a member, lets recreate make CONSUMER again without it, and starts it again. If it crashed,
+// it has the meta snapshot with the new consumer, but was killed before it applied that to its old one.
+// It also returns a copy of the old consumer's directory.
+func returnWithOldConsumer(t *testing.T, c *cluster, crash bool, recreate func(js nats.JetStreamContext)) (rs *Server, oldDir string) {
+	t.Helper()
+	rs = c.randomNonLeader()
+	sd := rs.JetStreamConfig().StoreDir
+	rs.Shutdown()
+	rs.WaitForShutdown()
+	old := storedConsumerInfo(t, sd, "CONSUMER")
+	oldDir = t.TempDir()
+	require_NoError(t, copyDir(t, oldDir, consumerStoreDir(sd, "CONSUMER")))
+
+	c.waitOnLeader()
+	c.waitOnStreamLeader(globalAccountName, "TEST")
+	c.waitOnConsumerLeader(globalAccountName, "TEST", "CONSUMER")
+	nc, js := jsClientConnect(t, c.leader())
+	defer nc.Close()
+	recreate(js)
+
+	for _, s := range c.servers {
+		if s != rs && s != c.leader() {
+			snap, _, _, err := s.getJetStream().metaSnapshot()
+			require_NoError(t, err)
+			require_NoError(t, s.getJetStream().getMetaGroup().InstallSnapshot(snap, false))
+		}
+	}
+	to := t.TempDir()
+	if crash {
+		to = sd
+	}
+	require_True(t, c.giveMetaSnapshot(to, "CONSUMER").Created.After(old.Created))
+	require_True(t, storedConsumerInfo(t, sd, "CONSUMER").Created.Equal(old.Created))
+
+	rs = c.restartServer(rs)
+	c.waitOnServerCurrent(rs)
+	return rs, oldDir
+}
+
+func TestJetStreamClusterConsumerRecreatedWhileMemberIsGone(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		crash  bool
+		memory bool
+		start  uint64
+		want   uint64
+	}{
+		{"Crash", true, false, 1, 11},
+		{"CrashOtherStart", true, false, 21, 31},
+		{"CrashOtherStorage", true, true, 1, 11},
+		{"NoCrash", false, false, 1, 11},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			c := createJetStreamClusterExplicit(t, "R3S", 3)
+			defer c.shutdown()
+			nc, js := jsClientConnect(t, c.randomServer())
+			defer func() { nc.Close() }()
+
+			addStreamWithMsgs(t, js, &nats.StreamConfig{Name: "TEST", Subjects: []string{"foo"}, Replicas: 3}, 100)
+			cfg := &nats.ConsumerConfig{Durable: "CONSUMER", AckPolicy: nats.AckExplicitPolicy}
+			_, err := js.AddConsumer("TEST", cfg)
+			require_NoError(t, err)
+			ackMsgs(t, js, "CONSUMER", 80)
+			c.waitOnConsumerPlace("CONSUMER", 80, 0)
+			nc.Close()
+
+			rs, _ := returnWithOldConsumer(t, c, test.crash, func(js nats.JetStreamContext) {
+				require_NoError(t, js.DeleteConsumer("TEST", "CONSUMER"))
+				if test.start > 1 {
+					cfg.DeliverPolicy, cfg.OptStartSeq = nats.DeliverByStartSequencePolicy, test.start
+				}
+				cfg.MemoryStorage = test.memory
+				_, err := js.AddConsumer("TEST", cfg)
+				require_NoError(t, err)
+				ackMsgs(t, js, "CONSUMER", 9)
+				c.waitOnConsumerPlace("CONSUMER", test.want-2, 0)
+			})
+
+			// The returned member replicates the tenth message, so that it can take a snapshot of its own.
+			checkFor(t, 10*time.Second, 100*time.Millisecond, func() error {
+				mset, err := rs.globalAccount().lookupStream("TEST")
+				if err != nil {
+					return err
+				}
+				if o := mset.lookupConsumer("CONSUMER"); o == nil || o.raftNode() == nil || !o.raftNode().Current() {
+					return fmt.Errorf("%s doesn't run the consumer yet", rs)
+				}
+				return nil
+			})
+			nc, js = jsClientConnect(t, c.leader())
+			ackMsgs(t, js, "CONSUMER", 1)
+			// Nobody has anything of the old consumer in the new group.
+			for _, s := range c.servers {
+				checkFor(t, 10*time.Second, 100*time.Millisecond, func() error {
+					inLog, inSnapshot, err := groupDelivered(s, "CONSUMER")
+					if err == nil && (inLog >= test.want || inSnapshot != test.want-1) {
+						err = fmt.Errorf("%s has %d in the group's log and %d in its snapshot as delivered, want %d", s, inLog, inSnapshot, test.want-1)
+					}
+					return err
+				})
+			}
+
+			c.makeConsumerLeader(nc, "CONSUMER", rs)
+			requireNextMsg(t, js, "CONSUMER", test.want)
+			if test.memory {
+				_, err := os.Stat(consumerStoreDir(rs.JetStreamConfig().StoreDir, "CONSUMER"))
+				require_True(t, os.IsNotExist(err))
+			}
+		})
+	}
+}
+
+func TestJetStreamClusterConsumerRecreatedWhileMemberIsGoneOnRetentionStream(t *testing.T) {
+	for _, retention := range []nats.RetentionPolicy{nats.InterestPolicy, nats.WorkQueuePolicy} {
+		t.Run(retention.String(), func(t *testing.T) {
+			c := createJetStreamClusterExplicit(t, "R3S", 3)
+			defer c.shutdown()
+			nc, js := jsClientConnect(t, c.randomServer())
+			defer func() { nc.Close() }()
+
+			publish := func(js nats.JetStreamContext, n int) {
+				t.Helper()
+				for range n {
+					_, err := js.Publish("foo", nil)
+					require_NoError(t, err)
+				}
+			}
+			addStreamWithMsgs(t, js, &nats.StreamConfig{Name: "TEST", Subjects: []string{"foo"}, Retention: retention, Replicas: 3}, 0)
+			cfg := &nats.ConsumerConfig{Durable: "CONSUMER", AckPolicy: nats.AckExplicitPolicy}
+			_, err := js.AddConsumer("TEST", cfg)
+			require_NoError(t, err)
+			publish(js, 20)
+			ackMsgs(t, js, "CONSUMER", 20)
+			c.waitOnConsumerPlace("CONSUMER", 20, 0)
+			nc.Close()
+
+			rs, oldDir := returnWithOldConsumer(t, c, false, func(js nats.JetStreamContext) {
+				require_NoError(t, js.DeleteConsumer("TEST", "CONSUMER"))
+				_, err := js.AddConsumer("TEST", cfg)
+				require_NoError(t, err)
+				publish(js, 10)
+				ackMsgs(t, js, "CONSUMER", 5)
+				c.waitOnConsumerPlace("CONSUMER", 25, 0)
+			})
+			c.waitOnConsumerPlace("CONSUMER", 25, 0)
+			c.waitOnStreamCurrent(rs, globalAccountName, "TEST")
+
+			// The member has the messages that only the new consumer needs, and the old consumer.
+			sd := rs.JetStreamConfig().StoreDir
+			rs.Shutdown()
+			rs.WaitForShutdown()
+			require_NoError(t, os.RemoveAll(consumerStoreDir(sd, "CONSUMER")))
+			require_NoError(t, copyDir(t, consumerStoreDir(sd, "CONSUMER"), oldDir))
+			rs = c.restartServer(rs)
+			c.waitOnServerCurrent(rs)
+
+			c.waitOnConsumerPlace("CONSUMER", 25, 0)
+			checkFor(t, 10*time.Second, 100*time.Millisecond, func() error {
+				for _, s := range c.servers {
+					mset, err := s.globalAccount().lookupStream("TEST")
+					if err != nil {
+						return err
+					}
+					if state := mset.state(); state.Msgs != 5 || state.FirstSeq != 26 || state.LastSeq != 30 {
+						return fmt.Errorf("%s has %d messages from %d to %d, want 26 to 30", s, state.Msgs, state.FirstSeq, state.LastSeq)
+					}
+				}
+				return nil
+			})
+			nc, js = jsClientConnect(t, c.randomServer())
+			c.makeConsumerLeader(nc, "CONSUMER", rs)
+			requireNextMsg(t, js, "CONSUMER", 26)
+		})
+	}
+}
+
+var storedCreatedTimes = []struct {
+	name string
+	kept bool
+	from func(created time.Time) time.Time
+}{
+	{"Equal", true, func(created time.Time) time.Time { return created }},
+	{"Older", false, func(created time.Time) time.Time { return created.Add(-time.Millisecond) }},
+	{"Zero", false, func(created time.Time) time.Time { return time.Time{} }},
+	{"Later", false, func(created time.Time) time.Time { return created.Add(time.Millisecond) }},
+}
+
+// A consumer with another creation time than its assignment can be an earlier one of that name.
+func TestJetStreamClusterConsumerStoredCreatedTime(t *testing.T) {
+	test := func(t *testing.T, replicas int, durable, kept bool, change func(sd string, created time.Time)) {
+		c := createJetStreamClusterExplicit(t, "R3S", 3)
+		defer c.shutdown()
+		nc, js := jsClientConnect(t, c.randomServer())
+		defer func() { nc.Close() }()
+
+		addStreamWithMsgs(t, js, &nats.StreamConfig{Name: "TEST", Subjects: []string{"foo"}, Replicas: 3}, 40)
+		cfg := &nats.ConsumerConfig{Name: "CONSUMER", AckPolicy: nats.AckExplicitPolicy, AckWait: time.Hour, InactiveThreshold: time.Hour, Replicas: replicas}
+		if durable {
+			cfg.Durable = "CONSUMER"
+		}
+		ci, err := js.AddConsumer("TEST", cfg)
+		require_NoError(t, err)
+		ackMsgs(t, js, "CONSUMER", 10)
+		leavePending(t, nc, js, "CONSUMER")
+		place := c.waitOnConsumerPlace("CONSUMER", 20, 10)
+
+		restart := func(change func(sd string, created time.Time)) (members []string) {
+			t.Helper()
+			for _, s := range c.servers {
+				sd := s.JetStreamConfig().StoreDir
+				if _, err := os.Stat(consumerStoreDir(sd, "CONSUMER")); err == nil {
+					members = append(members, sd)
+				}
+			}
+			nc.Close()
+			c.stopAll()
+			for _, sd := range members {
+				require_True(t, storedConsumerInfo(t, sd, "CONSUMER").Created.Equal(ci.Created))
+				change(sd, ci.Created)
+			}
+			c.restartAll()
+			c.waitOnConsumerLeader(globalAccountName, "TEST", "CONSUMER")
+			nc, js = jsClientConnect(t, c.randomServer())
+			return members
+		}
+		members := restart(change)
+		require_Len(t, len(members), replicas)
+
+		next := uint64(21)
+		if kept || replicas > 1 {
+			require_Equal(t, c.waitOnConsumerPlace("CONSUMER", 20, 10), place)
+		} else {
+			requireNextMsg(t, js, "CONSUMER", 1)
+			next = 2
+		}
+		for _, sd := range members {
+			_, err := os.Stat(filepath.Join(sd, globalAccountName, streamsDir, "TEST", "__lost_obs__", "CONSUMER", consumerState))
+			if kept {
+				require_True(t, os.IsNotExist(err))
+			} else {
+				require_NoError(t, err)
+			}
+		}
+		if durable {
+			// The time on disk is the right one now, so another restart changes nothing.
+			restart(func(string, time.Time) {})
+			if next == 21 {
+				require_Equal(t, c.waitOnConsumerPlace("CONSUMER", 20, 10), place)
+			}
+		}
+		requireNextMsg(t, js, "CONSUMER", next)
+	}
+	setCreated := func(from func(created time.Time) time.Time) func(sd string, created time.Time) {
+		return func(sd string, created time.Time) { setStoredConsumerCreated(t, sd, "CONSUMER", from(created)) }
+	}
+	damage := func(file string, change func(sd string, created time.Time)) func(sd string, created time.Time) {
+		return func(sd string, created time.Time) {
+			change(sd, created)
+			require_NoError(t, os.WriteFile(filepath.Join(consumerStoreDir(sd, "CONSUMER"), file), []byte("bad"), defaultFilePerms))
+		}
+	}
+	for _, replicas := range []int{1, 3} {
+		for _, stored := range storedCreatedTimes {
+			t.Run(fmt.Sprintf("R%d-%s", replicas, stored.name), func(t *testing.T) {
+				test(t, replicas, true, stored.kept, setCreated(stored.from))
+			})
+		}
+	}
+	equal, older := setCreated(storedCreatedTimes[0].from), setCreated(storedCreatedTimes[1].from)
+	t.Run("R1-OlderNotDurable", func(t *testing.T) { test(t, 1, false, true, older) })
+	t.Run("R1-EqualBadChecksum", func(t *testing.T) { test(t, 1, true, true, damage(JetStreamMetaFileSum, equal)) })
+	t.Run("R1-OlderBadChecksum", func(t *testing.T) { test(t, 1, true, false, damage(JetStreamMetaFileSum, older)) })
+	t.Run("R1-BadMeta", func(t *testing.T) { test(t, 1, true, false, damage(JetStreamMetaFile, equal)) })
+}
+
+func TestJetStreamClusterConsumerNotRunWhileEarlierOneKeepsItsName(t *testing.T) {
+	c := createJetStreamClusterExplicit(t, "R3S", 3)
+	defer c.shutdown()
+	nc, js := jsClientConnect(t, c.randomServer())
+	defer func() { nc.Close() }()
+
+	addStreamWithMsgs(t, js, &nats.StreamConfig{Name: "TEST", Subjects: []string{"foo"}, Replicas: 3}, 40)
+	ci, err := js.AddConsumer("TEST", &nats.ConsumerConfig{Durable: "CONSUMER", AckPolicy: nats.AckExplicitPolicy, Replicas: 1})
+	require_NoError(t, err)
+	ackMsgs(t, js, "CONSUMER", 10)
+	c.waitOnConsumerPlace("CONSUMER", 10, 0)
+
+	sd := c.serverByName(ci.Cluster.Leader).JetStreamConfig().StoreDir
+	nc.Close()
+	c.stopAll()
+	earlier := ci.Created.Add(-time.Minute)
+	setStoredConsumerCreated(t, sd, "CONSUMER", earlier)
+	// A file in the place of the directory for lost consumers, so the earlier one can't be moved there.
+	lost := filepath.Join(sd, globalAccountName, streamsDir, "TEST", "__lost_obs__")
+	require_NoError(t, os.WriteFile(lost, nil, defaultFilePerms))
+	c.restartAll()
+	c.waitOnStreamLeader(globalAccountName, "TEST")
+
+	health := func() (*consumer, error) {
+		s := c.serverByName(ci.Cluster.Leader)
+		mset, err := s.globalAccount().lookupStream("TEST")
+		require_NoError(t, err)
+		js := s.getJetStream()
+		js.mu.RLock()
+		sa := js.streamAssignment(globalAccountName, "TEST")
+		ca := js.consumerAssignment(globalAccountName, "TEST", "CONSUMER")
+		js.mu.RUnlock()
+		return mset.lookupConsumer("CONSUMER"), js.isConsumerHealthy(mset, sa, "CONSUMER", ca)
+	}
+	checkFor(t, 10*time.Second, 100*time.Millisecond, func() error {
+		o, err := health()
+		if runs := o != nil && o.isLeader(); runs || err == nil || !strings.Contains(err.Error(), "consumer assignment error") {
+			return fmt.Errorf("the consumer runs: %v, its health is %v", runs, err)
+		}
+		return nil
+	})
+	require_True(t, storedConsumerInfo(t, sd, "CONSUMER").Created.Equal(earlier))
+
+	// A client that waits for the consumer gets the error, without our paths. Its answer goes through the system account.
+	s := c.serverByName(ci.Cluster.Leader)
+	snc, err := nats.Connect(c.leader().ClientURL(), nats.UserInfo("admin", "s3cr3t!"))
+	require_NoError(t, err)
+	defer snc.Close()
+	inbox := nats.NewInbox()
+	sub, err := snc.SubscribeSync(inbox)
+	require_NoError(t, err)
+	require_NoError(t, snc.Flush())
+	var ca *consumerAssignment
+	for _, s := range []*Server{c.leader(), s} {
+		js := s.getJetStream()
+		js.mu.Lock()
+		ca = js.consumerAssignment(globalAccountName, "TEST", "CONSUMER")
+		ca.Reply = inbox
+		js.mu.Unlock()
+		ca.clearResponded()
+	}
+	// For so long the meta leader takes an error as the assignment's end.
+	time.Sleep(time.Until(ci.Created.Add(2 * time.Second)))
+	sjs := s.getJetStream()
+	sjs.processClusterCreateConsumer(ca, ca, nil, true)
+	msg, err := sub.NextMsg(5 * time.Second)
+	require_NoError(t, err)
+	var resp JSApiConsumerCreateResponse
+	require_NoError(t, json.Unmarshal(msg.Data, &resp))
+	require_True(t, resp.Error != nil)
+	require_Equal(t, resp.Error.Description, errConsumerStoreFailed.Error())
+
+	// The next time that the assignment is applied tries it again.
+	require_NoError(t, os.Remove(lost))
+	sjs.processClusterCreateConsumer(ca, ca, nil, true)
+	nc, js = jsClientConnect(t, c.randomServer())
+	requireNextMsg(t, js, "CONSUMER", 1)
+	_, err = health()
+	require_NoError(t, err)
+	_, err = os.Stat(filepath.Join(lost, "CONSUMER", consumerState))
+	require_NoError(t, err)
+}
+
+func TestJetStreamClusterConsumerReplacedWhileStreamGetsMsg(t *testing.T) {
+	for _, fails := range []bool{false, true} {
+		t.Run(fmt.Sprintf("Fails=%v", fails), func(t *testing.T) {
+			c := createJetStreamClusterExplicit(t, "R3S", 3)
+			defer c.shutdown()
+			nc, js := jsClientConnect(t, c.randomServer())
+			defer nc.Close()
+
+			addStreamWithMsgs(t, js, &nats.StreamConfig{Name: "TEST", Subjects: []string{"foo"}, Retention: nats.InterestPolicy}, 0)
+			_, err := js.AddConsumer("TEST", &nats.ConsumerConfig{Durable: "CONSUMER", AckPolicy: nats.AckExplicitPolicy})
+			require_NoError(t, err)
+			c.waitOnConsumerLeader(globalAccountName, "TEST", "CONSUMER")
+			s := c.consumerLeader(globalAccountName, "TEST", "CONSUMER")
+			mset, err := s.globalAccount().lookupStream("TEST")
+			require_NoError(t, err)
+			o, sjs := mset.lookupConsumer("CONSUMER"), s.getJetStream()
+			sjs.mu.RLock()
+			ca := sjs.consumerAssignment(globalAccountName, "TEST", "CONSUMER")
+			sjs.mu.RUnlock()
+
+			// As a start leaves an earlier consumer of that name.
+			require_NoError(t, o.setLeader(false, 0))
+			o.mu.Lock()
+			o.ca, o.created = nil, o.created.Add(-time.Minute)
+			o.mu.Unlock()
+			store := o.store.(*consumerFileStore)
+			waitOnStateWritten(t, store)
+			l := &captureWarnLogger{warn: make(chan string, 100)}
+			s.SetLogger(l, false, false)
+
+			publish := func() {
+				t.Helper()
+				requireNoWait(t, "the stream", func() error {
+					_, err := js.Publish("foo", nil)
+					return err
+				})
+			}
+			if fails {
+				// The new consumer can't make its store.
+				fs := mset.store.(*fileStore)
+				setKey := func(prf keyGen) {
+					fs.mu.Lock()
+					defer fs.mu.Unlock()
+					fs.prf = prf
+				}
+				setKey(func([]byte) ([]byte, error) { return nil, errors.New("no key") })
+				sjs.processClusterCreateConsumer(ca, ca, nil, true)
+				setKey(nil)
+				publish()
+				sjs.processClusterCreateConsumer(ca, ca, nil, true)
+			} else {
+				release := holdStateWrite(t, store, func() { go store.SetStarting(0) })
+				defer release()
+				replaced := make(chan struct{})
+				go func() {
+					defer close(replaced)
+					sjs.processClusterCreateConsumer(ca, ca, nil, true)
+				}()
+				time.Sleep(250 * time.Millisecond)
+				publish()
+				release()
+				require_ChanRead(t, replaced, 5*time.Second)
+			}
+			c.waitOnConsumerLeader(globalAccountName, "TEST", "CONSUMER")
+			require_True(t, mset.lookupConsumer("CONSUMER") != o)
+			requireNextMsg(t, js, "CONSUMER", 1)
+
+			lost := filepath.Join(s.JetStreamConfig().StoreDir, globalAccountName, streamsDir, "TEST", "__lost_obs__", "CONSUMER")
+			_, err = os.Stat(filepath.Join(lost, JetStreamMetaFile))
+			require_NoError(t, err)
+			var warnings []string
+			for len(l.warn) > 0 {
+				if w := <-l.warn; strings.Contains(w, "moved its directory") {
+					warnings = append(warnings, w)
+				}
+			}
+			require_Len(t, len(warnings), 1)
+			require_Contains(t, warnings[0], "[TEST]", `Consumer "CONSUMER"`, strconv.Quote(lost))
+		})
+	}
+}
+
+func TestJetStreamClusterConsumerStoredCreatedTimeDuringScaleUp(t *testing.T) {
+	for _, stored := range storedCreatedTimes {
+		t.Run(stored.name, func(t *testing.T) {
+			c := createJetStreamClusterExplicit(t, "R3S", 3)
+			defer c.shutdown()
+			nc, js := jsClientConnect(t, c.randomServer())
+			defer func() { nc.Close() }()
+
+			addStreamWithMsgs(t, js, &nats.StreamConfig{Name: "TEST", Subjects: []string{"foo"}, Replicas: 3}, 40)
+			ml := c.leader()
+			var ci *nats.ConsumerInfo
+			checkFor(t, 20*time.Second, 10*time.Millisecond, func() (err error) {
+				ci, err = js.AddConsumer("TEST", &nats.ConsumerConfig{Durable: "CONSUMER", AckPolicy: nats.AckExplicitPolicy, AckWait: time.Hour, Replicas: 1})
+				if err == nil && ci.Cluster.Leader == ml.Name() {
+					require_NoError(t, js.DeleteConsumer("TEST", "CONSUMER"))
+					err = errors.New("the meta leader has the consumer")
+				}
+				return err
+			})
+			ackMsgs(t, js, "CONSUMER", 10)
+			leavePending(t, nc, js, "CONSUMER")
+			place := c.waitOnConsumerPlace("CONSUMER", 20, 10)
+			nc.Close()
+
+			// The only copy is down while the consumer is assigned to all three.
+			rs := c.serverByName(ci.Cluster.Leader)
+			sd := rs.JetStreamConfig().StoreDir
+			rs.Shutdown()
+			rs.WaitForShutdown()
+			setStoredConsumerCreated(t, sd, "CONSUMER", stored.from(ci.Created))
+			c.waitOnLeader()
+			ml = c.leader()
+			mjs := ml.getJetStream()
+			mjs.mu.RLock()
+			ca := mjs.consumerAssignment(globalAccountName, "TEST", "CONSUMER")
+			peers := copyStrings(mjs.streamAssignment(globalAccountName, "TEST").Group.Peers)
+			nca, cfg := ca.copyGroup(), *ca.Config
+			mjs.mu.RUnlock()
+			cfg.Replicas = 3
+			nca.Config, nca.Reply = &cfg, _EMPTY_
+			nca.Group.Peers = peers
+			nca.Group.Name = groupNameForConsumer(peers, nca.Group.Storage)
+			nca.Group = ca.Group.withDesired(nca.Group)
+			meta := mjs.getMetaGroup()
+			require_NoError(t, meta.Propose(meta.Term(), encodeAddConsumerAssignment(nca)))
+			checkFor(t, 5*time.Second, 50*time.Millisecond, func() error {
+				mjs.mu.RLock()
+				defer mjs.mu.RUnlock()
+				if ca := mjs.consumerAssignment(globalAccountName, "TEST", "CONSUMER"); ca == nil || ca.Group.Desired == nil {
+					return errors.New("the scale up is not assigned yet")
+				}
+				return nil
+			})
+			require_True(t, c.giveMetaSnapshot(sd, "CONSUMER").Group.Desired != nil)
+
+			rs = c.restartServer(rs)
+			c.waitOnServerCurrent(rs)
+			nc, js = jsClientConnect(t, c.randomServer())
+			c.waitOnConsumerLeader(globalAccountName, "TEST", "CONSUMER")
+			next := uint64(21)
+			if stored.kept {
+				require_Equal(t, c.waitOnConsumerPlace("CONSUMER", 20, 10), place)
+			} else {
+				next = 1
+			}
+			ci, err := js.ConsumerInfo("TEST", "CONSUMER")
+			require_NoError(t, err)
+			require_Len(t, len(ci.Cluster.Replicas), 2)
+			requireNextMsg(t, js, "CONSUMER", next)
+		})
+	}
+}
+
+// Whatever happens to a durable, its stored creation time stays that of its assignment. Otherwise a restart would take it
+// for an earlier one of that name.
+func TestJetStreamClusterConsumerStoredCreatedTimeStaysEqual(t *testing.T) {
+	backup := func(t *testing.T, c *cluster, nc *nats.Conn, v2 bool) (StreamConfig, StreamState, []byte) {
+		t.Helper()
+		if v2 {
+			return performStreamBackup(t, nc, "TEST")
+		}
+		mset, err := c.consumerLeader(globalAccountName, "TEST", "CONSUMER").globalAccount().lookupStream("TEST")
+		require_NoError(t, err)
+		snap, err := mset.store.Snapshot(5*time.Second, false, true)
+		require_NoError(t, err)
+		buf, err := io.ReadAll(snap.Reader)
+		require_NoError(t, err)
+		return mset.config(), snap.State, buf
+	}
+	restore := func(v2 bool) func(t *testing.T, c *cluster, nc *nats.Conn, js nats.JetStreamContext) {
+		return func(t *testing.T, c *cluster, nc *nats.Conn, js nats.JetStreamContext) {
+			cfg, state, buf := backup(t, c, nc, v2)
+			require_NoError(t, js.DeleteStream("TEST"))
+			require_True(t, performStreamRestore(t, nc, cfg, state, buf))
+		}
+	}
+	scale := func(replicas int) func(t *testing.T, c *cluster, nc *nats.Conn, js nats.JetStreamContext) {
+		return func(t *testing.T, c *cluster, nc *nats.Conn, js nats.JetStreamContext) {
+			ci, err := js.ConsumerInfo("TEST", "CONSUMER")
+			require_NoError(t, err)
+			ci.Config.Replicas = replicas
+			_, err = js.UpdateConsumer("TEST", &ci.Config)
+			require_NoError(t, err)
+		}
+	}
+	for _, test := range []struct {
+		name             string
+		stream, from, to int  // The replicas of the stream, and of the consumer before and after the change.
+		restore          bool // Encryption converts the store, since a backup is plain.
+		floorOnly        bool // The backup has the ack floor only.
+		change           func(t *testing.T, c *cluster, nc *nats.Conn, js nats.JetStreamContext)
+	}{
+		{"Create", 3, 1, 1, false, false, func(*testing.T, *cluster, *nats.Conn, nats.JetStreamContext) {}},
+		{"Update", 3, 1, 1, false, false, func(t *testing.T, c *cluster, nc *nats.Conn, js nats.JetStreamContext) {
+			ci, err := js.ConsumerInfo("TEST", "CONSUMER")
+			require_NoError(t, err)
+			ci.Config.Description = "updated"
+			_, err = js.UpdateConsumer("TEST", &ci.Config)
+			require_NoError(t, err)
+		}},
+		{"ScaleUp", 3, 1, 3, false, false, scale(3)},
+		{"ScaleDown", 3, 3, 1, false, false, scale(1)},
+		{"Move", 3, 3, 3, false, false, func(t *testing.T, c *cluster, nc *nats.Conn, js nats.JetStreamContext) {
+			peer := c.consumerLeader(globalAccountName, "TEST", "CONSUMER").Name()
+			req := fmt.Appendf(nil, `{"peer":%q}`, peer)
+			resp, err := nc.Request(fmt.Sprintf(JSApiStreamRemovePeerT, "TEST"), req, 5*time.Second)
+			require_NoError(t, err)
+			require_False(t, strings.Contains(string(resp.Data), `"error"`))
+			checkFor(t, 30*time.Second, 200*time.Millisecond, func() error {
+				ci, err := js.ConsumerInfo("TEST", "CONSUMER")
+				if err != nil {
+					return err
+				}
+				if len(ci.Cluster.Replicas) != 2 || ci.Cluster.Leader == peer {
+					return fmt.Errorf("the consumer has not moved yet: %+v", ci.Cluster)
+				}
+				return nil
+			})
+		}},
+		{"Restore", 3, 1, 1, true, true, restore(true)},
+		// With one stream replica the consumer stays on the server that restores it, and doesn't get its store from the assignment.
+		{"RestoreV1", 1, 1, 1, true, false, restore(false)},
+		{"RestoreR3", 3, 3, 3, true, true, restore(true)},
+		{"RestoreV1R3", 3, 3, 3, true, false, restore(false)},
+	} {
+		for _, tmpl := range []struct {
+			name, conf string
+			encrypted  bool
+		}{{"Plain", jsClusterTempl, false}, {"Encrypted", jsClusterEncryptedTempl, true}} {
+			if tmpl.encrypted && !test.restore {
+				continue
+			}
+			t.Run(tmpl.name+"-"+test.name, func(t *testing.T) {
+				c := createJetStreamClusterWithTemplate(t, tmpl.conf, "R4S", 4)
+				defer c.shutdown()
+				nc, js := jsClientConnect(t, c.randomServer())
+				defer func() { nc.Close() }()
+
+				addStreamWithMsgs(t, js, &nats.StreamConfig{Name: "TEST", Subjects: []string{"foo"}, Replicas: test.stream}, 40)
+				_, err := js.AddConsumer("TEST", &nats.ConsumerConfig{Durable: "CONSUMER", AckPolicy: nats.AckExplicitPolicy, AckWait: time.Hour, Replicas: test.from})
+				require_NoError(t, err)
+				ackMsgs(t, js, "CONSUMER", 10)
+				leavePending(t, nc, js, "CONSUMER")
+				place := c.waitOnConsumerPlace("CONSUMER", 20, 10)
+
+				test.change(t, c, nc, js)
+				delivered, pending, next := uint64(20), 10, uint64(21)
+				if test.floorOnly {
+					delivered, pending, next = 10, 0, 11
+					place = c.waitOnConsumerPlace("CONSUMER", delivered, pending)
+				}
+				require_Equal(t, c.waitOnConsumerPlace("CONSUMER", delivered, pending), place)
+				checkFor(t, 10*time.Second, 100*time.Millisecond, func() error {
+					var members int
+					for _, s := range c.servers {
+						if created, ok := storedConsumerCreated(t, s, "CONSUMER"); ok {
+							members++
+							if assigned := assignedConsumerCreated(t, s, "CONSUMER"); !created.Equal(assigned) {
+								return fmt.Errorf("%s has stored %v, but %v is assigned", s, created, assigned)
+							}
+						}
+					}
+					if members != test.to {
+						return fmt.Errorf("%d servers have the consumer, want %d", members, test.to)
+					}
+					return nil
+				})
+
+				// A start sets a consumer with one replica back to the end of the server's copy of the stream.
+				checkFor(t, 20*time.Second, 100*time.Millisecond, func() error {
+					for _, s := range c.servers {
+						if mset, err := s.globalAccount().lookupStream("TEST"); err == nil && mset.state().LastSeq != 40 {
+							return fmt.Errorf("%s has the stream up to %d only", s, mset.state().LastSeq)
+						}
+					}
+					return nil
+				})
+				nc.Close()
+				c.stopAll()
+				c.restartAll()
+				require_Equal(t, c.waitOnConsumerPlace("CONSUMER", delivered, pending), place)
+				nc, js = jsClientConnect(t, c.randomServer())
+				requireNextMsg(t, js, "CONSUMER", next)
+				for _, s := range c.servers {
+					_, err := os.Stat(filepath.Join(s.JetStreamConfig().StoreDir, globalAccountName, streamsDir, "TEST", "__lost_obs__"))
+					require_True(t, os.IsNotExist(err))
+				}
+			})
+		}
+	}
+}
