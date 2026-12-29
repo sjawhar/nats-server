@@ -6799,30 +6799,59 @@ func (o *consumer) hasNoLocalInterest() bool {
 	return !interest
 }
 
-// This is when the underlying stream has been purged.
-// sseq is the new first seq for the stream after purge.
-// Consumer lock should NOT be held but the parent stream
-// lock MUST be held.
-func (o *consumer) purge(sseq uint64, slseq uint64, isWider bool) {
+// This is when the underlying stream has been purged, of one subject if that is set. Then left is the sequence of the
+// first message that is left of that subject, or zero if there is none.
+// Consumer lock should NOT be held but the parent stream lock MUST be held.
+func (o *consumer) purge(subject string, left uint64, state *StreamState) {
 	// Do not update our state unless we know we are the leader.
 	if !o.isLeader() {
 		return
 	}
-	// Signals all have been purged for this consumer.
-	if sseq == 0 && !isWider {
-		sseq = slseq + 1
+	if left == 0 {
+		left = state.LastSeq + 1
 	}
+	p := purgeNote{first: state.FirstSeq, left: left}
+	if o.mu.TryLock() {
+		o.purgeLocked(o.purgedBefore(subject, p))
+		o.mu.Unlock()
+		return
+	}
+	o.notes.mu.Lock()
+	if o.notes.purges == nil {
+		o.notes.purges = make(map[string]purgeNote)
+	}
+	o.notes.purges[subject] = p
+	o.notes.mu.Unlock()
+	o.signalNewMessages()
+}
 
-	var store StreamStore
-	if isWider {
-		o.mu.RLock()
-		if o.mset != nil {
-			store = o.mset.store
+// purgedBefore returns the sequence before which a purge has left nothing for us, or zero if we don't want what it
+// purged. If we have a wider subject space than that, messages after the sequence can be gone too.
+// Lock should be held.
+func (o *consumer) purgedBefore(subject string, p purgeNote) (sseq uint64, isWider bool) {
+	if subject == _EMPTY_ {
+		return p.first, false
+	}
+	if o.isEqualOrSubsetMatch(subject) {
+		if o.isFilterSubsetOf(subject) {
+			return p.left, false
 		}
-		o.mu.RUnlock()
+		return p.first, true
 	}
+	if o.isFilteredMatch(subject) {
+		return p.first, true
+	}
+	return 0, false
+}
 
-	o.mu.Lock()
+// Forgets the messages that a purge has removed, with the result of purgedBefore.
+// Lock should be held.
+func (o *consumer) purgeLocked(sseq uint64, isWider bool) {
+	if sseq == 0 || o.mset == nil {
+		return
+	}
+	store := o.mset.store
+
 	// Do not go backwards
 	if o.sseq < sseq {
 		o.sseq = sseq
@@ -6847,7 +6876,7 @@ func (o *consumer) purge(sseq uint64, slseq uint64, isWider bool) {
 			delete(o.rdc, seq)
 			o.updateAcks(p.Sequence, seq, _EMPTY_, false)
 			// rdq handled below.
-		} else if isWider && store != nil {
+		} else if isWider {
 			// Our filtered subject, which could be all, is wider than the underlying purge.
 			// We need to check if the pending items left are still valid.
 			var smv StoreMsg
@@ -6879,12 +6908,8 @@ func (o *consumer) purge(sseq uint64, slseq uint64, isWider bool) {
 			}
 		}
 	}
-	// Grab some info in case of error below.
-	s, acc, mset, name := o.srv, o.acc, o.mset, o.name
-	o.mu.Unlock()
-
-	if err := o.writeStoreState(); err != nil && s != nil && mset != nil {
-		s.Warnf("Consumer '%s > %s > %s' error on write store state from purge: %v", acc, mset.nameLocked(false), name, err)
+	if err := o.writeStoreStateUnlocked(); err != nil {
+		o.srv.Warnf("Consumer '%s > %s > %s' error on write store state from purge: %v", o.acc, o.stream, o.name, err)
 	}
 }
 
@@ -6946,6 +6971,10 @@ func (o *consumer) stopWithFlags(dflag, sdflag, doSignal, advisory bool) error {
 	if o.closed {
 		o.mu.Unlock()
 		return nil
+	}
+	// The messages of a purge that we have not seen to must not come back as pending.
+	if !dflag {
+		o.processNotedPurgesLocked()
 	}
 	o.closed = true
 
@@ -7222,8 +7251,15 @@ type streamNotes struct {
 	mu      sync.Mutex
 	stored  avl.SequenceSet
 	removed avl.SequenceSet
-	recount bool   // Many messages were removed at once, without their sequences.
-	first   uint64 // The stream's first sequence after that.
+	recount bool                 // Many messages were removed at once, without their sequences.
+	first   uint64               // The stream's first sequence after that.
+	purges  map[string]purgeNote // By subject, the empty one for the whole stream. A later one covers those before.
+}
+
+// purgeNote is what a purge of the stream or of one subject has left.
+type purgeNote struct {
+	first uint64 // The stream's first sequence.
+	left  uint64 // The first sequence that the purged subject can still have.
 }
 
 // Notes a message for whoever holds the lock.
@@ -7239,6 +7275,7 @@ func (o *consumer) noteStreamMsg(seqs *avl.SequenceSet, seq uint64) {
 // Lock should be held.
 func (o *consumer) processStreamNotesLocked() {
 	o.processNotedMsgsLocked(0, 0)
+	o.processNotedPurgesLocked()
 
 	o.notes.mu.Lock()
 	recount, first := o.notes.recount, o.notes.first
@@ -7248,6 +7285,24 @@ func (o *consumer) processStreamNotesLocked() {
 		o.streamNumPending()
 		o.removeRedeliveredBelowLocked(first)
 	}
+}
+
+// Lock should be held.
+func (o *consumer) processNotedPurgesLocked() {
+	o.notes.mu.Lock()
+	purges := o.notes.purges
+	o.notes.purges = nil
+	o.notes.mu.Unlock()
+	if len(purges) == 0 || !o.isLeader() {
+		return
+	}
+	var sseq uint64
+	var isWider bool
+	for subject, p := range purges {
+		seq, wider := o.purgedBefore(subject, p)
+		sseq, isWider = max(sseq, seq), isWider || wider
+	}
+	o.purgeLocked(sseq, isWider)
 }
 
 // Accounts for the messages that the stream has noted one by one.

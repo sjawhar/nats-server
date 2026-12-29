@@ -3235,43 +3235,17 @@ func (mset *stream) purgeLocked(preq *JSApiStreamPurgeRequest, needLock bool) (p
 
 	// Purge consumers.
 	// Check for filtered purge.
+	var subject string
 	if preq != nil && preq.Subject != _EMPTY_ {
-		ss, err := store.FilteredState(fseq, preq.Subject)
+		subject = preq.Subject
+		ss, err := store.FilteredState(fseq, subject)
 		if err != nil {
 			return purged, err
 		}
 		fseq = ss.First
 	}
-
-	// Take a copy of cList to avoid o.purge() potentially taking the stream lock and
-	// violating the lock ordering.
-	mset.clsMu.RLock()
-	cList := slices.Clone(mset.cList)
-	mset.clsMu.RUnlock()
-	for _, o := range cList {
-		start := fseq
-		o.mu.RLock()
-		// we update consumer sequences if:
-		// no subject was specified, we can purge all consumers sequences
-		doPurge := preq == nil ||
-			preq.Subject == _EMPTY_ ||
-			// consumer filter subject is equal to purged subject
-			// or consumer filter subject is subset of purged subject,
-			// but not the other way around.
-			o.isEqualOrSubsetMatch(preq.Subject)
-		// Check if a consumer has a wider subject space than what we purged
-		var isWider bool
-		if !doPurge && preq != nil && o.isFilteredMatch(preq.Subject) {
-			doPurge, isWider = true, true
-			start = state.FirstSeq
-		} else if doPurge && preq != nil && preq.Subject != _EMPTY_ && !o.isFilterSubsetOf(preq.Subject) {
-			isWider = true
-			start = state.FirstSeq
-		}
-		o.mu.RUnlock()
-		if doPurge {
-			o.purge(start, lseq, isWider)
-		}
+	for _, o := range mset.getConsumers() {
+		o.purge(subject, fseq, &state)
 	}
 
 	return purged, nil

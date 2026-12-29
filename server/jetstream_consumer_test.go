@@ -16187,3 +16187,211 @@ func TestJetStreamConsumerFilterUpdateWhileBusy(t *testing.T) {
 	t.Run("Counting", func(t *testing.T) { runWithBusyConsumer(t, 0, nil, test) })
 	t.Run("Searching", func(t *testing.T) { runWithBusyConsumer(t, 1, nil, test) })
 }
+
+// heldStore is a stream's store in which the next count or search with one filter ends only when the test releases it.
+// It has its result by then, so it misses what changes meanwhile. A purge needs each block, so holding one doesn't do
+// here.
+type heldStore struct {
+	StreamStore
+	filter   string
+	count    atomic.Bool   // Holds the next count.
+	search   atomic.Bool   // Holds the next search.
+	held     chan struct{} // Closed when it is held.
+	released chan struct{}
+	release  func()
+}
+
+func holdStore(mset *stream, filter string) *heldStore {
+	s := &heldStore{filter: filter, held: make(chan struct{}), released: make(chan struct{})}
+	s.release = sync.OnceFunc(func() { close(s.released) })
+	mset.mu.Lock()
+	defer mset.mu.Unlock()
+	s.StreamStore, mset.store = mset.store, s
+	return s
+}
+
+func (s *heldStore) hold(next *atomic.Bool, filter string) {
+	if filter == s.filter && next.CompareAndSwap(true, false) {
+		close(s.held)
+		<-s.released
+	}
+}
+
+func (s *heldStore) NumPending(sseq uint64, filter string, lastPerSubject bool) (total, validThrough uint64, err error) {
+	defer s.hold(&s.count, filter)
+	return s.StreamStore.NumPending(sseq, filter, lastPerSubject)
+}
+
+func (s *heldStore) LoadNextMsg(filter string, wc bool, start uint64, smp *StoreMsg) (sm *StoreMsg, skip uint64, err error) {
+	defer s.hold(&s.search, filter)
+	return s.StreamStore.LoadNextMsg(filter, wc, start, smp)
+}
+
+// A purge or a rollup doesn't wait for a consumer that counts or searches, and nothing waits behind it. The consumer
+// ends where one that was free does. It gets each message that is left once, and none that is gone stays pending.
+func TestJetStreamConsumerBusyDoesNotDelayPurge(t *testing.T) {
+	purge := func(req *nats.StreamPurgeRequest) func(js nats.JetStreamContext) error {
+		return func(js nats.JetStreamContext) error { return js.PurgeStream("TEST", req) }
+	}
+	foo := []string{"foo"}
+	for _, test := range []struct {
+		name      string
+		filter    string
+		subjects  []string // What the filter lets through.
+		purge     func(js nats.JetStreamContext) error
+		delivered uint64 // The consumer's delivered stream sequence after the purge.
+		floor     uint64 // The stream sequence of its ack floor then.
+	}{
+		{"Stream", "foo", foo, purge(&nats.StreamPurgeRequest{}), 24, 24},
+		{"Keep", "foo", foo, purge(&nats.StreamPurgeRequest{Keep: 5}), 19, 19},
+		{"Subject", "foo", foo, purge(&nats.StreamPurgeRequest{Subject: "foo"}), 24, 24},
+		{"SubjectKeep", "foo", foo, purge(&nats.StreamPurgeRequest{Subject: "foo", Keep: 2}), 21, 21},
+		{"OtherSubject", "foo", foo, purge(&nats.StreamPurgeRequest{Subject: "bar"}), 4, 0},
+		{"PartOfFilter", "*", []string{"foo", "bar", "live"}, purge(&nats.StreamPurgeRequest{Subject: "foo"}), 3, 1},
+		{"Rollup", "foo", foo, func(js nats.JetStreamContext) error {
+			msg := nats.NewMsg("foo")
+			msg.Header.Set(JSMsgRollup, JSMsgRollupSubject)
+			_, err := js.PublishMsg(msg)
+			return err
+		}, 24, 24},
+	} {
+		run := func(t *testing.T, state string) {
+			searching := state == "Searching"
+			s := RunBasicJetStreamServer(t)
+			defer s.Shutdown()
+			nc, js := jsClientConnect(t, s)
+			defer nc.Close()
+
+			mset, _ := addStreamInBlocks(t, s)
+			cfg := mset.config()
+			cfg.AllowRollup = true
+			require_NoError(t, mset.update(&cfg))
+			store := holdStore(mset, test.filter)
+			b := &busyConsumer{mset: mset, js: js, filters: test.subjects, sseq: 1}
+			before := b.stored(t)
+
+			// Three messages are delivered and not acknowledged.
+			o, err := mset.addConsumer(&ConsumerConfig{Durable: "BUSY", FilterSubject: test.filter, AckPolicy: AckExplicit})
+			require_NoError(t, err)
+			sub, err := js.PullSubscribe(test.filter, "BUSY", nats.Bind("TEST", "BUSY"))
+			require_NoError(t, err)
+			msgs, err := sub.Fetch(3, nats.MaxWait(5*time.Second))
+			require_NoError(t, err)
+			require_Len(t, len(msgs), 3)
+
+			b.other = addWaitingConsumer(t, nc, mset, "OTHER", "foo", "live")
+			inbox := nats.NewInbox()
+			b.sub, err = nc.SubscribeSync(inbox)
+			require_NoError(t, err)
+			pull := func() {
+				t.Helper()
+				require_NoError(t, nc.PublishRequest("$JS.API.CONSUMER.MSG.NEXT.TEST.BUSY", inbox, []byte(`{"batch":100,"expires":60000000000}`)))
+			}
+			defer store.release()
+			if searching {
+				store.search.Store(true)
+				pull()
+				require_ChanRead(t, store.held, 5*time.Second)
+			} else if state == "Counting" {
+				store.count.Store(true)
+				go func() {
+					o.mu.Lock()
+					defer o.mu.Unlock()
+					o.streamNumPending()
+				}()
+				require_ChanRead(t, store.held, 5*time.Second)
+			}
+			requireNoWait(t, "a purge", func() error { return test.purge(js) })
+			requireNoWaitForConsumers(t, mset, js)
+			b.requireSignaled(t)
+			store.release()
+
+			left := b.stored(t)
+			want := slices.DeleteFunc(slices.Clone(left), func(seq uint64) bool { return seq <= before[2] })
+			if !searching {
+				info := o.info()
+				require_Equal(t, info.NumPending, uint64(len(want)))
+				require_Equal(t, info.NumAckPending, len(left)-len(want))
+				require_Equal(t, info.Delivered.Consumer, 3)
+				require_Equal(t, info.Delivered.Stream, test.delivered)
+				require_Equal(t, info.AckFloor.Stream, test.floor)
+				pull()
+			} else if !slices.Contains(want, before[3]) {
+				// The search had found it before the purge.
+				want = append([]uint64{before[3]}, want...)
+			}
+			for i, seq := range want {
+				msg, err := b.sub.NextMsg(5 * time.Second)
+				require_NoError(t, err)
+				sseq, _, _, _, pending := ackReplyInfo(msg.Reply)
+				require_Equal(t, sseq, seq)
+				// What the search has found tells the number from before the purge.
+				if i > 0 || !searching {
+					require_Equal(t, pending, uint64(len(want)-1-i))
+				}
+			}
+			checkFor(t, 5*time.Second, time.Millisecond, func() error {
+				info := o.info()
+				if info.NumPending != 0 || info.NumAckPending != len(left) || info.Delivered.Consumer != uint64(3+len(want)) {
+					return fmt.Errorf("%d messages are pending, want 0; %d wait for their acknowledgement, want %d; %d were delivered, want %d",
+						info.NumPending, info.NumAckPending, len(left), info.Delivered.Consumer, 3+len(want))
+				}
+				return nil
+			})
+		}
+		t.Run(test.name, func(t *testing.T) {
+			for _, state := range []string{"Free", "Counting", "Searching"} {
+				t.Run(state, func(t *testing.T) { run(t, state) })
+			}
+		})
+	}
+}
+
+// If a consumer stops before it has seen to a purge, the messages that are gone are not pending when it starts again.
+func TestJetStreamConsumerStopsAfterPurgeWhileBusy(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		req  *nats.StreamPurgeRequest
+		want int
+	}{
+		{"Stream", &nats.StreamPurgeRequest{}, 0},
+		{"Subject", &nats.StreamPurgeRequest{Subject: "foo", Sequence: 4}, 1},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			s := RunBasicJetStreamServer(t)
+			defer func() { s.Shutdown() }()
+			nc, js := jsClientConnect(t, s)
+			defer nc.Close()
+
+			mset, _ := addStreamInBlocks(t, s)
+			o, err := mset.addConsumer(&ConsumerConfig{Durable: "BUSY", FilterSubject: "foo", AckPolicy: AckExplicit})
+			require_NoError(t, err)
+			sub, err := js.PullSubscribe("foo", "BUSY", nats.Bind("TEST", "BUSY"))
+			require_NoError(t, err)
+			msgs, err := sub.Fetch(3, nats.MaxWait(5*time.Second))
+			require_NoError(t, err)
+			require_Len(t, len(msgs), 3)
+
+			o.mu.Lock()
+			unlock := sync.OnceFunc(o.mu.Unlock)
+			defer unlock()
+			stopped := make(chan error, 1)
+			go func() { stopped <- o.stop() }()
+			// Long enough for the stop to wait for the lock before the delivery loop does.
+			time.Sleep(100 * time.Millisecond)
+			requireNoWait(t, "a purge", func() error { return js.PurgeStream("TEST", test.req) })
+			unlock()
+			require_NoError(t, require_ChanRead(t, stopped, 5*time.Second))
+
+			sd := s.JetStreamConfig().StoreDir
+			nc.Close()
+			s.Shutdown()
+			s = RunJetStreamServerOnPort(-1, sd)
+			mset, err = s.globalAccount().lookupStream("TEST")
+			require_NoError(t, err)
+			o = mset.lookupConsumer("BUSY")
+			require_NotNil(t, o)
+			require_Equal(t, o.info().NumAckPending, test.want)
+		})
+	}
+}
