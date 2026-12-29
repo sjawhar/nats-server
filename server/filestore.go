@@ -8969,11 +8969,14 @@ func (fs *fileStore) selectMsgBlockWithIndex(seq uint64) (int, *msgBlock) {
 // Select the message block where this message should be found.
 // Return nil if not in the set.
 func (fs *fileStore) selectMsgBlockForStart(minTime time.Time) *msgBlock {
+	// A read can hold the lock of a block while that comes from disk. No write should wait for that, so the search
+	// doesn't hold the store's lock.
 	fs.mu.RLock()
-	defer fs.mu.RUnlock()
+	blks := slices.Clone(fs.blks)
+	fs.mu.RUnlock()
 
 	// Binary search for first block where last.ts >= t.
-	i, _ := slices.BinarySearchFunc(fs.blks, minTime.UnixNano(), func(mb *msgBlock, target int64) int {
+	i, _ := slices.BinarySearchFunc(blks, minTime.UnixNano(), func(mb *msgBlock, target int64) int {
 		mb.mu.RLock()
 		last := mb.last.ts
 		mb.mu.RUnlock()
@@ -8989,8 +8992,8 @@ func (fs *fileStore) selectMsgBlockForStart(minTime time.Time) *msgBlock {
 
 	// BinarySearchFunc returns an insertion point if not found.
 	// Either way, i is the index of the first mb where mb.last.ts >= t.
-	if i < len(fs.blks) {
-		return fs.blks[i]
+	if i < len(blks) {
+		return blks[i]
 	}
 	return nil
 }

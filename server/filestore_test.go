@@ -8169,6 +8169,49 @@ func waitForBlockWaiter(t *testing.T, mb *msgBlock) {
 	})
 }
 
+// A lookup by time waits for a block that another read gets from disk. No write waits for the lookup.
+func TestFileStoreGetSeqFromTimeDoesNotBlockWriters(t *testing.T) {
+	fs, err := newFileStore(
+		FileStoreConfig{StoreDir: t.TempDir()},
+		StreamConfig{Name: "zzz", Subjects: []string{"foo"}, Storage: FileStorage})
+	require_NoError(t, err)
+	defer fs.Stop()
+	for range 3 {
+		_, _, err = fs.StoreMsg("foo", nil, nil, 0)
+		require_NoError(t, err)
+		fs.mu.Lock()
+		_, err = fs.newMsgBlockForWrite()
+		fs.mu.Unlock()
+		require_NoError(t, err)
+	}
+	sm, err := fs.LoadMsg(2, nil)
+	require_NoError(t, err)
+
+	// The search by time starts in the middle.
+	mb := fs.blks[2]
+	mb.mu.Lock()
+	release := sync.OnceFunc(mb.mu.Unlock)
+	defer release()
+	found := make(chan uint64, 1)
+	go func() { found <- fs.GetSeqFromTime(time.Unix(0, sm.ts)) }()
+	time.Sleep(100 * time.Millisecond)
+	require_Len(t, len(found), 0)
+
+	stored := make(chan error, 1)
+	go func() {
+		_, _, err := fs.StoreMsg("foo", nil, nil, 0)
+		stored <- err
+	}()
+	select {
+	case err := <-stored:
+		require_NoError(t, err)
+	case <-time.After(2 * time.Second):
+		t.Error("a write waits for the lookup")
+	}
+	release()
+	require_Equal(t, require_ChanRead(t, found, 5*time.Second), 2)
+}
+
 // numPendingStall is a count of the pending messages on "foo.x", the odd sequences of 1 to 200 in blocks of seven. It
 // has counted the blocks up to a held one, and waits for the lock of that one until the test calls release. It holds no
 // lock then, and doesn't take the store's lock again before it has read the held block. The first 16 messages are two

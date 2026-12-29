@@ -25974,6 +25974,283 @@ func TestJetStreamNextMsgReadDoesNotSearchUnderTheLock(t *testing.T) {
 	}
 }
 
+// onlyLeaderAnswersDirectGets makes the other servers of the stream TEST stop answering direct gets, and waits until the
+// server that a client is connected to knows that. Otherwise any of them can get the client's direct gets.
+func onlyLeaderAnswersDirectGets(t *testing.T, c *cluster, connected *Server) {
+	t.Helper()
+	leader := c.streamLeader(globalAccountName, "TEST")
+	for _, s := range c.servers {
+		// A copy answers once it's current.
+		checkFor(t, 10*time.Second, 10*time.Millisecond, func() error {
+			mset, err := s.globalAccount().lookupStream("TEST")
+			if err != nil {
+				return err
+			}
+			mset.mu.Lock()
+			defer mset.mu.Unlock()
+			if mset.directSub == nil {
+				return fmt.Errorf("%s doesn't answer direct gets yet", s.Name())
+			}
+			if s != leader {
+				mset.unsubscribeToDirect()
+			}
+			return nil
+		})
+	}
+	checkFor(t, 10*time.Second, 10*time.Millisecond, func() error {
+		r := connected.globalAccount().sl.Match("$JS.API.DIRECT.GET.TEST")
+		if len(r.qsubs) != 1 || len(r.qsubs[0]) != 1 {
+			return fmt.Errorf("more than one server answers direct gets: %v", r.qsubs)
+		}
+		return nil
+	})
+}
+
+// A get of one message can have to wait until the message's block has come from disk. No write waits for that.
+func TestJetStreamMsgGetDoesNotBlockWriters(t *testing.T) {
+	c := createJetStreamClusterExplicit(t, "R3S", 3)
+	defer c.shutdown()
+	nc, js := jsClientConnect(t, c.randomServer())
+	defer nc.Close()
+	_, err := js.AddStream(&nats.StreamConfig{Name: "TEST", Subjects: []string{"foo"}, Replicas: 3, AllowDirect: true})
+	require_NoError(t, err)
+	// The leader answers its own clients on their connection. A direct get that comes over a route is worked off by the
+	// loop that takes in the stream's writes.
+	leader := c.streamLeader(globalAccountName, "TEST")
+	onlyLeaderAnswersDirectGets(t, c, leader)
+	reader, _ := jsClientConnect(t, leader)
+	defer reader.Close()
+
+	var last uint64
+	publish := func(t *testing.T) []*fileStore {
+		t.Helper()
+		pa, err := js.Publish("foo", nil, nats.AckWait(2*time.Second))
+		if err != nil {
+			t.Fatalf("a write waited for a read of another message: %v", err)
+		}
+		last = pa.Sequence
+		stores := make([]*fileStore, len(c.servers))
+		checkFor(t, 2*time.Second, time.Millisecond, func() error {
+			for i, s := range c.servers {
+				mset, err := s.globalAccount().lookupStream("TEST")
+				if err != nil {
+					return err
+				}
+				if lseq := mset.lastSeq(); lseq != last {
+					return fmt.Errorf("%s has stored up to %d, not %d", s.Name(), lseq, last)
+				}
+				stores[i] = mset.store.(*fileStore)
+			}
+			return nil
+		})
+		return stores
+	}
+	for range 9 {
+		stores := publish(t)
+		if last%3 != 0 {
+			continue
+		}
+		for _, fs := range stores {
+			fs.mu.Lock()
+			_, err := fs.newMsgBlockForWrite()
+			fs.mu.Unlock()
+			require_NoError(t, err)
+		}
+	}
+	stores := publish(t)
+	sm, err := stores[0].LoadMsg(5, nil)
+	require_NoError(t, err)
+
+	for _, api := range nextMsgAPIs {
+		for _, form := range []struct{ name, req string }{
+			{"Sequence", `{"seq":5}`},
+			{"Time", fmt.Sprintf(`{"start_time":%q}`, time.Unix(0, sm.ts).UTC().Format(time.RFC3339Nano))},
+		} {
+			t.Run(api.name+"/"+form.name, func(t *testing.T) {
+				var held []*msgBlock
+				for _, fs := range stores {
+					fs.mu.RLock()
+					mb := fs.blks[1]
+					fs.mu.RUnlock()
+					mb.mu.RLock()
+					held = append(held, mb)
+				}
+				release := sync.OnceFunc(func() {
+					for _, mb := range held {
+						mb.mu.RUnlock()
+					}
+				})
+				defer release()
+
+				inbox := nats.NewInbox()
+				sub, err := reader.SubscribeSync(inbox)
+				require_NoError(t, err)
+				require_NoError(t, reader.PublishRequest(api.subj, inbox, []byte(form.req)))
+				checkFor(t, 5*time.Second, time.Millisecond, func() error {
+					for _, mb := range held {
+						if !mb.mu.TryRLock() {
+							return nil
+						}
+						mb.mu.RUnlock()
+					}
+					return errors.New("the read has not come to the block")
+				})
+				publish(t)
+				release()
+				msg, err := sub.NextMsg(5 * time.Second)
+				require_NoError(t, err)
+				seq, code := nextMsgAnswer(t, msg)
+				require_Equal(t, code, 0)
+				require_Equal(t, seq, 5)
+			})
+		}
+	}
+}
+
+// A get of one message goes on after an error that passes, and gives up on one that stays.
+func TestJetStreamMsgGetTriesAgainAfterFailure(t *testing.T) {
+	for _, api := range nextMsgAPIs {
+		for _, passes := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/Passes=%v", api.name, passes), func(t *testing.T) {
+				s := RunBasicJetStreamServer(t)
+				defer s.Shutdown()
+				nc, _ := jsClientConnect(t, s)
+				defer nc.Close()
+
+				_, blks := addStreamInBlocks(t, s)
+				repair := breakBlock(blks[1])
+				var faults atomic.Int32
+				s.SetLogger(&readFaultLogger{fault: func() {
+					faults.Add(1)
+					if passes {
+						repair()
+					}
+				}}, false, false)
+				msg, err := nc.Request(api.subj, []byte(`{"seq":5}`), 5*time.Second)
+				require_NoError(t, err)
+				seq, code := nextMsgAnswer(t, msg)
+				if passes {
+					require_Equal(t, code, 0)
+					require_Equal(t, seq, 5)
+					require_Equal(t, faults.Load(), 1)
+				} else {
+					require_Equal(t, code, 500)
+					require_Equal(t, faults.Load(), 3)
+				}
+			})
+		}
+	}
+}
+
+// timedStore removes the first message that is looked up by time, before it can be loaded.
+type timedStore struct {
+	StreamStore
+	removed *atomic.Bool
+}
+
+func (s timedStore) GetSeqFromTime(t time.Time) uint64 {
+	seq := s.StreamStore.GetSeqFromTime(t)
+	if s.removed.CompareAndSwap(false, true) {
+		_, _ = s.StreamStore.RemoveMsg(seq)
+	}
+	return seq
+}
+
+// A get of one message doesn't keep others from removing it. If it was loaded before, it's the answer. If not, a get by
+// time gives the next one.
+func TestJetStreamMsgGetOfRemovedMessage(t *testing.T) {
+	for _, api := range nextMsgAPIs {
+		for _, test := range []struct {
+			name, req string
+			store     func(StreamStore) StreamStore
+			seq       uint64
+		}{
+			{"SequenceAfterLoad", `{"seq":5}`, func(s StreamStore) StreamStore { return limitsStore{s} }, 5},
+			{"TimeBeforeLoad", `{"start_time":"2020-01-01T00:00:00Z"}`, func(s StreamStore) StreamStore { return timedStore{s, new(atomic.Bool)} }, 2},
+		} {
+			t.Run(api.name+"/"+test.name, func(t *testing.T) {
+				s := RunBasicJetStreamServer(t)
+				defer s.Shutdown()
+				nc, _ := jsClientConnect(t, s)
+				defer nc.Close()
+
+				mset, _ := addStreamInBlocks(t, s)
+				mset.mu.Lock()
+				mset.store = test.store(mset.store)
+				mset.mu.Unlock()
+				msg, err := nc.Request(api.subj, []byte(test.req), 5*time.Second)
+				require_NoError(t, err)
+				seq, code := nextMsgAnswer(t, msg)
+				require_Equal(t, code, 0)
+				require_Equal(t, seq, test.seq)
+			})
+		}
+	}
+}
+
+// pausedStore stops before its first load until resume is closed, and closes loaded once that is done.
+type pausedStore struct {
+	StreamStore
+	first                   *atomic.Bool
+	loading, resume, loaded chan struct{}
+}
+
+func (s pausedStore) LoadMsg(seq uint64, smp *StoreMsg) (*StoreMsg, error) {
+	if s.first.CompareAndSwap(false, true) {
+		close(s.loading)
+		<-s.resume
+		defer close(s.loaded)
+	}
+	return s.StreamStore.LoadMsg(seq, smp)
+}
+
+// A get of one message that is loaded while an atomic batch is being stored doesn't show a message of that batch which
+// is gone once the batch is stored whole.
+func TestJetStreamMsgGetSeesNoPartOfAnAtomicBatch(t *testing.T) {
+	for _, api := range nextMsgAPIs {
+		t.Run(api.name, func(t *testing.T) {
+			s := RunBasicJetStreamServer(t)
+			defer s.Shutdown()
+			nc, _ := jsClientConnect(t, s)
+			defer nc.Close()
+
+			mset, _ := addStreamInBlocks(t, s)
+			store := pausedStore{mset.store, new(atomic.Bool), make(chan struct{}), make(chan struct{}), make(chan struct{})}
+			resume := sync.OnceFunc(func() { close(store.resume) })
+			defer resume()
+			mset.mu.Lock()
+			mset.store = store
+			mset.mu.Unlock()
+
+			inbox := nats.NewInbox()
+			sub, err := nc.SubscribeSync(inbox)
+			require_NoError(t, err)
+			require_NoError(t, nc.PublishRequest(api.subj, inbox, []byte(`{"seq":25}`)))
+			require_ChanRead(t, store.loading, 5*time.Second)
+
+			// A batch is stored message by message, with the lock held until the last one.
+			if !mset.isolateMu.TryLock() {
+				t.Fatal("the read holds the lock while it loads the message")
+			}
+			unlock := sync.OnceFunc(mset.isolateMu.Unlock)
+			defer unlock()
+			require_NoError(t, mset.processJetStreamMsg("live", _EMPTY_, nil, nil, 0, 0, nil, false, false))
+			resume()
+			require_ChanRead(t, store.loaded, 5*time.Second)
+			// The next message of the batch replaces it.
+			removed, err := mset.store.RemoveMsg(25)
+			require_NoError(t, err)
+			require_True(t, removed)
+			unlock()
+
+			msg, err := sub.NextMsg(5 * time.Second)
+			require_NoError(t, err)
+			_, code := nextMsgAnswer(t, msg)
+			require_Equal(t, code, 404)
+		})
+	}
+}
+
 func TestJetStreamMaxConcurrentIO(t *testing.T) {
 	for _, test := range []struct {
 		Name    string

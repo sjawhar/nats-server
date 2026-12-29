@@ -6428,8 +6428,8 @@ func (mset *stream) getDirectMulti(req *JSApiMsgGetRequest, reply string) {
 
 // isolateRead takes isolateMu for reading and answers the sequence that the request reads from, with its message if
 // that was looked up. It holds the lock on an error too.
-// Every write waits for isolateMu, and a search for the next message of a subject can read many blocks from
-// disk. So such a request searches first, and only then takes the lock and checks what it found.
+// Every write waits for isolateMu, and a message can be in a block that has to come from disk, the next one of a subject
+// only after a search through many of them. So such a request reads first, and only then takes the lock.
 func (mset *stream) isolateRead(req *JSApiMsgGetRequest) (uint64, *StoreMsg, error) {
 	store := mset.store
 	start := func() uint64 {
@@ -6439,6 +6439,9 @@ func (mset *stream) isolateRead(req *JSApiMsgGetRequest) (uint64, *StoreMsg, err
 		return req.Seq
 	}
 	if req.NextFor == _EMPTY_ {
+		if req.Batch == 0 && req.LastFor == _EMPTY_ {
+			return mset.isolateReadOne(start, req.StartTime != nil)
+		}
 		mset.isolateMu.RLock()
 		return start(), nil, nil
 	}
@@ -6476,6 +6479,38 @@ func (mset *stream) isolateRead(req *JSApiMsgGetRequest) (uint64, *StoreMsg, err
 			}
 		}
 		mset.isolateMu.RUnlock()
+	}
+}
+
+// isolateReadOne is isolateRead for the message at the sequence that start gives, which is looked up by time if byTime.
+// The message is the answer if it was stored before the read began, also if it's removed before the lock is taken. It
+// isn't read again under the lock: its block can have left the memory, and every write would wait for the disk.
+func (mset *stream) isolateReadOne(start func() uint64, byTime bool) (uint64, *StoreMsg, error) {
+	const maxTries = 3
+	var (
+		state StreamState
+		smv   StoreMsg
+	)
+	for tries := 1; ; tries++ {
+		// An atomic batch holds the lock until it's stored whole, so each message up to here can be shown.
+		mset.isolateMu.RLock()
+		mset.store.FastState(&state)
+		mset.isolateMu.RUnlock()
+
+		seq := start()
+		sm, err := mset.store.LoadMsg(seq, &smv)
+		// A message that was looked up by time can be removed before it's loaded. There can be a later one then.
+		again := err == nil && seq > state.LastSeq || byTime && isMsgGone(err) && err != ErrStoreEOF
+		failed := err != nil && err != ErrStoreClosed && !isMsgGone(err)
+		if (again || failed) && tries < maxTries {
+			continue
+		}
+		mset.isolateMu.RLock()
+		if again {
+			// Writes no longer change what start gives, so the caller loads that message under the lock.
+			return start(), nil, nil
+		}
+		return seq, sm, err
 	}
 }
 
