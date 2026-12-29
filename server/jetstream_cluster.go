@@ -1209,7 +1209,7 @@ func (js *jetStream) isConsumerHealthy(mset *stream, sa *streamAssignment, consu
 		mset.mu.RLock()
 		accName, streamName := mset.acc.GetName(), mset.cfg.Name
 		mset.mu.RUnlock()
-		s.Warnf("Detected consumer cluster node skew '%s > %s > %s'", accName, streamName, consumer)
+		s.Warnf("Detected consumer cluster node skew '%s > %s > %q'", accName, streamName, clientLogText(consumer))
 		return errors.New("cluster node skew detected")
 
 	case nrgWerr != nil:
@@ -2191,13 +2191,13 @@ func (js *jetStream) checkForOrphans() {
 			mset.mu.RUnlock()
 		}
 		if o.isDurable() {
-			s.Warnf("Detected orphaned durable consumer '%s > %s > %s', will cleanup", accName, stream, consumer)
+			s.Warnf("Detected orphaned durable consumer '%s > %s > %q', will cleanup", accName, stream, clientLogText(consumer))
 		} else {
 			s.Debugf("Detected orphaned consumer '%s > %s > %s', will cleanup", accName, stream, consumer)
 		}
 
 		if err := o.delete(); err != nil {
-			s.Warnf("Deleting consumer encountered an error: %v", err)
+			s.Warnf("Deleting consumer encountered an error: %q", clientLogText(err.Error()))
 		}
 	}
 }
@@ -2259,7 +2259,7 @@ func (js *jetStream) monitorCluster(n RaftNode, qch, stopped chan struct{}) {
 	// Utility to check health.
 	checkHealth := func() {
 		if hs := s.healthz(nil); hs.Error != _EMPTY_ {
-			s.Warnf("%v", hs.Error)
+			s.Warnf("%q", clientLogText(hs.Error))
 		}
 	}
 
@@ -4744,7 +4744,7 @@ func (js *jetStream) monitorStream(mset *stream, sa *streamAssignment, sendSnaps
 					aq.recycle(&ces)
 					return false
 				}
-				s.Errorf("Error applying stream entries to '%s > %s': %v", accName, sa.Config.Name, err)
+				s.Errorf("Error applying stream entries to '%s > %s': %q", accName, sa.Config.Name, clientLogText(err.Error()))
 				if isClusterResetErr(err) {
 					if mset.isMirror() && mset.IsLeader() {
 						mset.retryMirrorConsumer()
@@ -5035,7 +5035,7 @@ func (js *jetStream) monitorStream(mset *stream, sa *streamAssignment, sendSnaps
 					mset.delete()
 				}
 				js.mu.Lock()
-				s.Warnf("Stream restore failed for '%s > %s': %v", sa.Client.serviceAccount(), sa.Config.Name, err)
+				s.Warnf("Stream restore failed for '%s > %s': %q", sa.Client.serviceAccount(), sa.Config.Name, clientLogText(err.Error()))
 				sa.err = err
 				if n != nil {
 					n.Delete()
@@ -6783,7 +6783,7 @@ func (js *jetStream) processStreamAssignment(sa *streamAssignment) {
 	// If unsupported, we can't register any further.
 	if sa.unsupported != nil {
 		sa.unsupported.setupInfoSub(s, sa)
-		s.Warnf("Detected unsupported stream '%s > %s': %s", accName, stream, sa.unsupported.reason)
+		s.Warnf("Detected unsupported stream '%s > %s': %q", accName, stream, clientLogText(sa.unsupported.reason))
 		js.mu.Unlock()
 
 		// Need to stop the stream, we can't keep running with an old config.
@@ -6922,7 +6922,7 @@ func (js *jetStream) processUpdateStreamAssignment(sa *streamAssignment) {
 	// If unsupported, we can't register any further.
 	if sa.unsupported != nil {
 		sa.unsupported.setupInfoSub(s, sa)
-		s.Warnf("Detected unsupported stream '%s > %s': %s", accName, stream, sa.unsupported.reason)
+		s.Warnf("Detected unsupported stream '%s > %s': %q", accName, stream, clientLogText(sa.unsupported.reason))
 		js.mu.Unlock()
 
 		// Need to stop the stream, we can't keep running with an old config.
@@ -7102,7 +7102,7 @@ func (js *jetStream) processClusterUpdateStream(acc *Account, osa, sa *streamAss
 
 	if err != nil {
 		js.mu.Lock()
-		s.Warnf("Stream update failed for '%s > %s': %v", sa.Client.serviceAccount(), sa.Config.Name, err)
+		s.Warnf("Stream update failed for '%s > %s': %q", sa.Client.serviceAccount(), sa.Config.Name, clientLogText(err.Error()))
 		sa.err = err
 		js.mu.Unlock()
 		apiErr := NewJSStreamGeneralError(err, Unless(err))
@@ -7280,7 +7280,7 @@ func (js *jetStream) processClusterCreateStream(acc *Account, sa *streamAssignme
 						s.Debugf("Could not update stream, JetStream shutting down")
 						return
 					}
-					s.Warnf("JetStream cluster error updating stream %q for account %q: %v", sa.Config.Name, acc.Name, err)
+					s.Warnf("JetStream cluster error updating stream %q for account %q: %q", sa.Config.Name, acc.Name, clientLogText(err.Error()))
 					js.mu.Lock()
 					sa.err = err
 					// Detach the node from the assignment; we stop (not delete) it below,
@@ -7314,7 +7314,7 @@ func (js *jetStream) processClusterCreateStream(acc *Account, sa *streamAssignme
 			return
 		}
 
-		s.Warnf("Stream create failed for '%s > %s': %v", sa.Client.serviceAccount(), sa.Config.Name, err)
+		s.Warnf("Stream create failed for '%s > %s': %q", sa.Client.serviceAccount(), sa.Config.Name, clientLogText(err.Error()))
 		if IsNatsErr(err, JSStreamStoreFailedF) {
 			err = errStreamStoreFailed
 		}
@@ -7399,7 +7399,7 @@ func (js *jetStream) processClusterCreateStream(acc *Account, sa *streamAssignme
 							mset.delete()
 						}
 						js.mu.Lock()
-						s.Warnf("Stream restore failed for '%s > %s': %v", sa.Client.serviceAccount(), sa.Config.Name, err)
+						s.Warnf("Stream restore failed for '%s > %s': %q", sa.Client.serviceAccount(), sa.Config.Name, clientLogText(err.Error()))
 						sa.err = err
 						result := &streamAssignmentResult{
 							Account: sa.Client.serviceAccount(),
@@ -7688,7 +7688,7 @@ func (js *jetStream) processConsumerAssignment(ca *consumerAssignment) {
 	// If unsupported, we can't register any further.
 	if ca.unsupported != nil {
 		ca.unsupported.setupInfoSub(s, ca)
-		s.Warnf("Detected unsupported consumer '%s > %s > %s': %s", accName, stream, ca.Name, ca.unsupported.reason)
+		s.Warnf("Detected unsupported consumer '%s > %s > %q': %q", accName, stream, clientLogText(ca.Name), clientLogText(ca.unsupported.reason))
 
 		// Mark stream as unsupported as well
 		if sa.unsupported == nil {
@@ -7877,7 +7877,7 @@ func (js *jetStream) processClusterCreateConsumer(oca, ca *consumerAssignment, s
 	if err != nil {
 		if !js.isMetaRecovering() {
 			js.mu.Lock()
-			s.Warnf("Consumer create failed, could not locate stream '%s > %s > %s'", ca.Client.serviceAccount(), ca.Stream, ca.Name)
+			s.Warnf("Consumer create failed, could not locate stream '%s > %s > %q'", ca.Client.serviceAccount(), ca.Stream, clientLogText(ca.Name))
 			ca.err = NewJSStreamNotFoundError()
 			result := &consumerAssignmentResult{
 				Account:  ca.Client.serviceAccount(),
@@ -7901,8 +7901,8 @@ func (js *jetStream) processClusterCreateConsumer(oca, ca *consumerAssignment, s
 	wasLeader := o != nil && o.IsLeader()
 
 	if o != nil && oca != nil && oca.Group.Name != ca.Group.Name {
-		s.Warnf("JetStream cluster detected consumer remapping for '%s > %s' from %q to %q",
-			acc, ca.Name, oca.Group.Name, ca.Group.Name)
+		s.Warnf("JetStream cluster detected consumer remapping for '%s > %q' from %q to %q",
+			acc, clientLogText(ca.Name), oca.Group.Name, ca.Group.Name)
 		o.deleteNode(!oca.Group.isR1Switch(ca.Group))
 		alreadyRunning = false
 		// Make sure to clear from original, and from the new assignment that copied it.
@@ -7955,7 +7955,7 @@ func (js *jetStream) processClusterCreateConsumer(oca, ca *consumerAssignment, s
 					result.Response.Error = NewJSConsumerNameExistError()
 					s.sendInternalMsgLocked(consumerAssignmentSubj, _EMPTY_, nil, result)
 				}
-				s.Warnf("Consumer create failed during update for '%s > %s > %s': %v", ca.Client.serviceAccount(), ca.Stream, ca.Name, err)
+				s.Warnf("Consumer create failed during update for '%s > %s > %q': %q", ca.Client.serviceAccount(), ca.Stream, clientLogText(ca.Name), clientLogText(err.Error()))
 				js.mu.RUnlock()
 				return
 			}
@@ -8021,7 +8021,7 @@ func (js *jetStream) processClusterCreateConsumer(oca, ca *consumerAssignment, s
 			return
 		}
 
-		s.Warnf("Consumer create failed for '%s > %s > %s': %v", ca.Client.serviceAccount(), ca.Stream, ca.Name, err)
+		s.Warnf("Consumer create failed for '%s > %s > %q': %q", ca.Client.serviceAccount(), ca.Stream, clientLogText(ca.Name), clientLogText(err.Error()))
 		if IsNatsErr(err, JSConsumerStoreFailedErrF) {
 			err = errConsumerStoreFailed
 		}
@@ -8450,7 +8450,7 @@ func (o *consumer) setWriteErrLocked(err error) {
 	if err == ErrStoreClosed {
 		return
 	}
-	o.srv.Errorf("JetStream consumer '%s > %s > %s' critical write error: %v", o.acc.Name, o.stream, o.name, err)
+	o.srv.Errorf("JetStream consumer '%s > %s > %q' critical write error: %v", o.acc.Name, o.stream, clientLogText(o.name), err)
 	o.werr = err
 	assert.Unreachable("Consumer encountered write error", map[string]any{
 		"account":  o.acc.Name,
@@ -8515,7 +8515,7 @@ func (js *jetStream) monitorConsumer(o *consumer, ca *consumerAssignment) {
 	defer o.clearMonitorRunning()
 
 	if n == nil || meta == nil {
-		s.Warnf("No RAFT group for '%s > %s > %s'", o.acc.Name, ca.Stream, ca.Name)
+		s.Warnf("No RAFT group for '%s > %s > %q'", o.acc.Name, ca.Stream, clientLogText(ca.Name))
 		return
 	}
 
@@ -8575,7 +8575,7 @@ func (js *jetStream) monitorConsumer(o *consumer, ca *consumerAssignment) {
 				}
 				failedSnapshots = 0
 			} else if err != errNoSnapAvailable && err != errNodeClosed && err != errCatchupsRunning {
-				s.RateLimitWarnf("Failed to install snapshot for '%s > %s > %s' [%s]: %v", o.acc.Name, ca.Stream, ca.Name, n.Group(), err)
+				s.RateLimitWarnf("Failed to install snapshot for '%s > %s > %q' [%s]: %q", o.acc.Name, ca.Stream, clientLogText(ca.Name), n.Group(), clientLogText(err.Error()))
 				// If this is the first failure, reduce the interval of the snapshot timer.
 				// This ensures we're not waiting too long for snapshotting to eventually become forced.
 				if failedSnapshots == 0 {
@@ -8584,7 +8584,7 @@ func (js *jetStream) monitorConsumer(o *consumer, ca *consumerAssignment) {
 				failedSnapshots++
 			}
 		} else {
-			s.RateLimitWarnf("Failed to install snapshot for '%s > %s > %s' [%s]: %v", o.acc.Name, ca.Stream, ca.Name, n.Group(), err)
+			s.RateLimitWarnf("Failed to install snapshot for '%s > %s > %q' [%s]: %q", o.acc.Name, ca.Stream, clientLogText(ca.Name), n.Group(), clientLogText(err.Error()))
 		}
 	}
 
@@ -8667,7 +8667,7 @@ func (js *jetStream) monitorConsumer(o *consumer, ca *consumerAssignment) {
 					doSnapshot(false)
 				}
 			} else if err != errConsumerClosed {
-				s.Errorf("Error applying consumer entries to '%s > %s': %v", ca.Client.serviceAccount(), ca.Name, err)
+				s.Errorf("Error applying consumer entries to '%s > %q': %v", ca.Client.serviceAccount(), clientLogText(ca.Name), err)
 				// Encountered an unexpected error, can't continue.
 				o.setWriteErr(err)
 				ce.ReturnToPool()
@@ -9246,8 +9246,8 @@ func (js *jetStream) applyConsumerEntries(o *consumer, ce *CommittedEntry) error
 			if err != nil {
 				if mset, node := o.streamAndNode(); mset != nil && node != nil {
 					s := js.srv
-					s.Errorf("JetStream cluster could not decode consumer snapshot for '%s > %s > %s' [%s]",
-						mset.account(), mset.name(), o, node.Group())
+					s.Errorf("JetStream cluster could not decode consumer snapshot for '%s > %s > %q' [%s]",
+						mset.account(), mset.name(), clientLogText(o.String()), node.Group())
 				}
 				return err
 			}
@@ -9257,7 +9257,7 @@ func (js *jetStream) applyConsumerEntries(o *consumer, ce *CommittedEntry) error
 				s, acc, mset, name := o.srv, o.acc, o.mset, o.name
 				o.mu.RUnlock()
 				if s != nil && mset != nil {
-					s.Warnf("Consumer '%s > %s > %s' error on store update from snapshot entry: %v", acc, mset.name(), name, err)
+					s.Warnf("Consumer '%s > %s > %q' error on store update from snapshot entry: %v", acc, mset.name(), clientLogText(name), err)
 				}
 			}
 			// Check our interest state if applicable.
@@ -9315,8 +9315,8 @@ func (js *jetStream) applyConsumerMsgOp(o *consumer, buf []byte) error {
 func (js *jetStream) applyConsumerMsgOpLocked(o *consumer, buf []byte) (afterUnlock func(), err error) {
 	logDecodeErr := func(update string) {
 		if o.mset != nil && o.node != nil {
-			js.srv.Errorf("JetStream cluster could not decode consumer %s update for '%s > %s > %s' [%s]",
-				update, o.acc.Name, o.stream, o.name, o.node.Group())
+			js.srv.Errorf("JetStream cluster could not decode consumer %s update for '%s > %s > %q' [%s]",
+				update, o.acc.Name, o.stream, clientLogText(o.name), o.node.Group())
 		}
 	}
 
@@ -9444,7 +9444,7 @@ func (js *jetStream) applyConsumerMsgOpLocked(o *consumer, buf []byte) (afterUnl
 			}
 		}
 		if resetErr != nil && respond == nil {
-			o.srv.Warnf("Consumer '%s > %s > %s' reset failed: %v", o.acc.Name, o.stream, o.name, resetErr)
+			o.srv.Warnf("Consumer '%s > %s > %q' reset failed: %q", o.acc.Name, o.stream, clientLogText(o.name), clientLogText(resetErr.Error()))
 		}
 		if checkInterest == nil && respond == nil {
 			return nil, nil
@@ -9636,7 +9636,7 @@ func (js *jetStream) processConsumerLeaderChangeWithAssignment(o *consumer, ca *
 		isReplicated, durable := o.isClustered(), o.isDurable()
 		o.mu.RUnlock()
 		if isReplicated || durable {
-			s.Noticef("JetStream cluster new consumer leader for '%s > %s > %s'", ca.Client.serviceAccount(), streamName, consumerName)
+			s.Noticef("JetStream cluster new consumer leader for '%s > %s > %q'", ca.Client.serviceAccount(), streamName, clientLogText(consumerName))
 		}
 		s.sendConsumerLeaderElectAdvisory(o)
 	} else {
@@ -9731,7 +9731,7 @@ func (s *Server) sendConsumerLostQuorumAdvisory(o *consumer) {
 		return
 	}
 
-	s.Warnf("JetStream cluster consumer '%s > %s > %s' has NO quorum, stalled.", acc.GetName(), stream, consumer)
+	s.Warnf("JetStream cluster consumer '%s > %s > %q' has NO quorum, stalled.", acc.GetName(), stream, clientLogText(consumer))
 
 	subj := JSAdvisoryConsumerQuorumLostPre + "." + stream + "." + consumer
 	adv := &JSConsumerQuorumLostAdvisory{
@@ -9886,7 +9886,7 @@ func (js *jetStream) processStreamAssignmentResults(sub *subscription, c *client
 			} else if result.Restore != nil {
 				apiErr = result.Restore.Error
 			}
-			s.Warnf("Stream assignment for '%s > %s' rejected by assigned member: %v", sa.Client.serviceAccount(), sa.Config.Name, apiErr)
+			s.Warnf("Stream assignment for '%s > %s' rejected by assigned member: %q", sa.Client.serviceAccount(), sa.Config.Name, clientLogText(fmt.Sprint(apiErr)))
 			sa.err = NewJSClusterNotAssignedError()
 			if err := cc.meta.Propose(cc.term, encodeDeleteStreamAssignment(sa)); err != nil {
 				return
@@ -9926,7 +9926,7 @@ func (js *jetStream) processConsumerAssignmentResults(sub *subscription, c *clie
 			// Make sure this is recent response.
 			if result.Response.Error != nil && result.Response.Error != NewJSConsumerNameExistError() && time.Since(ca.Created) < 2*time.Second {
 				// Do not list in consumer names/lists.
-				s.Warnf("Consumer assignment for '%s > %s > %s' rejected by assigned member: %v", ca.Client.serviceAccount(), ca.Stream, ca.Name, result.Response.Error)
+				s.Warnf("Consumer assignment for '%s > %s > %q' rejected by assigned member: %q", ca.Client.serviceAccount(), ca.Stream, clientLogText(ca.Name), clientLogText(result.Response.Error.Error()))
 				ca.err = NewJSClusterNotAssignedError()
 			}
 		}
@@ -10319,7 +10319,7 @@ func (js *jetStream) requestConsumerAssignment(sa *streamAssignment, o *consumer
 	cfg := o.config()
 	cfgJSON, err := json.Marshal(&cfg)
 	if err != nil {
-		s.Warnf("Could not encode config for consumer '%s > %s > %s': %v", accName, streamName, name, err)
+		s.Warnf("Could not encode config for consumer '%s > %s > %q': %v", accName, streamName, clientLogText(name), err)
 		return
 	}
 	create := &consumerAssignmentCreate{
@@ -10355,7 +10355,7 @@ func (js *jetStream) requestConsumerAssignment(sa *streamAssignment, o *consumer
 			if done {
 				return
 			}
-			s.Warnf("Consumer assignment for '%s > %s > %s' has not been assigned, retrying", accName, streamName, name)
+			s.Warnf("Consumer assignment for '%s > %s > %q' has not been assigned, retrying", accName, streamName, clientLogText(name))
 			s.sendConsumerAssignmentCreate(create)
 		}
 	})
@@ -10425,8 +10425,8 @@ func (js *jetStream) processConsumerAssignmentCreate(_ *subscription, _ *client,
 
 	rg, err := cc.createGroupForConsumer(ca.Config, sa)
 	if err != nil {
-		s.Warnf("Could not create group for consumer '%s > %s > %s': %v",
-			create.Account, create.Stream, create.Consumer, err)
+		s.Warnf("Could not create group for consumer '%s > %s > %q': %v",
+			create.Account, create.Stream, clientLogText(create.Consumer), err)
 		return
 	}
 	// Pick a preferred leader.
@@ -13224,8 +13224,8 @@ func (s *Server) jsClusteredConsumerRequest(ci *ClientInfo, acc *Account, subjec
 		// Check the peers the consumer is counted on, which can be the stream's desired peers if it's scaling up or moving.
 		if peer, exceeded := cc.exceedsMaxHAAssets(consumerHAPeers(sa, &consumerAssignment{Config: cfg, Group: rg}), 1); exceeded {
 			s.Warnf("%s (HA Asset Count: %d) exceeds max ha asset limit"+
-				" for consumer %s placement on stream %s",
-				s.serverNameForNode(peer), cc.peerAssets[peer].ha, oname, stream)
+				" for consumer %q placement on stream %s",
+				s.serverNameForNode(peer), cc.peerAssets[peer].ha, clientLogText(oname), stream)
 			resp.Error = NewJSInsufficientResourcesError()
 			s.sendAPIErrResponse(ci, acc, subject, reply, string(msg), s.jsonResponse(&resp))
 			return
@@ -13306,8 +13306,8 @@ func (s *Server) jsClusteredConsumerRequest(ci *ClientInfo, acc *Account, subjec
 			}
 			if peer, exceeded := cc.exceedsMaxHAAssets(haPeers, 1); exceeded {
 				s.Warnf("%s (HA Asset Count: %d) exceeds max ha asset limit"+
-					" for consumer %s scale up on stream %s",
-					s.serverNameForNode(peer), cc.peerAssets[peer].ha, oname, stream)
+					" for consumer %q scale up on stream %s",
+					s.serverNameForNode(peer), cc.peerAssets[peer].ha, clientLogText(oname), stream)
 				resp.Error = NewJSInsufficientResourcesError()
 				s.sendAPIErrResponse(ci, acc, subject, reply, string(msg), s.jsonResponse(&resp))
 				return

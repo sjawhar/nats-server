@@ -1232,7 +1232,7 @@ func (mset *stream) addConsumerWithAssignmentAndMode(config *ConsumerConfig, ona
 					s.Warnf("Consumer %q > %q has a filter subject that overlaps "+
 						"with other consumers, which is not allowed for a stream "+
 						"with WorkQueue policy, it should be administratively deleted",
-						cfg.Name, cName)
+						cfg.Name, clientLogText(cName))
 				} else {
 					// We have a partition but it is not unique amongst the others.
 					mset.mu.Unlock()
@@ -1394,8 +1394,8 @@ func (mset *stream) addConsumerWithAssignmentAndMode(config *ConsumerConfig, ona
 		// to ensure new messages aren't skipped.
 		// Only performed for non-replicated consumers for now.
 		if replicas == 1 && lseq < sseq && isRecovering {
-			s.Warnf("JetStream consumer '%s > %s > %s' delivered sequence %d past last stream sequence of %d",
-				o.acc.Name, o.stream, o.name, sseq, lseq)
+			s.Warnf("JetStream consumer '%s > %s > %q' delivered sequence %d past last stream sequence of %d",
+				o.acc.Name, o.stream, clientLogText(o.name), sseq, lseq)
 
 			o.mu.Lock()
 			o.reconcileStateWithStream(lseq)
@@ -1416,7 +1416,7 @@ func (mset *stream) addConsumerWithAssignmentAndMode(config *ConsumerConfig, ona
 			err := o.store.ForceUpdate(state)
 			o.mu.Unlock()
 			if err != nil {
-				s.Errorf("JetStream consumer '%s > %s > %s' errored while updating state: %v", o.acc.Name, o.stream, o.name, err)
+				s.Errorf("JetStream consumer '%s > %s > %q' errored while updating state: %q", o.acc.Name, o.stream, clientLogText(o.name), clientLogText(err.Error()))
 				mset.mu.Unlock()
 				// Release the temporary consumer we built; it was never registered.
 				_ = o.stop()
@@ -1807,8 +1807,8 @@ func (o *consumer) setLeader(isLeader bool, term uint64) error {
 		if needsSelect {
 			o.mu.Lock()
 			if err := o.selectStartingSeqNo(); err != nil {
-				o.srv.Errorf("JetStream consumer '%s > %s > %s' select starting seq failed: %v",
-					o.acc.Name, o.stream, o.name, err)
+				o.srv.Errorf("JetStream consumer '%s > %s > %q' select starting seq failed: %q",
+					o.acc.Name, o.stream, clientLogText(o.name), clientLogText(err.Error()))
 				o.leader.Store(false)
 				node := o.node
 				o.mu.Unlock()
@@ -2411,7 +2411,7 @@ func (o *consumer) deleteNotActive() {
 				match := ca.sameIdentity(nca)
 				js.mu.RUnlock()
 				if match {
-					s.Warnf("Consumer assignment for '%s > %s > %s' not cleaned up, retrying", acc, stream, name)
+					s.Warnf("Consumer assignment for '%s > %s > %q' not cleaned up, retrying", acc, stream, clientLogText(name))
 					s.sendConsumerAssignmentDelete(acc, stream, name, ca.Created)
 					if interval < cnaMax {
 						interval *= 2
@@ -3031,7 +3031,7 @@ VALID:
 	recalcPending, err := o.resetLocalStartingSeq(seq)
 	if err != nil {
 		if reply == _EMPTY_ {
-			o.srv.Warnf("Consumer '%s > %s > %s' reset failed: %v", o.acc.Name, o.stream, o.name, err)
+			o.srv.Warnf("Consumer '%s > %s > %q' reset failed: %q", o.acc.Name, o.stream, clientLogText(o.name), clientLogText(err.Error()))
 		}
 		return 0, false, err
 	}
@@ -3418,7 +3418,7 @@ func (o *consumer) processNak(sseq, dseq, dc uint64, nak []byte) {
 			}
 			if err != nil {
 				// Treat this as normal NAK.
-				o.srv.Warnf("JetStream consumer '%s > %s > %s' bad NAK delay value: %q", o.acc.Name, o.stream, o.name, arg)
+				o.srv.Warnf("JetStream consumer '%s > %s > %q' bad NAK delay value: %q", o.acc.Name, o.stream, clientLogText(o.name), clientLogText(string(arg)))
 			} else {
 				// We have a parsed duration that the user wants us to wait before retrying.
 				// Make sure we are not on the rdq.
@@ -3542,7 +3542,7 @@ func (o *consumer) checkRedelivered() {
 	if shouldUpdateState {
 		if err := o.writeStoreStateUnlocked(); err != nil && o.srv != nil && o.mset != nil && !o.closed {
 			s, acc, mset, name := o.srv, o.acc, o.mset, o.name
-			s.Warnf("Consumer '%s > %s > %s' error on write store state from check redelivered: %v", acc, mset.getCfgName(), name, err)
+			s.Warnf("Consumer '%s > %s > %q' error on write store state from check redelivered: %v", acc, mset.getCfgName(), clientLogText(name), err)
 		}
 	}
 }
@@ -3904,8 +3904,8 @@ func (o *consumer) processAckMsgLocked(sseq, dseq, dc uint64, reply string, doSa
 		var ss StreamState
 		mset.store.FastState(&ss)
 		if sseq > ss.LastSeq {
-			o.srv.Warnf("JetStream consumer '%s > %s > %s' ACK sequence %d past last stream sequence of %d",
-				o.acc.Name, o.stream, o.name, sseq, ss.LastSeq)
+			o.srv.Warnf("JetStream consumer '%s > %s > %q' ACK sequence %d past last stream sequence of %d",
+				o.acc.Name, o.stream, clientLogText(o.name), sseq, ss.LastSeq)
 			// FIXME(dlc) - For 2.11 onwards should we return an error here to the caller?
 		}
 		// Even though another leader must have delivered a message with this sequence, we must not adjust
@@ -5653,11 +5653,11 @@ func (o *consumer) loopAndGatherMsgs(qch chan struct{}) {
 				goto waitForMsgs
 			} else {
 				if pmsg != nil {
-					s.Errorf("Received an error looking up message with sequence %d for consumer '%s > %s > %s': %v",
-						pmsg.seq, o.mset.acc, stream, o.cfg.Name, err)
+					s.Errorf("Received an error looking up message with sequence %d for consumer '%s > %s > %q': %q",
+						pmsg.seq, o.mset.acc, stream, clientLogText(o.cfg.Name), clientLogText(fmt.Sprint(err)))
 				} else {
-					s.Errorf("Received an error looking up message for consumer '%s > %s > %s': %v",
-						o.mset.acc, stream, o.cfg.Name, err)
+					s.Errorf("Received an error looking up message for consumer '%s > %s > %q': %q",
+						o.mset.acc, stream, clientLogText(o.cfg.Name), clientLogText(fmt.Sprint(err)))
 				}
 				goto waitForMsgs
 			}
@@ -6421,7 +6421,7 @@ func (o *consumer) checkPending() {
 	if shouldUpdateState {
 		if err := o.writeStoreStateUnlocked(); err != nil && o.srv != nil && o.mset != nil && !o.closed {
 			s, acc, mset, name := o.srv, o.acc, o.mset, o.name
-			s.Warnf("Consumer '%s > %s > %s' error on write store state from check pending: %v", acc, mset.getCfgName(), name, err)
+			s.Warnf("Consumer '%s > %s > %q' error on write store state from check pending: %v", acc, mset.getCfgName(), clientLogText(name), err)
 		}
 	}
 }
@@ -6909,7 +6909,7 @@ func (o *consumer) purgeLocked(sseq uint64, isWider bool) {
 		}
 	}
 	if err := o.writeStoreStateUnlocked(); err != nil {
-		o.srv.Warnf("Consumer '%s > %s > %s' error on write store state from purge: %v", o.acc, o.stream, o.name, err)
+		o.srv.Warnf("Consumer '%s > %s > %q' error on write store state from purge: %v", o.acc, o.stream, clientLogText(o.name), err)
 	}
 }
 

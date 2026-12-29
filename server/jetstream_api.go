@@ -1395,7 +1395,7 @@ func (s *Server) unmarshalRequest(c *client, acc *Account, subject string, msg [
 				err = fmt.Errorf("%w at offset %d", err, syntaxErr.Offset)
 			}
 
-			c.RateLimitWarnf("Invalid JetStream request '%s > %s': %s", acc, subject, err)
+			c.RateLimitWarnf("Invalid JetStream request '%s > %s': %q", acc, subject, clientLogText(err.Error()))
 
 			if js := s.getJetStream(); js != nil && js.config.Strict {
 				return err
@@ -4867,11 +4867,11 @@ func (s *Server) jsStreamSnapshotRequest(sub *subscription, c *client, _ *Accoun
 		})
 
 		if err != nil {
-			s.Warnf("Snapshot for stream '%s > %s' failed after %v: %s",
+			s.Warnf("Snapshot for stream '%s > %s' failed after %v: %q",
 				mset.jsa.account.Name,
 				mset.name(),
 				end.Sub(start),
-				err,
+				clientLogText(err.Error()),
 			)
 		} else {
 			s.Noticef("Completed snapshot of %s for stream '%s > %s' in %v",
@@ -5303,7 +5303,7 @@ func (s *Server) jsConsumerCreateRequest(sub *subscription, c *client, a *Accoun
 	if err != nil {
 		if IsNatsErr(err, JSConsumerStoreFailedErrF) {
 			cname := req.Config.Durable // Will be empty if ephemeral.
-			s.Warnf("Consumer create failed for '%s > %s > %s': %v", acc, req.Stream, cname, err)
+			s.Warnf("Consumer create failed for '%s > %s > %q': %q", acc, req.Stream, clientLogText(cname), clientLogText(err.Error()))
 			err = errConsumerStoreFailed
 		}
 		resp.Error = NewJSConsumerCreateError(err, Unless(err))

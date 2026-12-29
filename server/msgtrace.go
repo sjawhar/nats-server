@@ -409,7 +409,7 @@ func (c *client) initMsgTrace(hdr []byte, ingressError error) (bool, *msgTrace) 
 	// First, disable tracing if the message contains the old MsgTraceOriginAccount header.
 	if v := getHdrVal(MsgTraceOriginAccount); v != _EMPTY_ {
 		c.Errorf("Message tracing disabled because of header %q with value=%q",
-			MsgTraceOriginAccount, v)
+			MsgTraceOriginAccount, clientLogText(v))
 		// Skip this if we are invoked with ingressError, or if we are going to skip
 		// message processing anyway (if `traceOnly` is true).
 		if ingressError == nil && !traceOnly {
@@ -469,7 +469,7 @@ func (c *client) initMsgTrace(hdr []byte, ingressError error) (bool, *msgTrace) 
 	}
 	// Check the destination to see if this is a valid publish subject.
 	if !IsValidPublishSubject(dest) {
-		c.Errorf("Destination %q is not valid, won't be able to trace events", dest)
+		c.Errorf("Destination %q is not valid, won't be able to trace events", clientLogText(dest))
 		// Return `traceOnly` to cause the caller to skip message processing if
 		// this was supposed to be a trace only message.
 		return traceOnly, nil

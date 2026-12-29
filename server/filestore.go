@@ -2019,6 +2019,10 @@ func (mb *msgBlock) rebuildStateFromBufLocked(buf []byte, allowTruncate bool) (*
 	return nil, tombstones, nil
 }
 
+func (fs *fileStore) logFormat(format string) string {
+	return fmt.Sprintf("Filestore [%s] %s", strings.ReplaceAll(fs.cfg.Name, "%", "%%"), format)
+}
+
 // For doing warn logging.
 // Lock should be held.
 func (fs *fileStore) warn(format string, args ...any) {
@@ -2026,7 +2030,7 @@ func (fs *fileStore) warn(format string, args ...any) {
 	if fs.srv == nil {
 		return
 	}
-	fs.srv.Warnf(fmt.Sprintf("Filestore [%s] %s", fs.cfg.Name, format), args...)
+	fs.srv.Warnf(fs.logFormat(format), args...)
 }
 
 // For doing rate-limited warn logging.
@@ -2036,7 +2040,7 @@ func (fs *fileStore) rateLimitWarn(format string, args ...any) {
 	if fs.srv == nil {
 		return
 	}
-	fs.srv.RateLimitWarnf(fmt.Sprintf("Filestore [%s] %s", fs.cfg.Name, format), args...)
+	fs.srv.RateLimitWarnf(fs.logFormat(format), args...)
 }
 
 // For doing error logging.
@@ -2046,7 +2050,7 @@ func (fs *fileStore) error(format string, args ...any) {
 	if fs.srv == nil {
 		return
 	}
-	fs.srv.Errorf(fmt.Sprintf("Filestore [%s] %s", fs.cfg.Name, format), args...)
+	fs.srv.Errorf(fs.logFormat(format), args...)
 }
 
 // For doing debug logging.
@@ -2056,7 +2060,7 @@ func (fs *fileStore) debug(format string, args ...any) {
 	if fs.srv == nil {
 		return
 	}
-	fs.srv.Debugf(fmt.Sprintf("Filestore [%s] %s", fs.cfg.Name, format), args...)
+	fs.srv.Debugf(fs.logFormat(format), args...)
 }
 
 // Track local state but ignore timestamps here.
@@ -5949,7 +5953,7 @@ func (fs *fileStore) storeRawMsg(subj string, hdr, msg []byte, seq uint64, ts, t
 		// If nothing was removed, the per-subject state doesn't match what's stored.
 		if psmc >= prev {
 			// Stop here, retrying would never make progress.
-			fs.rateLimitWarn("Could not enforce max messages per subject for %q, subject count unchanged after removing seq %d", subj, pseq)
+			fs.rateLimitWarn("Could not enforce max messages per subject for %q, subject count unchanged after removing seq %d", clientLogText(subj), pseq)
 			break
 		}
 	}

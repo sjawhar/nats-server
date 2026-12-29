@@ -295,6 +295,7 @@ type client struct {
 	pubKey     string
 	nc         net.Conn
 	ncs        atomic.Value
+	ncsConn    string
 	ncsAcc     atomic.Value
 	ncsUser    atomic.Value
 	out        outbound
@@ -2335,7 +2336,7 @@ func (c *client) processErr(errStr string) {
 	close := true
 	switch c.kind {
 	case CLIENT:
-		c.Errorf("Client Error %s", errStr)
+		c.Errorf("Client Error %q", errStr)
 	case ROUTER:
 		c.Errorf("Route Error %s", errStr)
 	case GATEWAY:
@@ -2538,6 +2539,8 @@ func (c *client) processConnect(arg []byte) error {
 		acc := c.acc
 		if c.getRawAuthUser() != _EMPTY_ {
 			c.ncsUser.Store(c.getAuthUserLabel())
+		} else {
+			c.ncsUser.Store(_EMPTY_)
 		}
 		c.mu.Unlock()
 		if acc != nil {
@@ -2547,7 +2550,10 @@ func (c *client) processConnect(arg []byte) error {
 		}
 
 		// Enable logging connection details and auth info for this client.
-		if c.kind == CLIENT && firstConnect && c.srv != nil {
+		if c.kind == CLIENT && c.srv != nil {
+			if c.ncsConn == _EMPTY_ {
+				c.ncsConn = c.String()
+			}
 			var ncs string
 			if c.opts.Version != _EMPTY_ {
 				ncs = fmt.Sprintf("v%s", c.opts.Version)
@@ -2566,19 +2572,22 @@ func (c *client) processConnect(arg []byte) error {
 					ncs = fmt.Sprintf("%s:%s", ncs, c.opts.Name)
 				}
 			}
+			ncs = clientLogText(ncs)
 			var acs string
 			accl := c.ncsAcc.Load()
 			authUser := c.ncsUser.Load()
-			if accl != nil && authUser != nil {
+			if accl != nil && authUser != _EMPTY_ {
 				acs = fmt.Sprintf("%s/%s", accl, authUser)
 			}
 			switch {
 			case ncs != _EMPTY_ && acs != _EMPTY_:
-				c.ncs.Store(fmt.Sprintf("%s - %q - %q", c, ncs, acs))
+				c.ncs.Store(fmt.Sprintf("%s - %q - %q", c.ncsConn, ncs, acs))
 			case ncs != _EMPTY_:
-				c.ncs.Store(fmt.Sprintf("%s - %q", c, ncs))
+				c.ncs.Store(fmt.Sprintf("%s - %q", c.ncsConn, ncs))
 			case acs != _EMPTY_:
-				c.ncs.Store(fmt.Sprintf("%s - %q", c, acs))
+				c.ncs.Store(fmt.Sprintf("%s - %q", c.ncsConn, acs))
+			default:
+				c.ncs.Store(c.ncsConn)
 			}
 		}
 	}
@@ -2642,6 +2651,15 @@ func (c *client) accountAuthExpired() {
 	c.closeConnection(AuthenticationExpired)
 }
 
+const maxClientLogText = 1024
+
+func clientLogText(s string) string {
+	if len(s) <= maxClientLogText {
+		return s
+	}
+	return fmt.Sprintf("%s... (%d bytes)", s[:maxClientLogText], len(s))
+}
+
 func (c *client) authViolation() {
 	authErr := c.getAuthError()
 	if authErr == nil {
@@ -2653,7 +2671,7 @@ func (c *client) authViolation() {
 	if s = c.srv; s != nil {
 		defer s.sendAuthErrorEvent(c, reason.String())
 		if c.getRawAuthUser() != _EMPTY_ {
-			c.Errorf("%v - %s", ErrAuthentication, c.getAuthUser())
+			c.Errorf("%v - %s", ErrAuthentication, c.authUserText(clientLogText))
 		} else {
 			c.Errorf(ErrAuthentication.Error())
 		}
@@ -7211,11 +7229,15 @@ func (c *client) getRawAuthUser() string {
 // getAuthUser returns the auth user for the client.
 // Lock should be held.
 func (c *client) getAuthUser() string {
+	return c.authUserText(func(name string) string { return name })
+}
+
+func (c *client) authUserText(text func(string) string) string {
 	switch {
 	case c.opts.Nkey != _EMPTY_:
-		return fmt.Sprintf("Nkey %q", c.opts.Nkey)
+		return fmt.Sprintf("Nkey %q", text(c.opts.Nkey))
 	case c.opts.Username != _EMPTY_:
-		return fmt.Sprintf("User %q", c.opts.Username)
+		return fmt.Sprintf("User %q", text(c.opts.Username))
 	case c.opts.JWT != _EMPTY_:
 		return fmt.Sprintf("JWT User %q", c.pubKey)
 	case c.opts.Token != _EMPTY_:

@@ -4962,7 +4962,6 @@ func TestConnectionStringWithLogConnectionInfo(t *testing.T) {
 		return
 	}
 	firstStr := firstConnStr.(string)
-	firstLen := len(firstStr)
 	require_Equal(t, firstStr, `pipe - cid:1 - "v1.0.0:go:test-client"`)
 
 	// Process connect multiple times.
@@ -4990,12 +4989,8 @@ func TestConnectionStringWithLogConnectionInfo(t *testing.T) {
 	finalConnStr = c.ncs.Load()
 	require_NotNil(t, finalConnStr)
 
-	// Check that it remains the same size after a different connect.
 	finalStr = finalConnStr.(string)
-	finalLen := len(finalStr)
-	if finalLen > firstLen {
-		t.Fatalf("Connection string grew from %d to %d characters", firstLen, finalLen)
-	}
+	require_Equal(t, finalStr, `pipe - cid:1 - "v1.0.0:go:test-client:new"`)
 }
 
 func TestLogConnectionAuthInfo(t *testing.T) {

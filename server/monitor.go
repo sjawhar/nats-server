@@ -3670,7 +3670,7 @@ func (s *Server) HandleHealthz(w http.ResponseWriter, r *http.Request) {
 
 	code := hs.StatusCode
 	if hs.Error != _EMPTY_ {
-		s.Warnf("Healthcheck failed: %q", hs.Error)
+		s.Warnf("Healthcheck failed: %q", clientLogText(hs.Error))
 	} else if len(hs.Errors) != 0 {
 		s.Warnf("Healthcheck failed: %d errors", len(hs.Errors))
 	}

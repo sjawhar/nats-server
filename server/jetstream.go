@@ -1332,7 +1332,7 @@ func (a *Account) EnableJetStream(limits map[string]JetStreamAccountLimits, tq c
 			metasum := filepath.Join(odir, ofi.Name(), JetStreamMetaFileSum)
 			key := sha256.Sum256([]byte(mset.name() + "/" + ofi.Name()))
 			if err := recoverStagedMeta(s.diskIOSemaphore(), filepath.Join(odir, ofi.Name()), key[:], js.config.SyncAlways); err != nil {
-				s.Warnf("    Error recovering consumer metafile %q: %v", metafile, err)
+				s.Warnf("    Error recovering consumer metafile %q: %q", metafile, clientLogText(err.Error()))
 				continue
 			}
 			if _, err := os.Stat(metafile); os.IsNotExist(err) {
@@ -1341,7 +1341,7 @@ func (a *Account) EnableJetStream(limits map[string]JetStreamAccountLimits, tq c
 			}
 			buf, err := os.ReadFile(metafile)
 			if err != nil {
-				s.Warnf("    Error reading consumer metafile %q: %v", metafile, err)
+				s.Warnf("    Error reading consumer metafile %q: %q", metafile, clientLogText(err.Error()))
 				continue
 			}
 			if _, err := os.Stat(metasum); os.IsNotExist(err) {
@@ -1349,7 +1349,7 @@ func (a *Account) EnableJetStream(limits map[string]JetStreamAccountLimits, tq c
 				continue
 			}
 			if match, err := metaFilesMatch(metafile, metasum, key[:]); err != nil {
-				s.Warnf("    Error checking consumer metafile checksum %q: %v", metasum, err)
+				s.Warnf("    Error checking consumer metafile checksum %q: %q", metasum, clientLogText(err.Error()))
 				continue
 			} else if !match {
 				s.Warnf("    Consumer metafile %q: checksums do not match", metafile)
@@ -1383,10 +1383,10 @@ func (a *Account) EnableJetStream(limits map[string]JetStreamAccountLimits, tq c
 					} else {
 						offlineReason = fmt.Sprintf("unsupported - required API level: %s, current API level: %d", apiLevel, JSApiLevel)
 					}
-					s.Warnf("  Detected unsupported consumer '%s > %s > %s': %s", a.Name, mset.name(), cfg.Name, offlineReason)
+					s.Warnf("  Detected unsupported consumer '%s > %s > %q': %q", a.Name, mset.name(), clientLogText(cfg.Name), clientLogText(offlineReason))
 				} else {
 					offlineReason = fmt.Sprintf("decoding error: %v", strictErr)
-					s.Warnf("  Error unmarshalling consumer metafile %q: %v", metafile, strictErr)
+					s.Warnf("  Error unmarshalling consumer metafile %q: %q", metafile, clientLogText(strictErr.Error()))
 				}
 				singleServerMode := !s.JetStreamIsClustered() && s.standAloneMode()
 				if singleServerMode {
@@ -1435,13 +1435,13 @@ func (a *Account) EnableJetStream(limits map[string]JetStreamAccountLimits, tq c
 			}
 			obs, err := mset.addConsumerWithAssignment(&cfg.ConsumerConfig, _EMPTY_, nil, true, ActionCreateOrUpdate, false)
 			if err != nil {
-				s.Warnf("    Error adding consumer '%s > %s > %s': %v", a.Name, mset.name(), cfg.Name, err)
+				s.Warnf("    Error adding consumer '%s > %s > %q': %q", a.Name, mset.name(), clientLogText(cfg.Name), clientLogText(err.Error()))
 				// The deliver subject will never be valid, so remove the consumer.
 				// Otherwise recreating it would reuse this config.
 				if IsNatsErr(err, JSConsumerInvalidDeliverSubject) {
-					s.Warnf("    Removing consumer '%s > %s > %s' with reserved deliver subject %q", a.Name, mset.name(), cfg.Name, cfg.DeliverSubject)
+					s.Warnf("    Removing consumer '%s > %s > %q' with reserved deliver subject %q", a.Name, mset.name(), clientLogText(cfg.Name), clientLogText(cfg.DeliverSubject))
 					if err := os.RemoveAll(filepath.Join(odir, ofi.Name())); err != nil {
-						s.Warnf("    Error removing consumer '%s > %s > %s': %v", a.Name, mset.name(), cfg.Name, err)
+						s.Warnf("    Error removing consumer '%s > %s > %q': %q", a.Name, mset.name(), clientLogText(cfg.Name), clientLogText(err.Error()))
 					}
 				}
 				continue
@@ -1532,10 +1532,10 @@ func (a *Account) EnableJetStream(limits map[string]JetStreamAccountLimits, tq c
 				} else {
 					offlineReason = fmt.Sprintf("unsupported - required API level: %s, current API level: %d", apiLevel, JSApiLevel)
 				}
-				s.Warnf("  Detected unsupported stream '%s > %s': %s", a.Name, cfg.StreamConfig.Name, offlineReason)
+				s.Warnf("  Detected unsupported stream '%s > %s': %q", a.Name, cfg.StreamConfig.Name, clientLogText(offlineReason))
 			} else {
 				offlineReason = fmt.Sprintf("decoding error: %v", strictErr)
-				s.Warnf("  Error unmarshalling stream metafile %q: %v", metafile, strictErr)
+				s.Warnf("  Error unmarshalling stream metafile %q: %q", metafile, clientLogText(strictErr.Error()))
 			}
 			singleServerMode := !s.JetStreamIsClustered() && s.standAloneMode()
 			if singleServerMode {
@@ -1576,9 +1576,9 @@ func (a *Account) EnableJetStream(limits map[string]JetStreamAccountLimits, tq c
 		var hadSubjErr bool
 		for i, subj := range cfg.StreamConfig.Subjects {
 			if !IsValidSubject(subj) {
-				s.Warnf("  Detected bad subject %q while adding stream %q, will attempt to repair", subj, cfg.Name)
+				s.Warnf("  Detected bad subject %q while adding stream %q, will attempt to repair", clientLogText(subj), cfg.Name)
 				if nsubj := strings.TrimSpace(subj); IsValidSubject(nsubj) {
-					s.Warnf("  Bad subject %q repaired to %q", subj, nsubj)
+					s.Warnf("  Bad subject %q repaired to %q", clientLogText(subj), clientLogText(nsubj))
 					cfg.StreamConfig.Subjects[i] = nsubj
 				} else {
 					s.Warnf("  Error recreating stream %q: %v", cfg.Name, "invalid subject")
@@ -1614,7 +1614,7 @@ func (a *Account) EnableJetStream(limits map[string]JetStreamAccountLimits, tq c
 		// Add in the stream.
 		mset, err := a.recoverStream(&cfg.StreamConfig)
 		if err != nil {
-			s.Warnf("  Error recreating stream %q: %v", cfg.Name, err)
+			s.Warnf("  Error recreating stream %q: %q", cfg.Name, clientLogText(err.Error()))
 			// If we removed a keyfile from above make sure to put it back.
 			if convertingCiphers {
 				err := os.WriteFile(keyFile, keyBuf, defaultFilePerms)

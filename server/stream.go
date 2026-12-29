@@ -3141,7 +3141,7 @@ func (mset *stream) tryDeleteSourcingConsumer(kind string, source *StreamSource,
 	go func() {
 		warn := func(err error) {
 			if log {
-				s.Warnf("Cleanup of %s consumer '%s > %s' failed for stream '%s > %s': %v", kind, sourceName, consumerName, accName, streamName, err)
+				s.Warnf("Cleanup of %s consumer %q > '%s' failed for stream '%s > %s': %q", kind, clientLogText(sourceName), consumerName, accName, streamName, clientLogText(err.Error()))
 			}
 		}
 
@@ -3677,8 +3677,8 @@ func (mset *stream) processInboundMirrorMsg(m *inMsg) bool {
 			mset.mu.RLock()
 			accName, sname := mset.acc.Name, mset.cfg.Name
 			mset.mu.RUnlock()
-			s.RateLimitWarnf("Error processing inbound mirror message for '%s' > '%s': %v",
-				accName, sname, err)
+			s.RateLimitWarnf("Error processing inbound mirror message for '%s' > '%s': %q",
+				accName, sname, clientLogText(err.Error()))
 		} else {
 			// We may have missed messages, restart.
 			lseq := mset.lastSeq()
@@ -3965,7 +3965,7 @@ func (mset *stream) setupMirrorConsumer() error {
 
 			var ccr JSApiConsumerCreateResponse
 			if err := json.Unmarshal(msg, &ccr); err != nil {
-				c.Warnf("JetStream bad mirror consumer create response: %q", msg)
+				c.Warnf("JetStream bad mirror consumer create response: %q", clientLogText(string(msg)))
 				mset.setMirrorErr(ApiErrors[JSInvalidJSONErr])
 				return
 			}
@@ -4126,7 +4126,7 @@ func (mset *stream) setupMirrorConsumer() error {
 				if cerr == nil {
 					cerr = NewJSMirrorConsumerSetupFailedError(errors.New("invalid consumer create response"))
 				}
-				mset.srv.Warnf("JetStream error response for create mirror consumer: %+v", cerr)
+				mset.srv.Warnf("JetStream error response for create mirror consumer: %q", clientLogText(cerr.Error()))
 				mirror.err = cerr
 				// Let's retry as soon as possible, but we are gated by sourceConsumerRetryThreshold
 				retry = true
@@ -4481,7 +4481,7 @@ func (mset *stream) trySetupSourceConsumer(iname string, seq uint64, startTime t
 			hdr, msg := c.msgParts(rmsg)
 			var ccr JSApiConsumerCreateResponse
 			if err := json.Unmarshal(msg, &ccr); err != nil {
-				c.Warnf("JetStream bad source consumer create response: %q", msg)
+				c.Warnf("JetStream bad source consumer create response: %q", clientLogText(string(msg)))
 				return
 			}
 			var ident string
@@ -4668,7 +4668,7 @@ func (mset *stream) trySetupSourceConsumer(iname string, seq uint64, startTime t
 					if cerr == nil {
 						cerr = NewJSSourceConsumerSetupFailedError(errors.New("invalid consumer create response"))
 					}
-					mset.srv.Warnf("JetStream error response for stream %s create source consumer %s: %+v", mset.cfg.Name, si.name, cerr)
+					mset.srv.Warnf("JetStream error response for stream %s create source consumer %q: %q", mset.cfg.Name, clientLogText(si.name), clientLogText(cerr.Error()))
 					si.err = cerr
 					// Let's retry as soon as possible, but we are gated by sourceConsumerRetryThreshold
 					retry = true
@@ -4706,7 +4706,7 @@ func (mset *stream) trySetupSourceConsumer(iname string, seq uint64, startTime t
 				recreated := si.rc || (streamIdentity != _EMPTY_ && si.ident != _EMPTY_ && si.ident != streamIdentity)
 				if recreated {
 					mset.srv.Warnf("JetStream source stream %q for stream '%s > %s' was recreated, resetting source state",
-						si.name, mset.acc.Name, mset.cfg.Name)
+						clientLogText(si.name), mset.acc.Name, mset.cfg.Name)
 					si.sseq = 0
 				}
 				si.ident, si.rc = streamIdentity, false
@@ -4914,8 +4914,8 @@ func (mset *stream) processStalledFlowControl(si *sourceInfo, fcReply string) {
 		if si == mset.mirror {
 			kind = "mirror"
 		}
-		mset.srv.Warnf("JetStream stream '%s > %s' %s '%s' is stalled on flow control, replies are not reaching the consumer",
-			mset.acc.Name, mset.cfg.Name, kind, si.name)
+		mset.srv.Warnf("JetStream stream '%s > %s' %s %q is stalled on flow control, replies are not reaching the consumer",
+			mset.acc.Name, mset.cfg.Name, kind, clientLogText(si.name))
 	}
 	mset.outq.sendMsg(fcReply, nil)
 }
@@ -5069,8 +5069,8 @@ func (mset *stream) processInboundSourceMsg(si *sourceInfo, m *inMsg) bool {
 
 			// Log some warning for errors.
 			if !discardNew && !errors.Is(err, errLastSeqMismatch) && !errors.Is(err, errMsgIdDuplicate) {
-				s.RateLimitWarnf("Error processing inbound source %q for '%s' > '%s': %v",
-					iName, accName, sname, err)
+				s.RateLimitWarnf("Error processing inbound source %q for '%s' > '%s': %q",
+					clientLogText(iName), accName, sname, clientLogText(err.Error()))
 			}
 
 			// Duplicates can be skipped, continue to the next message.
@@ -7495,7 +7495,7 @@ func (mset *stream) processJetStreamMsgWithBatch(subject, reply string, hdr, msg
 	if mset.tr != nil {
 		tsubj, _ = mset.tr.Match(subject)
 		if tsubj != _EMPTY_ && (!IsValidPublishSubject(tsubj) || isReservedDestination(tsubj)) {
-			s.RateLimitWarnf("Stream '%s > %s' suppressing republish with invalid subject %q", accName, name, tsubj)
+			s.RateLimitWarnf("Stream '%s > %s' suppressing republish with invalid subject %q", accName, name, clientLogText(tsubj))
 			tsubj = _EMPTY_ // ... stops the republish.
 		}
 		if mset.cfg.RePublish != nil {
@@ -9857,8 +9857,8 @@ func (mset *stream) checkForOrphanMsgs() {
 			asflr := state.AckFloor.Stream
 			o.mu.RUnlock()
 			// Warn about stream state vs our ack floor.
-			s.RateLimitWarnf("Detected consumer '%s > %s > %s' ack floor %d is ahead of stream's last sequence %d",
-				accName, stream, consumer, asflr, ss.LastSeq)
+			s.RateLimitWarnf("Detected consumer '%s > %s > %q' ack floor %d is ahead of stream's last sequence %d",
+				accName, stream, clientLogText(consumer), asflr, ss.LastSeq)
 		}
 	}
 }
@@ -9879,8 +9879,8 @@ func (mset *stream) checkConsumerReplication() {
 		// Consumer replicas 0 can be a legit config for the replicas and we will inherit from the stream
 		// when this is the case.
 		if mset.cfg.Replicas != o.cfg.Replicas && o.cfg.Replicas != 0 {
-			s.Errorf("consumer '%s > %s > %s' MUST match replication (%d vs %d) of stream with %s policy",
-				acc, mset.cfg.Name, o.cfg.Name, mset.cfg.Replicas, o.cfg.Replicas, strings.ToLower(mset.cfg.Retention.String()))
+			s.Errorf("consumer '%s > %s > %q' MUST match replication (%d vs %d) of stream with %s policy",
+				acc, mset.cfg.Name, clientLogText(o.cfg.Name), mset.cfg.Replicas, o.cfg.Replicas, strings.ToLower(mset.cfg.Retention.String()))
 		}
 		o.mu.RUnlock()
 	}
@@ -9956,7 +9956,7 @@ func (mset *stream) setWriteErrLocked(err error) {
 	if err == ErrStoreClosed {
 		return
 	}
-	mset.srv.Errorf("JetStream stream '%s > %s' critical write error: %v", mset.acc.Name, mset.cfg.Name, err)
+	mset.srv.Errorf("JetStream stream '%s > %s' critical write error: %q", mset.acc.Name, mset.cfg.Name, clientLogText(err.Error()))
 	mset.werr = err
 	assert.Unreachable("Stream encountered write error", map[string]any{
 		"account": mset.acc.Name,
