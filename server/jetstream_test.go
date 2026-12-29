@@ -25653,6 +25653,327 @@ func TestJetStreamNextMsgReadSeesNoPartOfAnAtomicBatch(t *testing.T) {
 	require_Equal(t, msg.Header.Get(JSNumPending), "0")
 }
 
+// readFaultLogger calls fault each time that a store could not read a block, with that block's lock held.
+type readFaultLogger struct {
+	DummyLogger
+	fault func()
+}
+
+func (l *readFaultLogger) Warnf(format string, _ ...any) {
+	if strings.Contains(format, "loadBlock error") {
+		l.fault()
+	}
+}
+
+// nextMsgAPIs are the two requests that can ask for a subject's next message.
+var nextMsgAPIs = []struct{ name, subj string }{
+	{"MsgGet", "$JS.API.STREAM.MSG.GET.TEST"},
+	{"DirectGet", "$JS.API.DIRECT.GET.TEST"},
+}
+
+// nextMsgAnswer gives the sequence of the message in an answer to one of nextMsgAPIs, or the code of its error.
+func nextMsgAnswer(t *testing.T, msg *nats.Msg) (seq uint64, code int) {
+	t.Helper()
+	if len(msg.Data) > 0 {
+		var resp JSApiMsgGetResponse
+		require_NoError(t, json.Unmarshal(msg.Data, &resp))
+		if resp.Error != nil {
+			return 0, resp.Error.Code
+		}
+		return resp.Message.Sequence, 0
+	}
+	if status := msg.Header.Get("Status"); status != _EMPTY_ {
+		code, err := strconv.Atoi(status)
+		require_NoError(t, err)
+		return 0, code
+	}
+	seq, err := strconv.ParseUint(msg.Header.Get(JSSequence), 10, 64)
+	require_NoError(t, err)
+	return seq, 0
+}
+
+// A read of a subject's next message goes on at a block that it could not read at first. No write waits for the
+// rest of the search, and the blocks before that one are not read again.
+func TestJetStreamNextMsgReadFailureDoesNotBlockWriters(t *testing.T) {
+	const blocks, broken = 300, 99
+	for _, api := range nextMsgAPIs {
+		t.Run(api.name, func(t *testing.T) {
+			s := RunBasicJetStreamServer(t)
+			defer s.Shutdown()
+			nc, js := jsClientConnect(t, s)
+			defer nc.Close()
+			reader, _ := jsClientConnect(t, s)
+			defer reader.Close()
+
+			mset, blks := addStreamInNBlocks(t, s, blocks)
+			// The subject index knows live from the first block to the last one, and no block between holds it.
+			_, err := js.Publish("live", nil)
+			require_NoError(t, err)
+			fs := mset.store.(*fileStore)
+			fs.mu.Lock()
+			info, ok := fs.psim.Find([]byte("live"))
+			if ok {
+				info.fblk = blks[0].index
+			}
+			fs.mu.Unlock()
+			require_True(t, ok)
+			loads := func() (n uint64) {
+				for _, mb := range blks[:broken] {
+					mb.mu.RLock()
+					n += mb.cloads
+					mb.mu.RUnlock()
+				}
+				return n
+			}
+			loaded := loads()
+
+			var faults atomic.Int32
+			repair := breakBlock(blks[broken])
+			s.SetLogger(&readFaultLogger{fault: func() {
+				faults.Add(1)
+				repair()
+				// In a long search the first blocks have left the memory by now.
+				for _, mb := range blks[:broken] {
+					mb.mu.Lock()
+					mb.fss = nil
+					mb.clearCacheAndOffset()
+					mb.mu.Unlock()
+				}
+			}}, false, false)
+
+			// The search gets a block every 10 ms.
+			for _, mb := range blks[:blocks] {
+				mb.mu.RLock()
+			}
+			go func() {
+				for _, mb := range blks[:blocks] {
+					time.Sleep(10 * time.Millisecond)
+					mb.mu.RUnlock()
+				}
+			}()
+
+			inbox, answers := nats.NewInbox(), make(chan *nats.Msg, 2)
+			_, err = reader.ChanSubscribe(inbox, answers)
+			require_NoError(t, err)
+			require_NoError(t, reader.PublishRequest(api.subj, inbox, []byte(`{"seq":4,"next_by_subj":"live"}`)))
+			var longest time.Duration
+			for deadline := time.Now().Add(30 * time.Second); len(answers) == 0; time.Sleep(time.Millisecond) {
+				start := time.Now()
+				if start.After(deadline) {
+					t.Fatal("the read got no answer")
+				}
+				_, err = js.Publish("foo", nil, nats.AckWait(30*time.Second))
+				require_NoError(t, err)
+				longest = max(longest, time.Since(start))
+			}
+			t.Logf("the longest write took %v", longest)
+			if longest > time.Second {
+				t.Fatalf("a write waited %v for a read that went on after a block it could not read", longest)
+			}
+
+			seq, code := nextMsgAnswer(t, <-answers)
+			require_Equal(t, code, 0)
+			require_Equal(t, seq, 3*blocks+1)
+			select {
+			case <-answers:
+				t.Fatal("the read got a second answer")
+			case <-time.After(100 * time.Millisecond):
+			}
+			require_Equal(t, faults.Load(), 1)
+			// The search starts in the second block.
+			require_Equal(t, loads()-loaded, broken-1)
+		})
+	}
+}
+
+// A block that can't be read does not make a read answer that there is no message, since a client takes that for the
+// end of the stream. The read gives its message if the block can be read again, and an error if not. The block can
+// fail in the search, or once the message was found and is looked up under the lock.
+func TestJetStreamNextMsgReadFailureIsNoMissingMessage(t *testing.T) {
+	for _, api := range nextMsgAPIs {
+		for _, failsIn := range []string{"Search", "Check"} {
+			for _, passes := range []bool{true, false} {
+				t.Run(fmt.Sprintf("%s/%s/Passes=%v", api.name, failsIn, passes), func(t *testing.T) {
+					s := RunBasicJetStreamServer(t)
+					defer s.Shutdown()
+					nc, js := jsClientConnect(t, s)
+					defer nc.Close()
+					reader, _ := jsClientConnect(t, s)
+					defer reader.Close()
+
+					mset, blks := addStreamInBlocks(t, s)
+					mb := blks[1]
+					var repair func()
+					var faults atomic.Int32
+					s.SetLogger(&readFaultLogger{fault: func() {
+						faults.Add(1)
+						if passes {
+							repair()
+						}
+					}}, false, false)
+
+					inbox := nats.NewInbox()
+					sub, err := reader.SubscribeSync(inbox)
+					require_NoError(t, err)
+					request := func() {
+						t.Helper()
+						require_NoError(t, reader.PublishRequest(api.subj, inbox, []byte(`{"seq":3,"next_by_subj":"bar"}`)))
+					}
+					answer := func() (uint64, int) {
+						t.Helper()
+						msg, err := sub.NextMsg(5 * time.Second)
+						require_NoError(t, err)
+						return nextMsgAnswer(t, msg)
+					}
+					if failsIn == "Search" {
+						repair = breakBlock(mb)
+						request()
+					} else {
+						mb.mu.Lock()
+						mb.lsts = 0
+						mb.mu.Unlock()
+						// A write is under way, so the read can't take the lock.
+						mset.isolateMu.Lock()
+						unlock := sync.OnceFunc(mset.isolateMu.Unlock)
+						defer unlock()
+						request()
+						checkFor(t, 5*time.Second, time.Millisecond, func() error {
+							mb.mu.RLock()
+							defer mb.mu.RUnlock()
+							if mb.lsts == 0 {
+								return errors.New("the read has not searched the block of its message")
+							}
+							return nil
+						})
+						repair = breakBlock(mb)
+						unlock()
+					}
+
+					seq, code := answer()
+					if passes {
+						require_Equal(t, code, 0)
+						require_Equal(t, seq, 5)
+						require_Equal(t, faults.Load(), 1)
+					} else {
+						require_Equal(t, code, 500)
+						if n := faults.Load(); n > 3 {
+							t.Fatalf("the read tried %d times to read the block", n)
+						}
+						mb.mu.Lock()
+						repair()
+						mb.mu.Unlock()
+						request()
+						seq, code = answer()
+						require_Equal(t, code, 0)
+						require_Equal(t, seq, 5)
+					}
+					_, err = js.Publish("foo", nil, nats.AckWait(2*time.Second))
+					require_NoError(t, err)
+				})
+			}
+		}
+	}
+}
+
+// A get of one message by its sequence says that there is none only if that is so. A client can take the message for
+// removed then, and never read it.
+func TestJetStreamMsgGetBySequenceFailureIsNoMissingMessage(t *testing.T) {
+	for _, api := range nextMsgAPIs {
+		t.Run(api.name, func(t *testing.T) {
+			s := RunBasicJetStreamServer(t)
+			defer s.Shutdown()
+			nc, _ := jsClientConnect(t, s)
+			defer nc.Close()
+
+			mset, blks := addStreamInBlocks(t, s)
+			for _, seq := range []uint64{1, 5, 10, 11, 12} {
+				removed, err := mset.removeMsg(seq)
+				require_NoError(t, err)
+				require_True(t, removed)
+			}
+			get := func(seq uint64) (uint64, int) {
+				t.Helper()
+				msg, err := nc.Request(api.subj, fmt.Appendf(nil, `{"seq":%d}`, seq), 5*time.Second)
+				require_NoError(t, err)
+				return nextMsgAnswer(t, msg)
+			}
+
+			mb := blks[1]
+			repair := breakBlock(mb)
+			for _, test := range []struct {
+				name string
+				seq  uint64
+				code int
+			}{
+				{"Unreadable", 6, 500},
+				{"RemovedFromUnreadableBlock", 5, 404},
+				{"RemovedWithItsBlock", 11, 404},
+				{"BeforeFirst", 1, 404},
+				{"AfterLast", 25, 404},
+			} {
+				t.Run(test.name, func(t *testing.T) {
+					_, code := get(test.seq)
+					require_Equal(t, code, test.code)
+				})
+			}
+
+			mb.mu.Lock()
+			repair()
+			mb.mu.Unlock()
+			seq, code := get(6)
+			require_Equal(t, code, 0)
+			require_Equal(t, seq, 6)
+		})
+	}
+}
+
+// limitsStore removes each message right after it was loaded, as MaxAge can. That doesn't wait for isolateMu.
+type limitsStore struct {
+	StreamStore
+}
+
+func (s limitsStore) LoadMsg(seq uint64, smp *StoreMsg) (*StoreMsg, error) {
+	sm, err := s.StreamStore.LoadMsg(seq, smp)
+	if err == nil {
+		_, err = s.StreamStore.RemoveMsg(seq)
+	}
+	return sm, err
+}
+
+// A limit can remove a message while a read holds the lock that keeps writes out. The read answers with the message
+// that it has looked up under the lock, and doesn't search on for the next one there.
+func TestJetStreamNextMsgReadDoesNotSearchUnderTheLock(t *testing.T) {
+	for _, api := range nextMsgAPIs {
+		t.Run(api.name, func(t *testing.T) {
+			s := RunBasicJetStreamServer(t)
+			defer s.Shutdown()
+			nc, _ := jsClientConnect(t, s)
+			defer nc.Close()
+
+			mset, blks := addStreamInBlocks(t, s)
+			mset.mu.Lock()
+			mset.store = limitsStore{mset.store}
+			mset.mu.Unlock()
+			next := blks[2]
+			next.mu.RLock()
+			release := sync.OnceFunc(next.mu.RUnlock)
+			defer release()
+
+			inbox := nats.NewInbox()
+			sub, err := nc.SubscribeSync(inbox)
+			require_NoError(t, err)
+			require_NoError(t, nc.PublishRequest(api.subj, inbox, []byte(`{"seq":3,"next_by_subj":"bar"}`)))
+			msg, err := sub.NextMsg(2 * time.Second)
+			if err != nil {
+				t.Fatalf("the read searched the next block under the lock: %v", err)
+			}
+			seq, code := nextMsgAnswer(t, msg)
+			require_Equal(t, code, 0)
+			require_Equal(t, seq, 5)
+		})
+	}
+}
+
 func TestJetStreamMaxConcurrentIO(t *testing.T) {
 	for _, test := range []struct {
 		Name    string

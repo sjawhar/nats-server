@@ -6426,10 +6426,11 @@ func (mset *stream) getDirectMulti(req *JSApiMsgGetRequest, reply string) {
 	mset.outq.send(newJSPubMsg(reply, _EMPTY_, _EMPTY_, hdr, nil, nil, 0))
 }
 
-// isolateRead takes isolateMu for reading and answers the sequence that the request reads from.
+// isolateRead takes isolateMu for reading and answers the sequence that the request reads from, with its message if
+// that was looked up. It holds the lock on an error too.
 // Every write waits for isolateMu, and a search for the next message of a subject can read many blocks from
 // disk. So such a request searches first, and only then takes the lock and checks what it found.
-func (mset *stream) isolateRead(req *JSApiMsgGetRequest) uint64 {
+func (mset *stream) isolateRead(req *JSApiMsgGetRequest) (uint64, *StoreMsg, error) {
 	store := mset.store
 	start := func() uint64 {
 		if req.StartTime != nil {
@@ -6439,7 +6440,7 @@ func (mset *stream) isolateRead(req *JSApiMsgGetRequest) uint64 {
 	}
 	if req.NextFor == _EMPTY_ {
 		mset.isolateMu.RLock()
-		return start()
+		return start(), nil, nil
 	}
 
 	seq, wc := start(), subjectHasWildcard(req.NextFor)
@@ -6448,23 +6449,43 @@ func (mset *stream) isolateRead(req *JSApiMsgGetRequest) uint64 {
 		// in memory for it. An error comes back there.
 		_, _, _ = store.NumPending(seq, req.NextFor, false)
 	}
+	// Some errors are gone at the next try, such as too many open files. One that stays must not hold up the request.
+	const maxTries = 3
 	var smv StoreMsg
-	for {
+	for tries := 1; ; {
 		sm, last, err := store.LoadNextMsg(req.NextFor, wc, seq, &smv)
 		mset.isolateMu.RLock()
 		if err == ErrStoreEOF {
 			// Only messages stored since the search are left to look at.
-			return max(seq, last+1)
-		} else if err != nil {
-			return seq
+			return max(seq, last+1), nil, nil
+		} else if err == nil {
+			// Messages are only added at the end, so this one is still the first match unless it was removed.
+			seq = sm.seq
+			if sm, err = store.LoadMsg(seq, &smv); err == nil {
+				return seq, sm, nil
+			}
 		}
-		// Messages are only added at the end, so this one is still the first match unless it was removed.
-		seq = sm.seq
-		if _, err = store.LoadMsg(seq, &smv); err != ErrStoreMsgNotFound && err != errDeletedMsg {
-			return seq
+		if !isMsgGone(err) {
+			if err == ErrStoreClosed || tries == maxTries {
+				return seq, nil, err
+			}
+			tries++
+			var stopped errSearchStopped
+			if errors.As(err, &stopped) {
+				seq = stopped.seq
+			}
 		}
 		mset.isolateMu.RUnlock()
 	}
+}
+
+// directGetErrHdr is the status of a direct get that ended with err. Clients take a 404 for the end of the stream, so
+// only a message that is not there gets one.
+func directGetErrHdr(err error) []byte {
+	if isMsgGone(err) {
+		return []byte("NATS/1.0 404 Message Not Found\r\n\r\n")
+	}
+	return fmt.Appendf(nil, "NATS/1.0 500 %v\r\n\r\n", err)
 }
 
 // Do actual work on a direct msg request.
@@ -6480,8 +6501,12 @@ func (mset *stream) getDirectRequest(req *JSApiMsgGetRequest, reply string) {
 	name := mset.getCfgName()
 
 	// Ensure this read request is isolated and doesn't interleave with writes.
-	seq := mset.isolateRead(req)
+	seq, found, err := mset.isolateRead(req)
 	defer mset.isolateMu.RUnlock()
+	if err != nil {
+		mset.outq.send(newJSPubMsg(reply, _EMPTY_, _EMPTY_, directGetErrHdr(err), nil, nil, 0))
+		return
+	}
 
 	wc := subjectHasWildcard(req.NextFor)
 	// For tracking num pending if we are batch.
@@ -6493,7 +6518,6 @@ func (mset *stream) getDirectRequest(req *JSApiMsgGetRequest, reply string) {
 	} else {
 		// This is a batch request, capture initial numPending.
 		isBatchRequest = true
-		var err error
 		if np, validThrough, err = store.NumPending(seq, req.NextFor, false); err != nil {
 			return
 		}
@@ -6515,7 +6539,10 @@ func (mset *stream) getDirectRequest(req *JSApiMsgGetRequest, reply string) {
 			sm  *StoreMsg
 			err error
 		)
-		if seq > 0 && req.NextFor == _EMPTY_ {
+		if found != nil && !isBatchRequest {
+			// A batch looks again, since its count leaves the message out if a limit has removed it meanwhile.
+			sm = found
+		} else if seq > 0 && req.NextFor == _EMPTY_ {
 			// Only do direct lookup for a non batch.
 			if i == 0 && !isBatchRequest {
 				sm, err = store.LoadMsg(seq, &svp)
@@ -6537,8 +6564,7 @@ func (mset *stream) getDirectRequest(req *JSApiMsgGetRequest, reply string) {
 			if batch > 1 && i > 0 {
 				break
 			}
-			hdr := []byte("NATS/1.0 404 Message Not Found\r\n\r\n")
-			mset.outq.send(newJSPubMsg(reply, _EMPTY_, _EMPTY_, hdr, nil, nil, 0))
+			mset.outq.send(newJSPubMsg(reply, _EMPTY_, _EMPTY_, directGetErrHdr(err), nil, nil, 0))
 			return
 		}
 

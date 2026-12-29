@@ -4037,22 +4037,26 @@ func (s *Server) jsMsgGetRequest(sub *subscription, c *client, _ *Account, subje
 		return
 	}
 
-	var svp StoreMsg
-	var sm *StoreMsg
-
 	// Ensure this read request is isolated and doesn't interleave with writes.
-	seq := mset.isolateRead(&req)
+	seq, sm, err := mset.isolateRead(&req)
 	defer mset.isolateMu.RUnlock()
 
-	if seq > 0 && req.NextFor == _EMPTY_ {
-		sm, err = mset.store.LoadMsg(seq, &svp)
-	} else if req.NextFor != _EMPTY_ {
-		sm, _, err = mset.store.LoadNextMsg(req.NextFor, subjectHasWildcard(req.NextFor), seq, &svp)
-	} else {
-		sm, err = mset.store.LoadLastMsg(req.LastFor, &svp)
+	if sm == nil && err == nil {
+		var svp StoreMsg
+		if seq > 0 && req.NextFor == _EMPTY_ {
+			sm, err = mset.store.LoadMsg(seq, &svp)
+		} else if req.NextFor != _EMPTY_ {
+			sm, _, err = mset.store.LoadNextMsg(req.NextFor, subjectHasWildcard(req.NextFor), seq, &svp)
+		} else {
+			sm, err = mset.store.LoadLastMsg(req.LastFor, &svp)
+		}
 	}
 	if err != nil {
-		resp.Error = NewJSNoMessageFoundError()
+		if isMsgGone(err) {
+			resp.Error = NewJSNoMessageFoundError()
+		} else {
+			resp.Error = NewJSStreamGeneralError(err, Unless(err))
+		}
 		s.sendAPIErrResponse(ci, acc, subject, reply, string(msg), s.jsonResponse(&resp))
 		return
 	}

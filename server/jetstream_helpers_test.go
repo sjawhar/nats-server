@@ -2592,9 +2592,28 @@ func requireFileStoreStopped(t *testing.T, l *captureDebugLogger, name string) {
 	}
 }
 
-// addStreamInBlocks adds a file stream TEST for foo, bar and live, with eight blocks of a foo, a bar and a foo
-// each, so block i holds the sequences 3i+1 to 3i+3. No block is in memory, and an empty one comes last.
+// breakBlock makes each read of the block fail until repair is called, which needs the block's lock. None of the
+// block is in memory.
+func breakBlock(mb *msgBlock) (repair func()) {
+	mb.mu.Lock()
+	defer mb.mu.Unlock()
+	mfn := mb.mfn
+	// A path below a file can't be opened. A path that only doesn't exist would make the store give the block up as lost.
+	mb.mfn = path.Join(mfn, "broken")
+	mb.fss = nil
+	mb.clearCacheAndOffset()
+	return func() { mb.mfn = mfn }
+}
+
+// addStreamInBlocks adds the stream of addStreamInNBlocks with eight blocks.
 func addStreamInBlocks(t *testing.T, s *Server) (*stream, []*msgBlock) {
+	t.Helper()
+	return addStreamInNBlocks(t, s, 8)
+}
+
+// addStreamInNBlocks adds a file stream TEST for foo, bar and live, with n blocks of a foo, a bar and a foo
+// each, so block i holds the sequences 3i+1 to 3i+3. No block is in memory, and an empty one comes last.
+func addStreamInNBlocks(t *testing.T, s *Server, n int) (*stream, []*msgBlock) {
 	t.Helper()
 	mset, err := s.globalAccount().addStream(&StreamConfig{
 		Name:        "TEST",
@@ -2604,7 +2623,7 @@ func addStreamInBlocks(t *testing.T, s *Server) (*stream, []*msgBlock) {
 	})
 	require_NoError(t, err)
 	fs := mset.store.(*fileStore)
-	for range 8 {
+	for range n {
 		for _, subj := range []string{"foo", "bar", "foo"} {
 			require_NoError(t, mset.processJetStreamMsg(subj, _EMPTY_, nil, nil, 0, 0, nil, false, true))
 		}

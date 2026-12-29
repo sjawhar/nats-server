@@ -10404,7 +10404,7 @@ func (fs *fileStore) LoadNextMsg(filter string, wc bool, start uint64, sm *Store
 			}
 			return sm, sm.seq, nil
 		} else if err != ErrStoreMsgNotFound {
-			return nil, 0, err
+			return nil, 0, errSearchStopped{from, err}
 		} else if expireOk {
 			// Check if we can expire.
 			mb.tryForceExpireCache()

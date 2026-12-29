@@ -71,6 +71,20 @@ var (
 	ErrStoreOldUpdate = errors.New("old update ignored")
 )
 
+// errSearchStopped tells where a search has met err. The sequence that LoadNextMsg returns can't tell it, since a
+// consumer goes on behind that one whatever the error is, and would skip the messages that could not be read.
+type errSearchStopped struct {
+	seq uint64
+	err error
+}
+
+func (e errSearchStopped) Error() string { return e.err.Error() }
+func (e errSearchStopped) Unwrap() error { return e.err }
+
+func isMsgGone(err error) bool {
+	return err == ErrStoreMsgNotFound || err == errDeletedMsg || err == ErrStoreEOF
+}
+
 // StoreMsg is the stored message format for messages that are retained by the Store layer.
 type StoreMsg struct {
 	subj string

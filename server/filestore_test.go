@@ -17341,6 +17341,24 @@ func TestFileStoreLoadNextMsgWhileStoreCloses(t *testing.T) {
 	})
 }
 
+// A search that can't read a block says where it stopped. The sequence that it returns stays 0, since a consumer goes on
+// behind that one.
+func TestFileStoreLoadNextMsgSaysWhereItStopped(t *testing.T) {
+	// The messages searched for lie at both ends, so the search reads every block between them.
+	fs := newBlocksOf(t, []string{"bar"}, []string{"foo"}, []string{"foo"}, []string{"foo"}, []string{"bar"})
+	fs.mu.RLock()
+	mb := fs.blks[2]
+	fs.mu.RUnlock()
+	breakBlock(mb)
+
+	_, skip, err := fs.LoadNextMsg("bar", false, 2, nil)
+	require_Error(t, err)
+	require_Equal(t, skip, 0)
+	var stopped errSearchStopped
+	require_True(t, errors.As(err, &stopped))
+	require_Equal(t, stopped.seq, 3)
+}
+
 // A search from the stream's start whose subject has lost its first messages has to look for the first one left
 // block by block. A write does not wait for that, and the subject's first block is known after it.
 func TestFileStoreLoadNextMsgFromStartDoesNotBlockWriters(t *testing.T) {
