@@ -14045,22 +14045,6 @@ func (fs *fileStore) fileStoreConfig() FileStoreConfig {
 	return fs.fcfg
 }
 
-// Read lock all existing message blocks.
-// Lock held on entry.
-func (fs *fileStore) readLockAllMsgBlocks() {
-	for _, mb := range fs.blks {
-		mb.mu.RLock()
-	}
-}
-
-// Read unlock all existing message blocks.
-// Lock held on entry.
-func (fs *fileStore) readUnlockAllMsgBlocks() {
-	for _, mb := range fs.blks {
-		mb.mu.RUnlock()
-	}
-}
-
 // Read lock the state of all existing message blocks.
 // Lock held on entry.
 func (fs *fileStore) readLockAllBlockStates() {
@@ -14316,7 +14300,7 @@ func (fs *fileStore) SyncDeleted(dbs DeleteBlocks) error {
 	}()
 
 	lseq := fs.state.LastSeq
-	fs.readLockAllMsgBlocks()
+	fs.readLockAllBlockStates()
 	mdbs, _ := fs.deleteBlocks()
 	// We'll release the locks below, so need to copy the ones that are references
 	// which are only safe while the locks are still held.
@@ -14325,7 +14309,7 @@ func (fs *fileStore) SyncDeleted(dbs DeleteBlocks) error {
 			mdbs[i] = ss.Clone()
 		}
 	}
-	fs.readUnlockAllMsgBlocks()
+	fs.readUnlockAllBlockStates()
 
 	for _, db := range dbs {
 		first, last, _ := db.State()
