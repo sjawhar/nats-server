@@ -16328,3 +16328,233 @@ func TestJetStreamClusterScaleUpPeerNodeCreation(t *testing.T) {
 		})
 	}
 }
+
+// The stream's leader also leads a consumer whose lock is taken, as while it counts or searches. Another consumer with a
+// replica there comes and goes, and no write waits. Then the busy consumer's leader changes, twice, with what the
+// stream has stored and removed still waiting for it. The consumer gets each message once, with the right num pending.
+func TestJetStreamClusterConsumerBusyOnStreamLeader(t *testing.T) {
+	c := createJetStreamClusterExplicit(t, "R3S", 3)
+	defer c.shutdown()
+	nc, js := jsClientConnect(t, c.randomServer())
+	defer nc.Close()
+
+	_, err := js.AddStream(&nats.StreamConfig{Name: "TEST", Subjects: []string{"foo", "bar"}, Replicas: 3})
+	require_NoError(t, err)
+	publish := func(subj string) {
+		t.Helper()
+		requireNoWait(t, "a publish", func() error { _, err := js.Publish(subj, nil); return err })
+	}
+	for range 10 {
+		publish("foo")
+	}
+	_, err = js.AddConsumer("TEST", &nats.ConsumerConfig{Durable: "BUSY", FilterSubject: "foo", AckPolicy: nats.AckExplicitPolicy, AckWait: time.Hour})
+	require_NoError(t, err)
+	// Two messages are delivered and not acknowledged, and the second one is removed below.
+	sub, err := js.PullSubscribe("foo", "BUSY", nats.Bind("TEST", "BUSY"))
+	require_NoError(t, err)
+	msgs, err := sub.Fetch(2, nats.MaxWait(5*time.Second))
+	require_NoError(t, err)
+	require_Len(t, len(msgs), 2)
+	c.waitOnStreamLeader(globalAccountName, "TEST")
+	leader := c.streamLeader(globalAccountName, "TEST")
+	c.stepDownConsumerLeader(nc, globalAccountName, "TEST", "BUSY", leader)
+	mset, err := leader.globalAccount().lookupStream("TEST")
+	require_NoError(t, err)
+	o := mset.lookupConsumer("BUSY")
+	require_NotNil(t, o)
+	checkFor(t, 10*time.Second, 10*time.Millisecond, func() error {
+		if !o.isLeader() {
+			return errors.New("the consumer does not lead yet")
+		}
+		return nil
+	})
+
+	o.mu.Lock()
+	unlock := sync.OnceFunc(o.mu.Unlock)
+	defer unlock()
+	node := o.node
+	for range 5 {
+		publish("foo")
+	}
+	for _, seq := range []uint64{2, 12} {
+		requireNoWait(t, "a removal", func() error { return js.DeleteMsg("TEST", seq) })
+	}
+	requireNoWait(t, "a new consumer", func() error {
+		_, err := js.AddConsumer("TEST", &nats.ConsumerConfig{Durable: "NEW", FilterSubject: "bar", AckPolicy: nats.AckExplicitPolicy})
+		return err
+	})
+	publish("bar")
+	requireNoWait(t, "the removal of a consumer", func() error { return js.DeleteConsumer("TEST", "NEW") })
+	publish("bar")
+
+	require_NoError(t, node.StepDown())
+	checkFor(t, 20*time.Second, 100*time.Millisecond, func() error {
+		if cl := c.consumerLeader(globalAccountName, "TEST", "BUSY"); cl == nil || cl == leader {
+			return errors.New("no other server leads the consumer")
+		}
+		return nil
+	})
+	unlock()
+	requirePending := func() {
+		t.Helper()
+		checkFor(t, 10*time.Second, 100*time.Millisecond, func() error {
+			ci, err := js.ConsumerInfo("TEST", "BUSY")
+			if err != nil {
+				return err
+			}
+			if ci.NumPending != 12 {
+				return fmt.Errorf("%d messages are pending, want 12", ci.NumPending)
+			}
+			return nil
+		})
+	}
+	requirePending()
+	c.stepDownConsumerLeader(nc, globalAccountName, "TEST", "BUSY", leader)
+	requirePending()
+
+	msgs, err = sub.Fetch(12, nats.MaxWait(5*time.Second))
+	require_NoError(t, err)
+	require_Len(t, len(msgs), 12)
+	for i, seq := range []uint64{3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 14, 15} {
+		meta, err := msgs[i].Metadata()
+		require_NoError(t, err)
+		require_Equal(t, meta.Sequence.Stream, seq)
+		require_Equal(t, meta.NumPending, uint64(11-i))
+	}
+	_, err = sub.Fetch(1, nats.MaxWait(500*time.Millisecond))
+	require_Error(t, err, nats.ErrTimeout)
+}
+
+// An update or a removal of a busy consumer waits for it, and so does a new consumer on that server, since the server
+// applies one assignment after the other. Publishes and the other consumers there don't wait.
+func TestJetStreamClusterConsumerBusyIsUpdatedOrRemoved(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		change  func(js nats.JetStreamContext) error
+		arrived func(ca *consumerAssignment) bool
+	}{
+		{"Update", func(js nats.JetStreamContext) error {
+			_, err := js.UpdateConsumer("TEST", &nats.ConsumerConfig{Durable: "BUSY", FilterSubjects: []string{"foo", "baz"}, AckPolicy: nats.AckExplicitPolicy})
+			return err
+		}, func(ca *consumerAssignment) bool { return ca != nil && len(ca.Config.FilterSubjects) == 2 }},
+		{"Remove", func(js nats.JetStreamContext) error {
+			return js.DeleteConsumer("TEST", "BUSY")
+		}, func(ca *consumerAssignment) bool { return ca == nil }},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			// waitForAssignment waits until the server has the assignment of a consumer, or has it no more.
+			waitForAssignment := func(s *Server, name string, arrived func(ca *consumerAssignment) bool) {
+				t.Helper()
+				checkFor(t, 10*time.Second, 10*time.Millisecond, func() error {
+					js := s.getJetStream()
+					js.mu.RLock()
+					defer js.mu.RUnlock()
+					if !arrived(js.consumerAssignment(globalAccountName, "TEST", name)) {
+						return fmt.Errorf("the change of %s has not arrived", name)
+					}
+					return nil
+				})
+			}
+			c := createJetStreamClusterExplicit(t, "R3S", 3)
+			defer c.shutdown()
+			snc, sjs := jsClientConnect(t, c.randomServer())
+			defer snc.Close()
+			_, err := sjs.AddStream(&nats.StreamConfig{Name: "TEST", Subjects: []string{"foo", "bar", "baz", "live"}, Replicas: 3})
+			require_NoError(t, err)
+			c.waitOnStreamLeader(globalAccountName, "TEST")
+			leader := c.streamLeader(globalAccountName, "TEST")
+			mset, err := leader.globalAccount().lookupStream("TEST")
+			require_NoError(t, err)
+
+			nc, _ := jsClientConnect(t, leader)
+			defer nc.Close()
+			js, err := nc.JetStream(nats.MaxWait(30 * time.Second))
+			require_NoError(t, err)
+			addOnLeader := func(name, filter string) *consumer {
+				t.Helper()
+				_, err := js.AddConsumer("TEST", &nats.ConsumerConfig{Durable: name, FilterSubject: filter, AckPolicy: nats.AckExplicitPolicy})
+				require_NoError(t, err)
+				c.stepDownConsumerLeader(nc, globalAccountName, "TEST", name, leader)
+				o := mset.lookupConsumer(name)
+				require_NotNil(t, o)
+				checkFor(t, 10*time.Second, 10*time.Millisecond, func() error {
+					if !o.isLeader() {
+						return errors.New("the consumer does not lead yet")
+					}
+					return nil
+				})
+				return o
+			}
+			busy, other := addOnLeader("BUSY", "foo"), addOnLeader("LIVE", "live")
+			inbox := nats.NewInbox()
+			live, err := nc.SubscribeSync(inbox)
+			require_NoError(t, err)
+			require_NoError(t, nc.PublishRequest(fmt.Sprintf(JSApiRequestNextT, "TEST", "LIVE"), inbox, []byte(`{"batch":1000,"expires":60000000000}`)))
+			checkFor(t, 5*time.Second, time.Millisecond, func() error {
+				other.mu.RLock()
+				defer other.mu.RUnlock()
+				if other.waiting.isEmpty() {
+					return errors.New("the pull request has not arrived")
+				}
+				return nil
+			})
+
+			busy.mu.Lock()
+			unlock := sync.OnceFunc(busy.mu.Unlock)
+			defer unlock()
+			changed := make(chan error, 1)
+			go func() { changed <- test.change(js) }()
+			waitForAssignment(leader, "BUSY", test.arrived)
+
+			// Add consumers with one replica until that server has one. It can't tell itself, so ask another one.
+			follower := c.servers[slices.IndexFunc(c.servers, func(s *Server) bool { return s != leader })]
+			var asked time.Time
+			var added chan error
+			for i := 0; added == nil; i++ {
+				name, done := fmt.Sprintf("NEW-%d", i), make(chan error, 1)
+				asked = time.Now()
+				go func() {
+					_, err := js.AddConsumer("TEST", &nats.ConsumerConfig{Durable: name, FilterSubject: "bar", AckPolicy: nats.AckExplicitPolicy, Replicas: 1})
+					done <- err
+				}()
+				waitForAssignment(follower, name, func(ca *consumerAssignment) bool {
+					if ca != nil && ca.Group.isMember(leader.NodeName()) {
+						added = done
+					}
+					return ca != nil
+				})
+			}
+
+			longest := make(map[string]time.Duration)
+			timed := func(what string, f func() error) {
+				t.Helper()
+				start := time.Now()
+				if err := f(); err != nil {
+					t.Fatalf("%s failed after %v beside a busy consumer: %v", what, time.Since(start), err)
+				}
+				took := time.Since(start)
+				if took >= time.Second {
+					t.Fatalf("%s took %v beside a busy consumer", what, took)
+				}
+				longest[what] = max(longest[what], took)
+			}
+			for range 100 {
+				timed("a publish", func() error { _, err := js.Publish("foo", nil); return err })
+				timed("a delivery to another consumer", func() error {
+					if _, err := js.Publish("live", nil); err != nil {
+						return err
+					}
+					_, err := live.NextMsg(5 * time.Second)
+					return err
+				})
+				time.Sleep(20 * time.Millisecond)
+			}
+			changeWaits, newWaits, held := len(changed) == 0, len(added) == 0, time.Since(asked)
+			unlock()
+			require_NoError(t, require_ChanRead(t, changed, 30*time.Second))
+			require_NoError(t, require_ChanRead(t, added, 30*time.Second))
+			t.Logf("longest: %v; the change waited: %v; a new consumer on that server waited: %v, %v of which %v beside the busy one",
+				longest, changeWaits, newWaits, time.Since(asked), held)
+		})
+	}
+}

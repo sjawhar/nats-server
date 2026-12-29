@@ -555,6 +555,9 @@ type consumer struct {
 	// Ack queue
 	ackMsgs *ipQueue[*jsAckMsg]
 
+	// What the stream stored and removed while the lock was taken.
+	notes streamNotes
+
 	// for stream signaling when multiple filters are set.
 	sigSubs []string
 
@@ -3498,18 +3501,17 @@ func (o *consumer) ackWait(next time.Duration) time.Duration {
 	return o.cfg.AckWait + ackWaitDelay
 }
 
-func (o *consumer) removeRedeliveredBelow(seq uint64) {
+// Lock should be held.
+func (o *consumer) removeRedeliveredBelowLocked(seq uint64) {
 	if seq == 0 {
 		return
 	}
-	o.mu.Lock()
 	for sseq := range o.rdc {
 		if sseq < seq {
 			delete(o.rdc, sseq)
 			o.removeFromRedeliverQueue(sseq)
 		}
 	}
-	o.mu.Unlock()
 
 	if o.store != nil {
 		o.store.RemoveRedeliveredBelow(seq)
@@ -3706,6 +3708,7 @@ func (o *consumer) infoWithSnapAndReply(snap bool, reply string) *ConsumerInfo {
 		})
 	}
 
+	o.processStreamNotesLocked()
 	np, err := o.checkNumPending()
 	if err != nil {
 		o.mu.Unlock()
@@ -4878,6 +4881,7 @@ func (o *consumer) processNextMsgRequest(reply string, msg, rci []byte) {
 
 	// If the request is for noWait and we have pending requests already, check if we have room.
 	if noWait {
+		o.processStreamNotesLocked()
 		msgsPending := o.numPending() + uint64(len(o.rdq))
 		// If no pending at all, decide what to do with request.
 		// If no expires was set then fail.
@@ -5216,10 +5220,16 @@ func (o *consumer) getNextMsg() (*jsPubMsg, uint64, error) {
 		// No filter here.
 		sm, sseq, err = o.mset.store.LoadNextMsg(_EMPTY_, false, fseq, &pmsg.StoreMsg)
 	}
-	if sm == nil {
+	var found uint64
+	if sm != nil {
+		found = sm.seq
+	} else {
 		pmsg.returnToPool()
 		pmsg = nil
 	}
+	// The stream stores and removes messages while we search. Account for them before we step past any, so that
+	// the num pending sent with this message has them.
+	o.processNotedMsgsLocked(found, 0)
 	// Check if we should move our o.sseq.
 	if sseq >= o.sseq {
 		// If we are moving step by step then sseq == o.sseq.
@@ -5602,6 +5612,8 @@ func (o *consumer) loopAndGatherMsgs(qch chan struct{}) {
 			return
 		}
 
+		o.processStreamNotesLocked()
+
 		// Clear last error.
 		err = nil
 
@@ -5903,13 +5915,6 @@ func (o *consumer) checkNumPendingOnEOF() {
 	}
 }
 
-// Call into streamNumPending after acquiring the consumer lock.
-func (o *consumer) streamNumPendingLocked() (uint64, error) {
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	return o.streamNumPending()
-}
-
 // Will force a set from the stream store of num pending on the consumer leader.
 // Depends on delivery policy, for last per subject we calculate differently.
 // Lock should be held.
@@ -5923,6 +5928,7 @@ func (o *consumer) streamNumPending() (uint64, error) {
 		return 0, err
 	}
 	o.npc, o.npf = int64(npc), npf
+	o.processNotedMsgsLocked(0, npf)
 	return o.numPending(), nil
 }
 
@@ -7208,35 +7214,126 @@ func (o *consumer) requestNextMsgSubject() string {
 	return o.nextMsgSubj
 }
 
+// streamNotes are left by the stream when it finds the consumer's lock taken. The consumer holds its lock while it
+// counts its pending messages or searches for its next one, which can take many seconds, and one goroutine tells all
+// consumers of a stream about its messages. So the stream doesn't wait, and the delivery loop reads the notes.
+// The stream has matched the subjects of the messages already, so their sequences are enough.
+type streamNotes struct {
+	mu      sync.Mutex
+	stored  avl.SequenceSet
+	removed avl.SequenceSet
+	recount bool   // Many messages were removed at once, without their sequences.
+	first   uint64 // The stream's first sequence after that.
+}
+
+// Notes a message for whoever holds the lock.
+func (o *consumer) noteStreamMsg(seqs *avl.SequenceSet, seq uint64) {
+	o.notes.mu.Lock()
+	seqs.Insert(seq)
+	o.notes.mu.Unlock()
+	// Only now, so that the delivery loop finds the note.
+	o.signalNewMessages()
+}
+
+// Accounts for all that the stream has noted.
+// Lock should be held.
+func (o *consumer) processStreamNotesLocked() {
+	o.processNotedMsgsLocked(0, 0)
+
+	o.notes.mu.Lock()
+	recount, first := o.notes.recount, o.notes.first
+	o.notes.recount, o.notes.first = false, 0
+	o.notes.mu.Unlock()
+	if recount {
+		o.streamNumPending()
+		o.removeRedeliveredBelowLocked(first)
+	}
+}
+
+// Accounts for the messages that the stream has noted one by one.
+// The delivery loop passes the message that it is about to deliver as found. If that one was removed, it stays noted:
+// its delivery takes it off num pending and makes it pending, and only then can its removal end that.
+// A fresh count of num pending passes its last sequence as counted. It has left out what was removed up to there.
+// Lock should be held.
+func (o *consumer) processNotedMsgsLocked(found, counted uint64) {
+	o.notes.mu.Lock()
+	stored, removed := o.notes.stored, o.notes.removed
+	o.notes.stored.Empty()
+	o.notes.removed.Empty()
+	if removed.Delete(found) {
+		o.notes.removed.Insert(found)
+	}
+	o.notes.mu.Unlock()
+
+	// A note can come in just after we stopped leading.
+	if !o.isLeader() {
+		return
+	}
+	stored.Range(func(seq uint64) bool {
+		o.processStreamSignalLocked(seq)
+		return true
+	})
+	removed.Range(func(seq uint64) bool {
+		if seq >= o.sseq && seq > counted {
+			o.npc--
+		}
+		o.processStreamRemovalLocked(seq)
+		return true
+	})
+}
+
 func (o *consumer) decStreamPending(sseq uint64, subj string) {
-	o.mu.Lock()
+	if !o.mu.TryLock() {
+		// Num pending and the pending messages are only kept on the leader.
+		if o.isLeader() {
+			o.noteStreamMsg(&o.notes.removed, sseq)
+		}
+		return
+	}
+	defer o.mu.Unlock()
 
 	// Update our cached num pending only if we think deliverMsg has not done so.
 	if sseq >= o.sseq && o.isFilteredMatch(subj) {
 		o.npc--
 	}
+	o.processStreamRemovalLocked(sseq)
+}
 
-	// Check if this message was pending.
-	p, wasPending := o.pending[sseq]
-	var rdc uint64
-	if wasPending {
-		rdc = o.deliveryCount(sseq)
+// Lock should be held.
+func (o *consumer) processStreamRemovalLocked(sseq uint64) {
+	// If it was pending process it like an ack.
+	if p, ok := o.pending[sseq]; ok {
+		// We could have the lock for the stream so do this in a go routine.
+		// TODO(dlc) - We should do this with ipq vs naked go routines.
+		// The message is gone from the stream, so scope the term to this
+		// sequence only and never ack the pending entries below it.
+		go o.processTerm(sseq, p.Sequence, o.deliveryCount(sseq), ackTermUnackedLimitsReason, _EMPTY_, true)
 	} else if _, ok := o.rdc[sseq]; ok && o.isLeader() {
 		delete(o.rdc, sseq)
 		// Pass 0 as the delivered sequence to only remove the redelivered state.
 		o.updateAcks(0, sseq, _EMPTY_, false)
 	}
+}
 
-	o.mu.Unlock()
-
-	// If it was pending process it like an ack.
-	if wasPending {
-		// We could have the lock for the stream so do this in a go routine.
-		// TODO(dlc) - We should do this with ipq vs naked go routines.
-		// The message is gone from the stream, so scope the term to this
-		// sequence only and never ack the pending entries below it.
-		go o.processTerm(sseq, p.Sequence, rdc, ackTermUnackedLimitsReason, _EMPTY_, true)
+// The stream has removed many messages at once, and first is its first sequence now.
+func (o *consumer) processStreamBulkRemoval(first uint64) {
+	if o.mu.TryLock() {
+		o.streamNumPending()
+		o.removeRedeliveredBelowLocked(first)
+		o.mu.Unlock()
+		return
 	}
+	if !o.isLeader() {
+		// Without a delivery loop, only the stored state matters.
+		if o.store != nil {
+			o.store.RemoveRedeliveredBelow(first)
+		}
+		return
+	}
+	o.notes.mu.Lock()
+	o.notes.recount, o.notes.first = true, max(o.notes.first, first)
+	o.notes.mu.Unlock()
+	o.signalNewMessages()
 }
 
 func (o *consumer) account() *Account {
@@ -7280,8 +7377,16 @@ func (o *consumer) processStreamSignal(seq uint64) {
 	if !o.leader.Load() {
 		return
 	}
-	o.mu.Lock()
+	if !o.mu.TryLock() {
+		o.noteStreamMsg(&o.notes.stored, seq)
+		return
+	}
 	defer o.mu.Unlock()
+	o.processStreamSignalLocked(seq)
+}
+
+// Lock should be held.
+func (o *consumer) processStreamSignalLocked(seq uint64) {
 	if o.mset == nil {
 		return
 	}

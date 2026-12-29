@@ -2624,3 +2624,16 @@ func addStreamInBlocks(t *testing.T, s *Server) (*stream, []*msgBlock) {
 	}
 	return mset, blks
 }
+
+// requireNoWait runs what must not wait for a busy consumer. That one stays busy until the test is through.
+func requireNoWait(t *testing.T, what string, f func() error) {
+	t.Helper()
+	done := make(chan error, 1)
+	go func() { done <- f() }()
+	select {
+	case err := <-done:
+		require_NoError(t, err)
+	case <-time.After(10 * time.Second):
+		t.Fatalf("%s waited for a busy consumer", what)
+	}
+}

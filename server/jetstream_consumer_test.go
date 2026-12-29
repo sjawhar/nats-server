@@ -15539,3 +15539,572 @@ func TestJetStreamConsumerNakPreservedAcrossUnrelatedSubjectPurge(t *testing.T) 
 	_, err = sub.Fetch(1, nats.MaxWait(200*time.Millisecond))
 	require_Error(t, err, nats.ErrTimeout)
 }
+
+// busyConsumer is a consumer of foo that counts its pending messages or searches for its next one. It waits for a
+// block of the stream, whose lock the test holds until it calls release.
+type busyConsumer struct {
+	mset      *stream
+	js        nats.JetStreamContext
+	searching bool
+	filters   []string
+	sseq      uint64             // It wants the messages from here on.
+	next      uint64             // The first of them.
+	sub       *nats.Subscription // Its messages come here.
+	other     *nats.Subscription // Those of another consumer, of the new messages of foo and live.
+	pull      func(batch int)
+	release   func()
+	result    func() *consumer // The consumer, once it is released.
+}
+
+// forEachBusyConsumer runs a test beside a consumer that counts, and beside one that searches.
+func forEachBusyConsumer(t *testing.T, update func(cfg *StreamConfig), test func(t *testing.T, b *busyConsumer)) {
+	t.Run("Counting", func(t *testing.T) { runWithBusyConsumer(t, 0, update, test) })
+	t.Run("Searching", func(t *testing.T) { runWithBusyConsumer(t, 100, update, test) })
+}
+
+// runWithBusyConsumer runs a test beside a consumer that searches, asked for as many messages as search says, or beside
+// one that counts if that is 0.
+func runWithBusyConsumer(t *testing.T, search int, update func(cfg *StreamConfig), test func(t *testing.T, b *busyConsumer)) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+	nc, js := jsClientConnect(t, s)
+	defer nc.Close()
+
+	mset, blks := addStreamInBlocks(t, s)
+	if update != nil {
+		cfg := mset.config()
+		update(&cfg)
+		require_NoError(t, mset.update(&cfg))
+	}
+	searching := search > 0
+	b := &busyConsumer{mset: mset, js: js, searching: searching, filters: []string{"foo"}, sseq: 16, next: 16}
+	held := blks[6]
+	if searching {
+		// Without its last message, the held block has none for the search.
+		_, err := mset.removeMsg(9)
+		require_NoError(t, err)
+		b.sseq, b.next, held = 8, 10, blks[2]
+	}
+	inbox := nats.NewInbox()
+	var err error
+	b.sub, err = nc.SubscribeSync(inbox)
+	require_NoError(t, err)
+	b.other = addWaitingConsumer(t, nc, mset, "OTHER", "foo", "live")
+	b.pull = func(batch int) {
+		t.Helper()
+		req := fmt.Appendf(nil, `{"batch":%d,"expires":60000000000}`, batch)
+		require_NoError(t, nc.PublishRequest("$JS.API.CONSUMER.MSG.NEXT.TEST.BUSY", inbox, req))
+	}
+
+	if searching {
+		o := b.add(t)
+		b.result = func() *consumer { return o }
+		held.mu.RLock()
+		b.release = sync.OnceFunc(held.mu.RUnlock)
+		defer b.release()
+		b.pull(search)
+	} else {
+		held.mu.RLock()
+		b.release = sync.OnceFunc(held.mu.RUnlock)
+		var o *consumer
+		var addErr error
+		added, cfg := make(chan struct{}), b.config()
+		go func() {
+			defer close(added)
+			o, addErr = mset.addConsumer(cfg)
+		}()
+		defer func() {
+			b.release()
+			<-added
+		}()
+		b.result = sync.OnceValue(func() *consumer {
+			require_ChanRead(t, added, 5*time.Second)
+			require_NoError(t, addErr)
+			b.pull(100)
+			return o
+		})
+	}
+	waitForBlockWaiter(t, held)
+	test(t, b)
+}
+
+func (b *busyConsumer) config() *ConsumerConfig {
+	return &ConsumerConfig{
+		Durable:        "BUSY",
+		FilterSubjects: b.filters,
+		DeliverPolicy:  DeliverByStartSequence,
+		OptStartSeq:    b.sseq,
+		AckPolicy:      AckExplicit,
+	}
+}
+
+func (b *busyConsumer) add(t *testing.T) *consumer {
+	t.Helper()
+	o, err := b.mset.addConsumer(b.config())
+	require_NoError(t, err)
+	return o
+}
+
+// stored returns the sequences of the messages that the consumer has to get, as the stream holds them now.
+func (b *busyConsumer) stored(t *testing.T) (seqs []uint64) {
+	t.Helper()
+	var state StreamState
+	b.mset.store.FastState(&state)
+	for seq := max(b.sseq, state.FirstSeq); seq <= state.LastSeq; seq++ {
+		var smv StoreMsg
+		sm, err := b.mset.store.LoadMsg(seq, &smv)
+		if err == errDeletedMsg || err == ErrStoreMsgNotFound {
+			continue
+		}
+		require_NoError(t, err)
+		if slices.Contains(b.filters, sm.subj) {
+			seqs = append(seqs, seq)
+		}
+	}
+	return seqs
+}
+
+// requireSignaled waits until the stream has told its consumers of all messages so far. It tells them of one message
+// after the other, so the other consumer gets the message of live when the ones before it are through.
+func (b *busyConsumer) requireSignaled(t *testing.T) {
+	t.Helper()
+	requireNoWait(t, "a publish", func() error { _, err := b.js.Publish("live", nil); return err })
+	for {
+		msg, err := b.other.NextMsg(5 * time.Second)
+		if err != nil {
+			t.Fatalf("another consumer waited for the busy one: %v", err)
+		}
+		if msg.Subject == "live" {
+			return
+		}
+	}
+}
+
+// requireAllOnce releases the consumer. It then gets each message once, and each tells how many still wait.
+func (b *busyConsumer) requireAllOnce(t *testing.T) *consumer {
+	t.Helper()
+	b.requireSignaled(t)
+	b.release()
+	want := b.stored(t)
+	o := b.result()
+	for i, seq := range want {
+		msg, err := b.sub.NextMsg(5 * time.Second)
+		require_NoError(t, err)
+		sseq, _, _, _, pending := ackReplyInfo(msg.Reply)
+		require_Equal(t, sseq, seq)
+		require_Equal(t, pending, uint64(len(want)-1-i))
+	}
+	info := o.info()
+	require_Equal(t, info.NumPending, 0)
+	require_Equal(t, info.NumAckPending, len(want))
+	require_Equal(t, info.Delivered.Consumer, uint64(len(want)))
+	return o
+}
+
+// addWaitingConsumer adds a consumer of new messages, and a pull request that waits for them.
+func addWaitingConsumer(t *testing.T, nc *nats.Conn, mset *stream, name string, filters ...string) *nats.Subscription {
+	t.Helper()
+	o, err := mset.addConsumer(&ConsumerConfig{Durable: name, FilterSubjects: filters, DeliverPolicy: DeliverNew, AckPolicy: AckExplicit})
+	require_NoError(t, err)
+	inbox := nats.NewInbox()
+	sub, err := nc.SubscribeSync(inbox)
+	require_NoError(t, err)
+	require_NoError(t, nc.PublishRequest("$JS.API.CONSUMER.MSG.NEXT.TEST."+name, inbox, []byte(`{"batch":100,"expires":60000000000}`)))
+	checkFor(t, 5*time.Second, time.Millisecond, func() error {
+		o.mu.RLock()
+		defer o.mu.RUnlock()
+		if o.waiting.isEmpty() {
+			return errors.New("the pull request has not arrived")
+		}
+		return nil
+	})
+	return sub
+}
+
+// requireNoWaitForConsumers adds a consumer, publishes, removes the consumer and publishes, beside a busy consumer
+// that a message or a removal has come for. Whoever adds or removes one takes the stream's lock and then waits for the
+// list of consumers, so whoever keeps the list while it waits for the busy one stops every write.
+func requireNoWaitForConsumers(t *testing.T, mset *stream, js nats.JetStreamContext) {
+	t.Helper()
+	// Give what waits for the busy consumer time to take the list, if it does.
+	_ = checkForErr(500*time.Millisecond, time.Millisecond, func() error {
+		if mset.clsMu.TryLock() {
+			mset.clsMu.Unlock()
+			return errors.New("the list is free")
+		}
+		return nil
+	})
+	publish := func() error { _, err := js.Publish("bar", nil); return err }
+	var o *consumer
+	requireNoWait(t, "a new consumer", func() (err error) {
+		o, err = mset.addConsumer(&ConsumerConfig{Durable: "NEW", FilterSubject: "bar", AckPolicy: AckExplicit})
+		return err
+	})
+	requireNoWait(t, "a publish", publish)
+	requireNoWait(t, "the removal of a consumer", func() error { return o.delete() })
+	requireNoWait(t, "a publish", publish)
+}
+
+func TestJetStreamConsumerBusyDoesNotDelayNewMessages(t *testing.T) {
+	forEachBusyConsumer(t, nil, func(t *testing.T, b *busyConsumer) {
+		// The first message can get to the other consumer before the stream comes to the busy one.
+		for _, data := range []string{"1", "2"} {
+			requireNoWait(t, "a publish", func() error { _, err := b.js.Publish("foo", []byte(data)); return err })
+			msg, err := b.other.NextMsg(5 * time.Second)
+			if err != nil {
+				t.Fatalf("message %s to another consumer waited for the busy one: %v", data, err)
+			}
+			require_Equal(t, string(msg.Data), data)
+		}
+		b.requireAllOnce(t)
+	})
+}
+
+func TestJetStreamConsumerBusyDoesNotDelayOtherConsumersChanges(t *testing.T) {
+	forEachBusyConsumer(t, nil, func(t *testing.T, b *busyConsumer) {
+		_, err := b.js.Publish("foo", nil)
+		require_NoError(t, err)
+		requireNoWaitForConsumers(t, b.mset, b.js)
+		b.requireAllOnce(t)
+	})
+}
+
+func TestJetStreamConsumerBusyDoesNotDelayRemovals(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		update func(cfg *StreamConfig)
+		remove func(t *testing.T, b *busyConsumer) error
+	}{
+		{"Request", nil, func(_ *testing.T, b *busyConsumer) error {
+			return b.js.DeleteMsg("TEST", b.next)
+		}},
+		{"Age", func(cfg *StreamConfig) { cfg.AllowMsgTTL = true }, func(t *testing.T, b *busyConsumer) error {
+			msg := nats.NewMsg("foo")
+			msg.Header.Set(JSMessageTTL, "1s")
+			ack, err := b.js.PublishMsg(msg)
+			if err != nil {
+				return err
+			}
+			// The callback for a removal comes right after it.
+			return checkForErr(10*time.Second, 10*time.Millisecond, func() error {
+				var smv StoreMsg
+				if _, err := b.mset.store.LoadMsg(ack.Sequence, &smv); err != errDeletedMsg && err != ErrStoreMsgNotFound {
+					return fmt.Errorf("the message is still there: %v", err)
+				}
+				return nil
+			})
+		}},
+		{"Limit", func(cfg *StreamConfig) { cfg.MaxMsgsPer = 16 }, func(_ *testing.T, b *busyConsumer) error {
+			for b.mset.store.SubjectsTotals("foo")["foo"] < 16 {
+				if _, err := b.js.Publish("foo", nil); err != nil {
+					return err
+				}
+			}
+			_, err := b.js.Publish("foo", nil)
+			return err
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			forEachBusyConsumer(t, test.update, func(t *testing.T, b *busyConsumer) {
+				before := b.mset.state().NumDeleted + int(b.mset.state().FirstSeq)
+				requireNoWait(t, "a removal", func() error { return test.remove(t, b) })
+				require_Equal(t, b.mset.state().NumDeleted+int(b.mset.state().FirstSeq), before+1)
+				requireNoWaitForConsumers(t, b.mset, b.js)
+				b.requireAllOnce(t)
+			})
+		})
+	}
+}
+
+// Messages come and go on both sides of the block that the consumer stands at.
+func TestJetStreamConsumerNumPendingAfterChangesWhileBusy(t *testing.T) {
+	forEachBusyConsumer(t, nil, func(t *testing.T, b *busyConsumer) {
+		for i := range uint64(6) {
+			requireNoWait(t, "a publish", func() error { _, err := b.js.Publish("foo", nil); return err })
+			remove := []uint64{b.next, 1, 22, 2, 25, 23}[i]
+			requireNoWait(t, "a removal", func() error { return b.js.DeleteMsg("TEST", remove) })
+		}
+		o := b.requireAllOnce(t)
+		require_Equal(t, o.info().Delivered.Stream, 30)
+	})
+}
+
+// A consumer that is removed while messages and removals wait for it takes nothing with it.
+func TestJetStreamConsumerRemovedWhileBusy(t *testing.T) {
+	forEachBusyConsumer(t, nil, func(t *testing.T, b *busyConsumer) {
+		requireNoWait(t, "a publish", func() error { _, err := b.js.Publish("foo", nil); return err })
+		requireNoWait(t, "a removal", func() error { return b.js.DeleteMsg("TEST", b.next) })
+		b.requireSignaled(t)
+		o := b.mset.lookupConsumer("BUSY")
+		require_NotNil(t, o)
+		deleted := make(chan error, 1)
+		go func() { deleted <- o.delete() }()
+		requireNoWaitForConsumers(t, b.mset, b.js)
+		b.release()
+		require_NoError(t, require_ChanRead(t, deleted, 5*time.Second))
+		require_True(t, b.mset.lookupConsumer("BUSY") == nil)
+
+		requireNoWait(t, "a publish", func() error { _, err := b.js.Publish("foo", nil); return err })
+		b.requireSignaled(t)
+		require_Equal(t, b.add(t).info().NumPending, uint64(len(b.stored(t))))
+	})
+}
+
+// A consumer that has let go of its lock waits for the next signal. The one that has found the lock taken wakes it.
+func TestJetStreamConsumerIsWokenByASignalThatFoundItsLockTaken(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+	nc, js := jsClientConnect(t, s)
+	defer nc.Close()
+
+	mset, _ := addStreamInBlocks(t, s)
+	waiting := addWaitingConsumer(t, nc, mset, "BUSY", "foo")
+	b := &busyConsumer{mset: mset, js: js, other: addWaitingConsumer(t, nc, mset, "OTHER", "foo", "live")}
+	o := mset.lookupConsumer("BUSY")
+	o.mu.Lock()
+	unlock := sync.OnceFunc(o.mu.Unlock)
+	defer unlock()
+	_, err := js.Publish("foo", []byte("1"))
+	require_NoError(t, err)
+	b.requireSignaled(t)
+	unlock()
+	msg, err := waiting.NextMsg(5 * time.Second)
+	require_NoError(t, err)
+	require_Equal(t, string(msg.Data), "1")
+}
+
+// The delivery loop steps past a removed message. That one is off num pending although its removal found the
+// consumer's lock taken.
+func TestJetStreamConsumerCountsARemovalBeforeSteppingPastIt(t *testing.T) {
+	for _, policy := range []DeliverPolicy{DeliverAll, DeliverLastPerSubject} {
+		t.Run(policy.String(), func(t *testing.T) {
+			s := RunBasicJetStreamServer(t)
+			defer s.Shutdown()
+			nc, _ := jsClientConnect(t, s)
+			defer nc.Close()
+
+			mset, err := s.globalAccount().addStream(&StreamConfig{Name: "TEST", Subjects: []string{"foo.*"}, Storage: FileStorage})
+			require_NoError(t, err)
+			for seq := 1; seq <= 4; seq++ {
+				require_NoError(t, mset.processJetStreamMsg(fmt.Sprintf("foo.%d", seq), _EMPTY_, nil, nil, 0, 0, nil, false, true))
+			}
+			o, err := mset.addConsumer(&ConsumerConfig{Durable: "C", FilterSubject: "foo.*", DeliverPolicy: policy, AckPolicy: AckExplicit})
+			require_NoError(t, err)
+			inbox := nats.NewInbox()
+			sub, err := nc.SubscribeSync(inbox)
+			require_NoError(t, err)
+
+			o.mu.Lock()
+			unlock := sync.OnceFunc(o.mu.Unlock)
+			defer unlock()
+			requireNoWait(t, "a removal", func() error { _, err := mset.removeMsg(2); return err })
+			unlock()
+			require_NoError(t, nc.PublishRequest("$JS.API.CONSUMER.MSG.NEXT.TEST.C", inbox, []byte(`{"batch":10,"expires":60000000000}`)))
+			for i, want := range []uint64{1, 3, 4} {
+				msg, err := sub.NextMsg(5 * time.Second)
+				require_NoError(t, err)
+				sseq, _, _, _, pending := ackReplyInfo(msg.Reply)
+				require_Equal(t, sseq, want)
+				require_Equal(t, pending, uint64(2-i))
+			}
+		})
+	}
+}
+
+// A message can be removed after the search has read it. It is delivered then, and it is taken off num pending once
+// and doesn't stay pending.
+func TestJetStreamConsumerCountsAMessageRemovedAtItsDeliveryOnce(t *testing.T) {
+	runWithBusyConsumer(t, 100, nil, func(t *testing.T, b *busyConsumer) {
+		// The message stays in the store, so that the search finds it.
+		o := b.result()
+		requireNoWait(t, "a removal", func() error { o.decStreamPending(b.next, "foo"); return nil })
+		b.release()
+		want := b.stored(t)
+		for i, seq := range want {
+			msg, err := b.sub.NextMsg(5 * time.Second)
+			require_NoError(t, err)
+			sseq, _, _, _, pending := ackReplyInfo(msg.Reply)
+			require_Equal(t, sseq, seq)
+			require_Equal(t, pending, uint64(len(want)-1-i))
+		}
+		checkFor(t, 5*time.Second, time.Millisecond, func() error {
+			if n := o.info().NumAckPending; n != len(want)-1 {
+				return fmt.Errorf("%d messages are pending, want %d", n, len(want)-1)
+			}
+			return nil
+		})
+	})
+}
+
+// Whoever asks for num pending gets a number with what came while the consumer was busy, also when the consumer's own
+// loops have not seen to that yet.
+func TestJetStreamConsumerNumPendingIncludesWhatCameWhileBusy(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+	nc, js := jsClientConnect(t, s)
+	defer nc.Close()
+
+	mset, _ := addStreamInBlocks(t, s)
+	b := &busyConsumer{mset: mset, js: js, filters: []string{"foo"}, sseq: 22, other: addWaitingConsumer(t, nc, mset, "OTHER", "foo", "live")}
+	o := b.add(t)
+
+	change := func(f func()) {
+		t.Helper()
+		o.mu.Lock()
+		unlock := sync.OnceFunc(o.mu.Unlock)
+		defer unlock()
+		// Without its loops, the consumer sees to nothing by itself.
+		if o.qch != nil {
+			close(o.qch)
+			o.qch = nil
+			time.Sleep(100 * time.Millisecond)
+		}
+		f()
+		b.requireSignaled(t)
+	}
+	change(func() {
+		_, err := js.Publish("foo", nil)
+		require_NoError(t, err)
+	})
+	require_Equal(t, o.info().NumPending, uint64(len(b.stored(t))))
+
+	change(func() {
+		for _, seq := range b.stored(t) {
+			requireNoWait(t, "a removal", func() error { return js.DeleteMsg("TEST", seq) })
+		}
+	})
+	sub := natsSubSync(t, nc, "nowait")
+	natsFlush(t, nc)
+	o.processNextMsgRequest("nowait", []byte(`{"batch":1,"no_wait":true}`), nil)
+	msg, err := sub.NextMsg(5 * time.Second)
+	require_NoError(t, err)
+	require_Equal(t, msg.Header.Get("Status"), "404")
+}
+
+// The removal of whole blocks has every consumer count its pending messages again.
+func TestJetStreamConsumerBusyDoesNotDelayRemovalOfBlocks(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		remove func(mset *stream) error
+	}{
+		{"Compact", func(mset *stream) error { _, err := mset.store.Compact(20); return err }},
+		{"Limit", func(mset *stream) error {
+			cfg := mset.config()
+			cfg.MaxMsgs = 5
+			return mset.update(&cfg)
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			s := RunBasicJetStreamServer(t)
+			defer s.Shutdown()
+			nc, js := jsClientConnect(t, s)
+			defer nc.Close()
+
+			mset, _ := addStreamInBlocks(t, s)
+			b := &busyConsumer{mset: mset, js: js, filters: []string{"foo"}, sseq: 16}
+			o := b.add(t)
+			idle, err := mset.addConsumer(&ConsumerConfig{Durable: "IDLE", FilterSubject: "foo", AckPolicy: AckExplicit})
+			require_NoError(t, err)
+			require_Equal(t, o.info().NumPending, 6)
+			require_Equal(t, idle.info().NumPending, 16)
+
+			// The store waits for each block at times, so the consumer's lock stands for its count or search here.
+			o.mu.Lock()
+			unlock := sync.OnceFunc(o.mu.Unlock)
+			defer unlock()
+			o.rdc = map[uint64]uint64{16: 1, 22: 1}
+			requireNoWait(t, "the removal of blocks", func() error { return test.remove(mset) })
+			require_Equal(t, mset.state().FirstSeq, 20)
+			require_Equal(t, idle.info().NumPending, 3)
+			requireNoWaitForConsumers(t, mset, js)
+			unlock()
+
+			// The consumer sees to it by itself, and forgets the redelivery of the message that is gone.
+			var state StreamState
+			mset.store.FastState(&state)
+			require_Equal(t, state.LastSeq, 26)
+			want := int64(len(b.stored(t)))
+			checkFor(t, 5*time.Second, time.Millisecond, func() error {
+				o.mu.RLock()
+				defer o.mu.RUnlock()
+				if _, ok := o.rdc[16]; ok || len(o.rdc) != 1 || o.npc != want {
+					return fmt.Errorf("%d messages are pending, want %d; redelivered: %v", o.npc, want, o.rdc)
+				}
+				return nil
+			})
+		})
+	}
+}
+
+// Without anyone to deliver to, a consumer still accounts for what came while its lock was taken, each time.
+func TestJetStreamConsumerWithoutInterestAccountsForWhatCameWhileBusy(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		update func(cfg *ConsumerConfig)
+	}{
+		{"Pull", func(cfg *ConsumerConfig) {}},
+		{"Push", func(cfg *ConsumerConfig) { cfg.DeliverSubject = "deliver" }},
+		{"Ordered", func(cfg *ConsumerConfig) {
+			cfg.DeliverSubject, cfg.AckPolicy, cfg.MaxDeliver = "deliver", AckNone, 1
+			cfg.FlowControl, cfg.Heartbeat, cfg.MemoryStorage = true, 5*time.Second, true
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			s := RunBasicJetStreamServer(t)
+			defer s.Shutdown()
+			nc, js := jsClientConnect(t, s)
+			defer nc.Close()
+
+			mset, _ := addStreamInBlocks(t, s)
+			b := &busyConsumer{mset: mset, js: js, filters: []string{"foo"}, sseq: 16, other: addWaitingConsumer(t, nc, mset, "OTHER", "foo", "live")}
+			cfg := b.config()
+			test.update(cfg)
+			o, err := mset.addConsumer(cfg)
+			require_NoError(t, err)
+
+			for range 3 {
+				func() {
+					o.mu.Lock()
+					defer o.mu.Unlock()
+					ack, err := js.Publish("foo", nil)
+					require_NoError(t, err)
+					_, err = js.Publish("foo", nil)
+					require_NoError(t, err)
+					requireNoWait(t, "a removal", func() error { return js.DeleteMsg("TEST", ack.Sequence) })
+					b.requireSignaled(t)
+				}()
+				want := int64(len(b.stored(t)))
+				checkFor(t, 5*time.Second, time.Millisecond, func() error {
+					o.mu.RLock()
+					defer o.mu.RUnlock()
+					if o.npc != want {
+						return fmt.Errorf("%d messages are pending, want %d", o.npc, want)
+					}
+					return nil
+				})
+			}
+
+			inbox := "deliver"
+			if cfg.DeliverSubject == _EMPTY_ {
+				inbox = nats.NewInbox()
+			}
+			sub, err := nc.SubscribeSync(inbox)
+			require_NoError(t, err)
+			if cfg.DeliverSubject == _EMPTY_ {
+				require_NoError(t, nc.PublishRequest("$JS.API.CONSUMER.MSG.NEXT.TEST.BUSY", inbox, []byte(`{"batch":100,"expires":60000000000}`)))
+			}
+			want := b.stored(t)
+			for i := 0; i < len(want); {
+				msg, err := sub.NextMsg(5 * time.Second)
+				require_NoError(t, err)
+				if msg.Header.Get("Status") != _EMPTY_ {
+					continue
+				}
+				sseq, _, _, _, pending := ackReplyInfo(msg.Reply)
+				require_Equal(t, sseq, want[i])
+				require_Equal(t, pending, uint64(len(want)-1-i))
+				i++
+			}
+		})
+	}
+}
