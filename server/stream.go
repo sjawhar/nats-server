@@ -7309,6 +7309,16 @@ func (mset *stream) processJetStreamMsgWithBatch(subject, reply string, hdr, msg
 		var sources CounterSources
 		var smv StoreMsg
 		sm, err := store.LoadLastMsg(subject, &smv)
+		if err != nil && !isMsgGone(err) {
+			// Without its last value the counter would start anew.
+			if canRespond {
+				resp.PubAck = &PubAck{Stream: name}
+				resp.Error = NewJSStreamStoreFailedError(err, Unless(err))
+				b, _ := json.Marshal(resp)
+				outq.sendMsg(reply, b)
+			}
+			return err
+		}
 		if err == nil && sm != nil {
 			var val CounterValue
 			// Return an error if the counter is broken somehow.
