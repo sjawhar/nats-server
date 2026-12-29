@@ -1406,7 +1406,8 @@ func (a *Account) EnableJetStream(limits map[string]JetStreamAccountLimits, tq c
 						mset.stop(false, false)
 					}
 
-					// Fake a consumer, so we can respond to API requests as single-server.
+					// Fake a consumer, so we can respond to API requests as single-server. It has the name of its directory,
+					// since the one in the metadata can be empty for an ephemeral.
 					o := &consumer{
 						mset:          mset,
 						js:            s.getJetStream(),
@@ -1417,7 +1418,7 @@ func (a *Account) EnableJetStream(limits map[string]JetStreamAccountLimits, tq c
 						sourcing:      cfg.Sourcing,
 						active:        false,
 						stream:        mset.name(),
-						name:          cfg.Name,
+						name:          ofi.Name(),
 						dseq:          1,
 						sseq:          1,
 						created:       time.Now().UTC(),

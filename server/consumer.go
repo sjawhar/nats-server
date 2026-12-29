@@ -6976,6 +6976,37 @@ func (o *consumer) isClosed() bool {
 	return o.closed
 }
 
+// deleteOffline deletes a consumer that a single server lists but can't run. It never had a store, so this moves its
+// directory out of reach of its name like the delete of a store does. The next start removes it if we can't.
+func (o *consumer) deleteOffline() error {
+	o.mu.RLock()
+	s, mset, name := o.srv, o.mset, o.name
+	o.mu.RUnlock()
+	dios := s.diskIOSemaphore()
+
+	// Hold the lock from the check to the end of the move, or the name can be another consumer's by then. The stream is
+	// stopped, so nothing that is urgent waits for us.
+	mset.mu.Lock()
+	if mset.consumers[name] != o {
+		mset.mu.Unlock()
+		return nil
+	}
+	sdir := filepath.Join(mset.jsa.storeDir, streamsDir, mset.cfg.Name)
+	deleted := filepath.Join(sdir, deletedConsumerPre+nuid.Next())
+	err := renameWithOptionalSync(dios, filepath.Join(sdir, consumerDir, name), deleted, s.getOpts().SyncAlways)
+	if err != nil && !os.IsNotExist(err) {
+		mset.mu.Unlock()
+		return err
+	}
+	mset.removeConsumer(o)
+	mset.mu.Unlock()
+
+	if err := removeAllWithRetry(dios, deleted); err != nil {
+		s.Warnf("Could not remove directory %q of a deleted consumer: %v", deleted, err)
+	}
+	return nil
+}
+
 func (o *consumer) stopWithFlags(dflag, sdflag, doSignal, advisory bool) error {
 	// If dflag is true determine if we are still assigned.
 	var isAssigned bool
@@ -7001,9 +7032,13 @@ func (o *consumer) stopWithFlags(dflag, sdflag, doSignal, advisory bool) error {
 
 	o.mu.Lock()
 	if o.closed {
-		stopped := !o.deleted && o.offlineReason == _EMPTY_
+		offline, stopped := o.offlineReason != _EMPTY_, !o.deleted
 		o.mu.Unlock()
-		if dflag && !sdflag && stopped {
+		if !dflag || sdflag {
+			return nil
+		} else if offline {
+			return o.deleteOffline()
+		} else if stopped {
 			// A stop came before us, so this must not pass for a delete.
 			return errConsumerClosed
 		}

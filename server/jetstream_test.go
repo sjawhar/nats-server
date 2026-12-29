@@ -24789,6 +24789,18 @@ func TestJetStreamOfflineStreamAndConsumerAfterDowngrade(t *testing.T) {
 	})
 	require_NoError(t, err)
 	meta := filepath.Join(o.store.(*consumerFileStore).odir, JetStreamMetaFile)
+	o, err = mset.addConsumer(&ConsumerConfig{
+		Durable:  "UNNAMED",
+		Metadata: map[string]string{"_nats.req.level": strconv.Itoa(math.MaxInt)},
+	})
+	require_NoError(t, err)
+	// As an earlier server wrote it for an ephemeral that it had recovered.
+	unnamed := o.store.(*consumerFileStore)
+	unnamed.mu.Lock()
+	unnamed.cfg.Name = _EMPTY_
+	err = unnamed.writeConsumerMeta()
+	unnamed.mu.Unlock()
+	require_NoError(t, err)
 
 	s.Shutdown()
 	// As if the server had stopped between the two steps of writing the consumer's metadata.
@@ -24828,7 +24840,17 @@ func TestJetStreamOfflineStreamAndConsumerAfterDowngrade(t *testing.T) {
 	require_NoError(t, err)
 	require_True(t, mset.closed.Load())
 	require_Equal(t, mset.offlineReason, offlineReason)
-	require_Len(t, len(mset.getPublicConsumers()), 1)
+	require_Len(t, len(mset.getPublicConsumers()), 2)
+	odir := filepath.Dir(filepath.Dir(meta))
+	for _, names := range [][]string{{"INTERRUPTED", "UNNAMED"}, {"UNNAMED"}} {
+		o := mset.lookupConsumer(names[0])
+		require_NotNil(t, o)
+		require_NoError(t, o.delete())
+		require_Len(t, len(mset.getPublicConsumers()), len(names)-1)
+		left, err := os.ReadDir(odir)
+		require_NoError(t, err)
+		require_Len(t, len(left), len(names)-1)
+	}
 	require_NoError(t, mset.delete())
 
 	s.Shutdown()
@@ -24887,13 +24909,23 @@ func TestJetStreamOfflineStreamAndConsumerAfterDowngrade(t *testing.T) {
 	require_Len(t, len(cl.Offline), 1)
 	require_Equal(t, cl.Offline["DowngradeConsumerTest"], offlineReason)
 
-	// The delete of an offline consumer is answered with success.
+	// A delete of an offline consumer deletes it, so the stream can run again.
 	var cd JSApiConsumerDeleteResponse
 	msg, err = nc.Request(fmt.Sprintf(JSApiConsumerDeleteT, "DowngradeConsumerTest", "DowngradeConsumerTest"), nil, time.Second)
 	require_NoError(t, err)
 	require_NoError(t, json.Unmarshal(msg.Data, &cd))
 	require_True(t, cd.Error == nil)
 	require_True(t, cd.Success)
+	require_Len(t, len(mset.getPublicConsumers()), 0)
+
+	s.Shutdown()
+	s = RunJetStreamServerOnPort(port, sd)
+	defer s.Shutdown()
+
+	mset, err = s.globalAccount().lookupStream("DowngradeConsumerTest")
+	require_NoError(t, err)
+	require_False(t, mset.closed.Load())
+	require_Len(t, len(mset.getPublicConsumers()), 0)
 }
 
 func TestJetStreamOfflineConsumerWithUnknownEnumAfterDowngrade(t *testing.T) {
