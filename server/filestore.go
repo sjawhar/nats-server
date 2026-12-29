@@ -280,6 +280,12 @@ type msgBlock struct {
 	ttls        uint64 // How many msgs have TTLs?
 	schedules   uint64 // How many msgs have schedules?
 
+	// Lets a walk over all blocks read their state without waiting for the blocks that are being loaded, since a load
+	// holds mu during the disk access. A change of first, last, bytes, msgs, dmap, ttls or schedules needs mu, and also
+	// stmu unless the store's lock is held for writing. With the store's lock held, stmu alone is enough to read them.
+	// Taken after the store's lock and mu, and never held during a disk access.
+	stmu sync.RWMutex
+
 	// Used to mock write failures.
 	mockWriteErr bool
 }
@@ -1738,9 +1744,11 @@ func (mb *msgBlock) rebuildStateLocked() (*LostStreamData, []uint64, error) {
 				}
 			}
 			// Clear invalid state. We will let this blk be added in here.
+			mb.stmu.Lock()
 			mb.msgs, mb.bytes, mb.rbytes, mb.fss = 0, 0, 0, nil
 			mb.dmap.Empty()
 			atomic.StoreUint64(&mb.first.seq, atomic.LoadUint64(&mb.last.seq)+1)
+			mb.stmu.Unlock()
 		}
 		return ld, nil, nil
 	}
@@ -1761,7 +1769,64 @@ func (mb *msgBlock) rebuildStateLocked() (*LostStreamData, []uint64, error) {
 
 // Lock should be held.
 func (mb *msgBlock) rebuildStateFromBufLocked(buf []byte, allowTruncate bool) (*LostStreamData, []uint64, error) {
-	var err error
+	ld, tombstones, end, err := mb.rebuildStateFromRecordsLocked(buf)
+	// There are cases where we're not allowed to truncate, like when converting the block's cipher.
+	if err != nil && allowTruncate {
+		if err = mb.truncateRecordsLocked(buf[:end]); err != nil {
+			return nil, nil, err
+		}
+	}
+	return ld, tombstones, err
+}
+
+// truncateRecordsLocked cuts the file to the records in buf, which are its first ones, decrypted and decompressed.
+// Lock should be held.
+func (mb *msgBlock) truncateRecordsLocked(buf []byte) error {
+	// Rewrite a compressed or encrypted block, buf doesn't tell where its records end in the file.
+	// That also restarts the block's keystream at its new end.
+	if mb.cmp != NoCompression || mb.bek != nil {
+		// An empty block can't be compressed, it's written empty.
+		if err := mb.atomicOverwriteFile(buf, mb.cmp != NoCompression && len(buf) > 0); err != nil {
+			return err
+		}
+		if len(buf) >= checksumSize {
+			copy(mb.lchk[0:], buf[len(buf)-checksumSize:])
+		}
+		return nil
+	}
+	fd := mb.mfd
+	if fd == nil {
+		var err error
+		mb.fs.dios.acquire()
+		fd, err = os.OpenFile(mb.mfn, os.O_RDWR, defaultFilePerms)
+		mb.fs.dios.release()
+		if err != nil {
+			return nil
+		}
+		defer fd.Close()
+	}
+	if err := fd.Truncate(int64(len(buf))); err != nil {
+		return err
+	}
+
+	// Update our checksum.
+	if len(buf) >= 8 {
+		var lchk [8]byte
+		if _, err := fd.ReadAt(lchk[:], int64(len(buf)-8)); err != nil {
+			return err
+		}
+		copy(mb.lchk[0:], lchk[:])
+	}
+	return fd.Sync()
+}
+
+// rebuildStateFromRecordsLocked takes the block's state from the records in buf. At a bad record it stops, and returns
+// an error and where the good records end.
+// Lock should be held.
+func (mb *msgBlock) rebuildStateFromRecordsLocked(buf []byte) (ld *LostStreamData, tombstones []uint64, end uint32, err error) {
+	mb.stmu.Lock()
+	defer mb.stmu.Unlock()
+
 	startLastSeq := atomic.LoadUint64(&mb.last.seq)
 
 	// Clear state we need to rebuild.
@@ -1781,7 +1846,6 @@ func (mb *msgBlock) rebuildStateFromBufLocked(buf []byte, allowTruncate bool) (*
 
 	// For tombstones that we find and collect.
 	var (
-		tombstones      []uint64
 		maxTombstoneSeq uint64
 		maxTombstoneTs  int64
 	)
@@ -1806,52 +1870,6 @@ func (mb *msgBlock) rebuildStateFromBufLocked(buf []byte, allowTruncate bool) (*
 	}()
 
 	var le = binary.LittleEndian
-
-	// There are cases where we're not allowed to truncate, like when converting the block's cipher.
-	truncate := func(index uint32) error {
-		// The index is into the decrypted and decompressed block, so rewrite it with the records before it.
-		// That also restarts the block's keystream at its new end.
-		if mb.cmp != NoCompression || mb.bek != nil {
-			// An empty block can't be compressed, it's written empty.
-			if err := mb.atomicOverwriteFile(buf[:index], mb.cmp != NoCompression && index > 0); err != nil {
-				return err
-			}
-			if index >= checksumSize {
-				copy(mb.lchk[0:], buf[index-checksumSize:index])
-			}
-			return nil
-		}
-		var fd *os.File
-		if mb.mfd != nil {
-			fd = mb.mfd
-		} else {
-			mb.fs.dios.acquire()
-			fd, err = os.OpenFile(mb.mfn, os.O_RDWR, defaultFilePerms)
-			mb.fs.dios.release()
-			if err == nil {
-				defer fd.Close()
-			}
-		}
-		if fd == nil {
-			return nil
-		}
-		if err := fd.Truncate(int64(index)); err != nil {
-			return err
-		}
-
-		// Update our checksum.
-		if index >= 8 {
-			var lchk [8]byte
-			if _, err = fd.ReadAt(lchk[:], int64(index-8)); err != nil {
-				return err
-			}
-			copy(mb.lchk[0:], lchk[:])
-		}
-		if err = fd.Sync(); err != nil {
-			return err
-		}
-		return nil
-	}
 
 	gatherLost := func(lb uint32) *LostStreamData {
 		var ld LostStreamData
@@ -1886,12 +1904,7 @@ func (mb *msgBlock) rebuildStateFromBufLocked(buf []byte, allowTruncate bool) (*
 	for index, lbuf := uint32(0), uint32(len(buf)); index < lbuf; {
 		if index+msgHdrSize > lbuf {
 			err = errBadMsg{mb.mfn, fmt.Sprintf("message overrun (index %d lbuf %d)", index, lbuf)}
-			if allowTruncate {
-				if err = truncate(index); err != nil {
-					return nil, nil, err
-				}
-			}
-			return gatherLost(lbuf - index), tombstones, err
+			return gatherLost(lbuf - index), tombstones, index, err
 		}
 
 		hdr := buf[index : index+msgHdrSize]
@@ -1908,12 +1921,7 @@ func (mb *msgBlock) rebuildStateFromBufLocked(buf []byte, allowTruncate bool) (*
 		// Do some quick sanity checks here.
 		if dlen < 0 || shlen > (dlen-recordHashSize) || dlen > int(rl) || index+rl > lbuf || rl > rlBadThresh {
 			err = errBadMsg{mb.mfn, fmt.Sprintf("sanity check failed (dlen %d slen %d rl %d index %d lbuf %d)", dlen, slen, rl, index, lbuf)}
-			if allowTruncate {
-				if err = truncate(index); err != nil {
-					return nil, nil, err
-				}
-			}
-			return gatherLost(lbuf - index), tombstones, err
+			return gatherLost(lbuf - index), tombstones, index, err
 		}
 
 		// Check for checksum failures before additional processing.
@@ -1930,12 +1938,7 @@ func (mb *msgBlock) rebuildStateFromBufLocked(buf []byte, allowTruncate bool) (*
 		checksum := mb.hh.Sum(hb[:0])
 		if !bytes.Equal(checksum, data[len(data)-recordHashSize:]) {
 			err = errBadMsg{mb.mfn, "invalid checksum"}
-			if allowTruncate {
-				if err = truncate(index); err != nil {
-					return nil, nil, err
-				}
-			}
-			return gatherLost(lbuf - index), tombstones, err
+			return gatherLost(lbuf - index), tombstones, index, err
 		}
 		copy(mb.lchk[0:], checksum)
 
@@ -2016,7 +2019,7 @@ func (mb *msgBlock) rebuildStateFromBufLocked(buf []byte, allowTruncate bool) (*
 		}
 	}
 
-	return nil, tombstones, nil
+	return nil, tombstones, uint32(len(buf)), nil
 }
 
 // For doing warn logging.
@@ -7079,8 +7082,7 @@ func (mb *msgBlock) compactWithFloor(floor uint64, fsDmap *interiorDeletes) erro
 	defer recycleMsgBlockBuf(nbuf)
 
 	var le = binary.LittleEndian
-	var firstSet bool
-	var last uint64
+	var first, last uint64
 	var lastTime int64
 	var msgs uint64
 
@@ -7128,9 +7130,8 @@ func (mb *msgBlock) compactWithFloor(floor uint64, fsDmap *interiorDeletes) erro
 				// Normal message here.
 				msgs++
 				nbuf = append(nbuf, buf[index:index+rl]...)
-				if !firstSet {
-					firstSet = true
-					atomic.StoreUint64(&mb.first.seq, seq)
+				if first == 0 {
+					first = seq
 				}
 				if seq >= last {
 					last, lastTime = seq, ts
@@ -7177,23 +7178,12 @@ func (mb *msgBlock) compactWithFloor(floor uint64, fsDmap *interiorDeletes) erro
 
 	// Block selection reads last.seq without mb.mu, so publish it only
 	// after the replacement file is installed.
+	mb.stmu.Lock()
 	if msgs > 0 {
+		atomic.StoreUint64(&mb.first.seq, first)
 		atomic.StoreUint64(&mb.last.seq, last)
 		mb.last.ts = lastTime
 	}
-
-	// Make sure to sync if we have not done so yet
-	mb.needSync.Store(!sync)
-
-	// Capture the updated rbytes.
-	if rbytes := uint64(len(nbuf)); rbytes == mb.rbytes {
-		// No change, so set our noCompact bool here to avoid attempting to continually compress in syncBlocks.
-		mb.noCompact = true
-	} else {
-		mb.rbytes = rbytes
-	}
-	mb.cbytes = mb.bytes
-
 	// Remove any seqs from the beginning of the blk.
 	for seq, nfseq := fseq, atomic.LoadUint64(&mb.first.seq); seq < nfseq; seq++ {
 		mb.dmap.Delete(seq)
@@ -7209,6 +7199,20 @@ func (mb *msgBlock) compactWithFloor(floor uint64, fsDmap *interiorDeletes) erro
 		mb.last.ts = 0
 		mb.dmap.Empty()
 	}
+	mb.stmu.Unlock()
+
+	// Make sure to sync if we have not done so yet
+	mb.needSync.Store(!sync)
+
+	// Capture the updated rbytes.
+	if rbytes := uint64(len(nbuf)); rbytes == mb.rbytes {
+		// No change, so set our noCompact bool here to avoid attempting to continually compress in syncBlocks.
+		mb.noCompact = true
+	} else {
+		mb.rbytes = rbytes
+	}
+	mb.cbytes = mb.bytes
+
 	// Make sure we clear the cache since no longer valid.
 	mb.clearCacheAndOffset()
 	// If we entered with the msgs loaded make sure to reload them.
@@ -9244,8 +9248,6 @@ func (mb *msgBlock) indexCacheBuf(buf []byte) error {
 	}
 	// Mark fss activity.
 	mb.lsts = ats.AccessTime()
-	mb.ttls = 0
-	mb.schedules = 0
 
 	lbuf := uint32(len(buf))
 	var seq, ttls, schedules uint64
@@ -9312,12 +9314,14 @@ func (mb *msgBlock) indexCacheBuf(buf []byte) error {
 			// Track that we do not have holes.
 			if slot := int(seq - mbFirstSeq); slot != len(idx) {
 				// If we have a hole fill it.
+				mb.stmu.Lock()
 				for dseq := mbFirstSeq + uint64(len(idx)); dseq < seq; dseq++ {
 					idx = append(idx, dbit)
 					if dseq != 0 {
 						mb.dmap.Insert(dseq)
 					}
 				}
+				mb.stmu.Unlock()
 			}
 			// Add to our index.
 			idx = append(idx, index)
@@ -9374,8 +9378,11 @@ func (mb *msgBlock) indexCacheBuf(buf []byte) error {
 	mb.cache.idx = idx
 	mb.cache.fseq = mbFirstSeq
 	mb.cache.wp = int(lbuf)
+	// Only set now, so that the state isn't saved without them meanwhile.
+	mb.stmu.Lock()
 	mb.ttls = ttls
 	mb.schedules = schedules
+	mb.stmu.Unlock()
 	mb.cache.registerRecycle()
 
 	return nil
@@ -10928,7 +10935,7 @@ func (fs *fileStore) State() StreamState {
 		cur := fs.state.FirstSeq
 
 		for _, mb := range fs.blks {
-			mb.mu.Lock()
+			mb.stmu.RLock()
 			fseq := atomic.LoadUint64(&mb.first.seq)
 			// Account for messages missing from the head.
 			if fseq > cur {
@@ -10945,7 +10952,7 @@ func (fs *fileStore) State() StreamState {
 				state.Deleted = append(state.Deleted, seq)
 				return true
 			})
-			mb.mu.Unlock()
+			mb.stmu.RUnlock()
 		}
 	}
 	fs.mu.RUnlock()
@@ -13342,7 +13349,16 @@ func (fs *fileStore) _writeFullState(force bool) error {
 
 	var dmapTotalLen int
 	for _, mb := range fs.blks {
-		mb.mu.RLock()
+		// If this is the last one grab the last checksum and the block index, e.g. 22.blk, 22 is the block index.
+		// We use this to quickly open this file on recovery.
+		// That can read the disk, so it needs mu. A write needs the lock of this block anyway.
+		if mb == lmb {
+			mb.mu.RLock()
+			lbi = mb.index
+			mb.ensureLastChecksumLoaded()
+			copy(lchk[0:], mb.lchk[:])
+		}
+		mb.stmu.RLock()
 		buf = binary.AppendUvarint(buf, uint64(mb.index))
 		buf = binary.AppendUvarint(buf, mb.bytes)
 		buf = binary.AppendUvarint(buf, atomic.LoadUint64(&mb.first.seq))
@@ -13359,18 +13375,14 @@ func (fs *fileStore) _writeFullState(force bool) error {
 			dmapTotalLen += len(dmap)
 			buf = append(buf, dmap...)
 		}
-		// If this is the last one grab the last checksum and the block index, e.g. 22.blk, 22 is the block index.
-		// We use this to quickly open this file on recovery.
-		if mb == lmb {
-			lbi = mb.index
-			mb.ensureLastChecksumLoaded()
-			copy(lchk[0:], mb.lchk[:])
-		}
 		// An empty block holds no messages, so it can't contribute to the tracking state, unless it's the lmb.
 		if mb.msgs > 0 || mb == lmb {
 			updateTrackingState(&mstate, mb)
 		}
-		mb.mu.RUnlock()
+		mb.stmu.RUnlock()
+		if mb == lmb {
+			mb.mu.RUnlock()
+		}
 	}
 	if dmapTotalLen > 0 {
 		fs.wfsadml = dmapTotalLen / len(fs.blks)
@@ -14049,6 +14061,22 @@ func (fs *fileStore) readUnlockAllMsgBlocks() {
 	}
 }
 
+// Read lock the state of all existing message blocks.
+// Lock held on entry.
+func (fs *fileStore) readLockAllBlockStates() {
+	for _, mb := range fs.blks {
+		mb.stmu.RLock()
+	}
+}
+
+// Read unlock the state of all existing message blocks.
+// Lock held on entry.
+func (fs *fileStore) readUnlockAllBlockStates() {
+	for _, mb := range fs.blks {
+		mb.stmu.RUnlock()
+	}
+}
+
 // Binary encoded state snapshot, >= v2.10 server.
 func (fs *fileStore) EncodedStreamState(failed uint64, withSources bool) ([]byte, error) {
 	fs.mu.RLock()
@@ -14094,8 +14122,8 @@ func (fs *fileStore) EncodedStreamState(failed uint64, withSources bool) ([]byte
 
 	var dbs DeleteBlocks
 	if numDeleted > 0 {
-		fs.readLockAllMsgBlocks()
-		defer fs.readUnlockAllMsgBlocks()
+		fs.readLockAllBlockStates()
+		defer fs.readUnlockAllBlockStates()
 		var sz int
 		dbs, sz = fs.deleteBlocks()
 		total += sz
@@ -14152,7 +14180,7 @@ func (fs *fileStore) EncodedStreamState(failed uint64, withSources bool) ([]byte
 
 // deleteBlocks returns DeleteBlocks representing interior deletes
 // and gaps between blocks, as well as their total binary encoded size.
-// All blocks should be at least read locked.
+// The state of all blocks should be at least read locked.
 func (fs *fileStore) deleteBlocks() (dbs DeleteBlocks, sz int) {
 	var prevLast uint64
 	var prevRange *DeleteRange
