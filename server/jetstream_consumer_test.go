@@ -16108,3 +16108,82 @@ func TestJetStreamConsumerWithoutInterestAccountsForWhatCameWhileBusy(t *testing
 		})
 	}
 }
+
+func TestJetStreamConsumerBusyDoesNotDelayFilterUpdate(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+	nc, js := jsClientConnect(t, s)
+	defer nc.Close()
+
+	mset, _ := addStreamInBlocks(t, s)
+	o, err := mset.addConsumer(&ConsumerConfig{Durable: "C", FilterSubject: "foo", AckPolicy: AckExplicit})
+	require_NoError(t, err)
+	signaled := func(subj string) (found bool) {
+		mset.clsMu.RLock()
+		defer mset.clsMu.RUnlock()
+		mset.csl.Match(subj, func(c *consumer) { found = found || c == o })
+		return found
+	}
+
+	// An update lets go of the consumer's lock before it swaps, and the delivery loop can take it then for a search.
+	o.mu.Lock()
+	unlock := sync.OnceFunc(o.mu.Unlock)
+	defer unlock()
+	requireNoWait(t, "a change of the filters", func() error { mset.swapSigSubs(o, []string{"live"}); return nil })
+	requireNoWaitForConsumers(t, mset, js)
+	unlock()
+	require_True(t, signaled("live"))
+	require_False(t, signaled("foo"))
+
+	require_NoError(t, o.delete())
+	require_False(t, signaled("live"))
+	// An update can come to its swap after the consumer is gone.
+	mset.swapSigSubs(o, []string{"foo"})
+	require_False(t, signaled("foo"))
+}
+
+// Messages of the old filter and of the new one come and go while an update of the filters waits for the consumer.
+func TestJetStreamConsumerFilterUpdateWhileBusy(t *testing.T) {
+	test := func(t *testing.T, b *busyConsumer) {
+		b.filters = []string{"foo", "bar"}
+		cfg := b.config()
+		updated := make(chan error, 1)
+		go func() {
+			_, err := b.mset.addConsumer(cfg)
+			updated <- err
+		}()
+		for _, subj := range []string{"foo", "bar", "foo", "bar"} {
+			requireNoWait(t, "a publish", func() error { _, err := b.js.Publish(subj, nil); return err })
+		}
+		for _, seq := range []uint64{22, 23, 25, 26} {
+			requireNoWait(t, "a removal", func() error { return b.js.DeleteMsg("TEST", seq) })
+		}
+		requireNoWaitForConsumers(t, b.mset, b.js)
+		b.requireSignaled(t)
+		b.release()
+		require_NoError(t, require_ChanRead(t, updated, 5*time.Second))
+		o := b.result()
+		if b.searching {
+			// The search was asked for one message, so it can't step past any of bar before the update.
+			b.pull(100)
+		}
+
+		want := slices.DeleteFunc(b.stored(t), func(seq uint64) bool { return seq < b.next })
+		for i, seq := range want {
+			msg, err := b.sub.NextMsg(5 * time.Second)
+			require_NoError(t, err)
+			sseq, _, _, _, pending := ackReplyInfo(msg.Reply)
+			require_Equal(t, sseq, seq)
+			// The search ends with the old filter, so its message tells the number of that one.
+			if i > 0 || !b.searching {
+				require_Equal(t, pending, uint64(len(want)-1-i))
+			}
+		}
+		info := o.info()
+		require_Equal(t, info.NumPending, 0)
+		require_Equal(t, info.NumAckPending, len(want))
+		require_Equal(t, info.Delivered.Consumer, uint64(len(want)))
+	}
+	t.Run("Counting", func(t *testing.T) { runWithBusyConsumer(t, 0, nil, test) })
+	t.Run("Searching", func(t *testing.T) { runWithBusyConsumer(t, 1, nil, test) })
+}

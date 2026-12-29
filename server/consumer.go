@@ -558,7 +558,7 @@ type consumer struct {
 	// What the stream stored and removed while the lock was taken.
 	notes streamNotes
 
-	// for stream signaling when multiple filters are set.
+	// for stream signaling when multiple filters are set, guarded by mset.clsMu.
 	sigSubs []string
 
 	// Priority groups
