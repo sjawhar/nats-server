@@ -6428,8 +6428,8 @@ func (mset *stream) getDirectMulti(req *JSApiMsgGetRequest, reply string) {
 
 // isolateRead takes isolateMu for reading and answers the sequence that the request reads from, with its message if
 // that was looked up. It holds the lock on an error too.
-// Every write waits for isolateMu, and a message can be in a block that has to come from disk, the next one of a subject
-// only after a search through many of them. So such a request reads first, and only then takes the lock.
+// Every write waits for isolateMu, and a message can be in a block that has to come from disk, the next or the last one
+// of a subject only after a search through many of them. So such a request reads first, and only then takes the lock.
 func (mset *stream) isolateRead(req *JSApiMsgGetRequest) (uint64, *StoreMsg, error) {
 	store := mset.store
 	start := func() uint64 {
@@ -6438,8 +6438,31 @@ func (mset *stream) isolateRead(req *JSApiMsgGetRequest) (uint64, *StoreMsg, err
 		}
 		return req.Seq
 	}
+	// Some errors are gone at the next try, such as too many open files. One that stays must not hold up the request.
+	const maxTries = 3
+	var smv StoreMsg
+	if req.LastFor != _EMPTY_ {
+		for tries := 1; ; tries++ {
+			sm, err := store.LoadLastMsg(req.LastFor, &smv)
+			mset.isolateMu.RLock()
+			if err == nil || isMsgGone(err) {
+				last, lerr := store.LoadLastSeq(req.LastFor)
+				if err == nil && lerr == nil && last == sm.seq {
+					return last, sm, nil
+				} else if err != nil && isMsgGone(lerr) {
+					return 0, nil, err
+				} else if tries == maxTries {
+					// The subject changes too fast. The caller looks under the lock.
+					return 0, nil, nil
+				}
+			} else if err == ErrStoreClosed || tries == maxTries {
+				return 0, nil, err
+			}
+			mset.isolateMu.RUnlock()
+		}
+	}
 	if req.NextFor == _EMPTY_ {
-		if req.Batch == 0 && req.LastFor == _EMPTY_ {
+		if req.Batch == 0 {
 			return mset.isolateReadOne(start, req.StartTime != nil)
 		}
 		mset.isolateMu.RLock()
@@ -6452,9 +6475,6 @@ func (mset *stream) isolateRead(req *JSApiMsgGetRequest) (uint64, *StoreMsg, err
 		// in memory for it. An error comes back there.
 		_, _, _ = store.NumPending(seq, req.NextFor, false)
 	}
-	// Some errors are gone at the next try, such as too many open files. One that stays must not hold up the request.
-	const maxTries = 3
-	var smv StoreMsg
 	for tries := 1; ; {
 		sm, last, err := store.LoadNextMsg(req.NextFor, wc, seq, &smv)
 		mset.isolateMu.RLock()

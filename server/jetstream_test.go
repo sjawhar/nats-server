@@ -25927,6 +25927,142 @@ func TestJetStreamMsgGetBySequenceFailureIsNoMissingMessage(t *testing.T) {
 	}
 }
 
+// A read of a subject's last message loads the block of that message before it keeps writes out.
+func TestJetStreamLastMsgReadDoesNotBlockWriters(t *testing.T) {
+	for _, api := range nextMsgAPIs {
+		for _, test := range []struct {
+			filter string
+			want   uint64
+		}{
+			{"bar", 23},
+			// The write that comes meanwhile is the last message then.
+			{"*", 25},
+		} {
+			t.Run(api.name+"/"+test.filter, func(t *testing.T) {
+				s := RunBasicJetStreamServer(t)
+				defer s.Shutdown()
+				nc, js := jsClientConnect(t, s)
+				defer nc.Close()
+				reader, _ := jsClientConnect(t, s)
+				defer reader.Close()
+
+				_, blks := addStreamInBlocks(t, s)
+				mb := blks[7]
+				mb.mu.RLock()
+				release := sync.OnceFunc(mb.mu.RUnlock)
+				defer release()
+				inbox := nats.NewInbox()
+				sub, err := reader.SubscribeSync(inbox)
+				require_NoError(t, err)
+				require_NoError(t, reader.PublishRequest(api.subj, inbox, fmt.Appendf(nil, `{"last_by_subj":%q}`, test.filter)))
+				waitForBlockWaiter(t, mb)
+				if _, err = js.Publish("live", nil, nats.AckWait(2*time.Second)); err != nil {
+					t.Fatalf("a write waited for the read of a subject's last message: %v", err)
+				}
+				release()
+				msg, err := sub.NextMsg(5 * time.Second)
+				require_NoError(t, err)
+				seq, code := nextMsgAnswer(t, msg)
+				require_Equal(t, code, 0)
+				require_Equal(t, seq, test.want)
+			})
+		}
+	}
+}
+
+// The last message can change between its load and the moment that the read keeps writes out. The answer is the one of
+// that moment.
+func TestJetStreamLastMsgReadOfAChangedSubject(t *testing.T) {
+	for _, api := range nextMsgAPIs {
+		for _, test := range []struct {
+			name   string
+			change func(mset *stream) error
+			seq    uint64
+			code   int
+		}{
+			{"Stored", func(mset *stream) error {
+				return mset.processJetStreamMsg("bar", _EMPTY_, nil, nil, 0, 0, nil, false, false)
+			}, 25, 0},
+			{"Removed", func(mset *stream) error {
+				_, err := mset.store.RemoveMsg(23)
+				return err
+			}, 20, 0},
+			{"Purged", func(mset *stream) error {
+				_, err := mset.store.PurgeEx("bar", 0, 0)
+				return err
+			}, 0, 404},
+		} {
+			t.Run(api.name+"/"+test.name, func(t *testing.T) {
+				s := RunBasicJetStreamServer(t)
+				defer s.Shutdown()
+				nc, _ := jsClientConnect(t, s)
+				defer nc.Close()
+
+				mset, blks := addStreamInBlocks(t, s)
+				loads := func() uint64 {
+					blks[7].mu.RLock()
+					defer blks[7].mu.RUnlock()
+					return blks[7].cloads
+				}
+				before := loads()
+				// A write is under way, so the read can't take the lock.
+				mset.isolateMu.Lock()
+				unlock := sync.OnceFunc(mset.isolateMu.Unlock)
+				defer unlock()
+				inbox := nats.NewInbox()
+				sub, err := nc.SubscribeSync(inbox)
+				require_NoError(t, err)
+				require_NoError(t, nc.PublishRequest(api.subj, inbox, []byte(`{"last_by_subj":"bar"}`)))
+				checkFor(t, 5*time.Second, time.Millisecond, func() error {
+					if loads() == before {
+						return errors.New("the read has not loaded the block of the last message")
+					}
+					return nil
+				})
+				require_NoError(t, test.change(mset))
+				unlock()
+				msg, err := sub.NextMsg(5 * time.Second)
+				require_NoError(t, err)
+				seq, code := nextMsgAnswer(t, msg)
+				require_Equal(t, code, test.code)
+				require_Equal(t, seq, test.seq)
+			})
+		}
+	}
+}
+
+// A read of a subject's last message says that there is none only if that is so.
+func TestJetStreamLastMsgReadFailureIsNoMissingMessage(t *testing.T) {
+	for _, api := range nextMsgAPIs {
+		t.Run(api.name, func(t *testing.T) {
+			s := RunBasicJetStreamServer(t)
+			defer s.Shutdown()
+			nc, _ := jsClientConnect(t, s)
+			defer nc.Close()
+
+			_, blks := addStreamInBlocks(t, s)
+			get := func(subj string) (uint64, int) {
+				t.Helper()
+				msg, err := nc.Request(api.subj, fmt.Appendf(nil, `{"last_by_subj":%q}`, subj), 5*time.Second)
+				require_NoError(t, err)
+				return nextMsgAnswer(t, msg)
+			}
+			repair := breakBlock(blks[7])
+			_, code := get("bar")
+			require_Equal(t, code, 500)
+			_, code = get("live")
+			require_Equal(t, code, 404)
+
+			blks[7].mu.Lock()
+			repair()
+			blks[7].mu.Unlock()
+			seq, code := get("bar")
+			require_Equal(t, code, 0)
+			require_Equal(t, seq, 23)
+		})
+	}
+}
+
 // limitsStore removes each message right after it was loaded, as MaxAge can. That doesn't wait for isolateMu.
 type limitsStore struct {
 	StreamStore

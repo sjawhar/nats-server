@@ -1062,8 +1062,9 @@ func TestFileStoreRemoveWholeBlocksPerSubjectTotals(t *testing.T) {
 
 		// Removing more than the subject's total removes the subject.
 		fs.mu.Lock()
-		require_Equal(t, fs.removePerSubject("foo", 1), 1)
-		require_Equal(t, fs.removePerSubject("foo", 5), 0)
+		index := fs.blks[0].index
+		require_Equal(t, fs.removePerSubject("foo", 1, 13, index), 1)
+		require_Equal(t, fs.removePerSubject("foo", 5, 15, index), 0)
 		_, ok := fs.psim.Find([]byte("foo"))
 		require_False(t, ok)
 		require_Equal(t, fs.tsl, len("bar"))
@@ -1427,10 +1428,9 @@ func blocksRead(blks []*msgBlock, do func()) (read []int) {
 	return read
 }
 
-// indexAnswers asks the store what it answers from its index of subjects. A count of at most one message per subject
-// relies on the subject's exact last block, so these come first, before a load of the last message can correct it.
-// They are left out if exactLast is false.
-func indexAnswers(t *testing.T, fs *fileStore, subjs []string, starts []uint64, exactLast bool) map[string]string {
+// indexAnswers asks the store what it answers from its index of subjects. The counts come first, before a load of the last
+// message can correct what they rely on.
+func indexAnswers(t *testing.T, fs *fileStore, subjs []string, starts []uint64) map[string]string {
 	t.Helper()
 	answers := make(map[string]string)
 	note := func(answer any, err error, question string, args ...any) {
@@ -1449,9 +1449,6 @@ func indexAnswers(t *testing.T, fs *fileStore, subjs []string, starts []uint64, 
 	filters := append(slices.Clone(subjs), "s.*", ">")
 
 	for _, last := range []bool{true, false} {
-		if !exactLast && (last || fs.cfg.MaxMsgsPer == 1) {
-			continue
-		}
 		for _, start := range starts {
 			for _, filter := range filters {
 				total, _, err := fs.NumPending(start, filter, last)
@@ -1490,9 +1487,9 @@ func indexAnswers(t *testing.T, fs *fileStore, subjs []string, starts []uint64, 
 }
 
 // requireIndexMatchesRebuild fails if the index of subjects answers differently from one built anew from all blocks.
-func requireIndexMatchesRebuild(t *testing.T, fs *fileStore, subjs []string, starts []uint64, exactLast bool) {
+func requireIndexMatchesRebuild(t *testing.T, fs *fileStore, subjs []string, starts []uint64) {
 	t.Helper()
-	got := indexAnswers(t, fs, subjs, starts, exactLast)
+	got := indexAnswers(t, fs, subjs, starts)
 	fs.mu.Lock()
 	size, tsl := fs.psim.Size(), fs.tsl
 	err := fs.resetGlobalPerSubjectInfo()
@@ -1501,7 +1498,7 @@ func requireIndexMatchesRebuild(t *testing.T, fs *fileStore, subjs []string, sta
 	require_NoError(t, err)
 	require_Equal(t, size, rebuiltSize)
 	require_Equal(t, tsl, rebuiltTsl)
-	for question, want := range indexAnswers(t, fs, subjs, starts, exactLast) {
+	for question, want := range indexAnswers(t, fs, subjs, starts) {
 		if got[question] != want {
 			t.Errorf("%s: got %s, a rebuilt index says %s", question, got[question], want)
 		}
@@ -1537,52 +1534,53 @@ func TestFileStoreTruncateReadsOnlyCutBlocks(t *testing.T) {
 }
 
 // A count of at most one message per subject has to look for the last message of the subjects that lost theirs. That's
-// only in the blocks from the starting one on that the truncate left, and only until they expire from memory again.
+// only in the blocks from the starting one on that the truncate left, and only once.
 func TestFileStoreTruncateNumPendingReads(t *testing.T) {
-	fs, err := newFileStore(
-		FileStoreConfig{StoreDir: t.TempDir()},
-		StreamConfig{Name: "zzz", Subjects: []string{"s.*"}, Storage: FileStorage})
-	require_NoError(t, err)
-	defer fs.Stop()
-
-	// Each of 20 blocks has the only message of its subject, and the cut block has a later one for all of them.
-	blocks := make([][]string, 21)
-	for i := range blocks[:20] {
-		blocks[i] = []string{fmt.Sprintf("s.%d", i+1), "s.k"}
-		blocks[20] = append(blocks[20], blocks[i][0])
-	}
-	storeInBlocks(t, fs, blocks...)
-	require_NoError(t, fs.Truncate(40))
-	// Stored after the cut, so these have nothing to look for.
-	storeInBlocks(t, fs, nil, []string{"s.x"}, []string{"s.x"})
-
-	sl := gsl.NewSimpleSublist()
-	require_NoError(t, sl.Insert("s.*", struct{}{}))
 	for _, multi := range []bool{false, true} {
-		blks := forgetBlocks(t, fs)
-		require_Len(t, len(blks), 22)
-		count := func() (total uint64) {
-			t.Helper()
-			var err error
-			// The second message of block 11. Of its two subjects, only s.k has one later.
-			if multi {
-				total, _, err = fs.NumPendingMulti(22, sl, true)
-			} else {
-				total, _, err = fs.NumPending(22, "s.*", true)
-			}
+		t.Run(fmt.Sprintf("Multi=%v", multi), func(t *testing.T) {
+			fs, err := newFileStore(
+				FileStoreConfig{StoreDir: t.TempDir()},
+				StreamConfig{Name: "zzz", Subjects: []string{"s.*"}, Storage: FileStorage})
 			require_NoError(t, err)
-			return total
-		}
-		read := blocksRead(blks, func() { require_Equal(t, count(), 11) })
-		t.Logf("NumPendingMulti=%v: the first count reads blocks %v", multi, read)
-		require_True(t, len(read) > 0 && read[0] == 11 && read[len(read)-1] <= 20)
-		read = blocksRead(blks, func() { require_Equal(t, count(), 11) })
-		t.Logf("NumPendingMulti=%v: the next count reads blocks %v", multi, read)
-		require_True(t, len(read) == 0 || slices.Equal(read, []int{11}))
+			defer fs.Stop()
+
+			// Each of 20 blocks has the only message of its subject, and the cut block has a later one for all of them.
+			blocks := make([][]string, 21)
+			for i := range blocks[:20] {
+				blocks[i] = []string{fmt.Sprintf("s.%d", i+1), "s.k"}
+				blocks[20] = append(blocks[20], blocks[i][0])
+			}
+			storeInBlocks(t, fs, blocks...)
+			require_NoError(t, fs.Truncate(40))
+			// Stored after the cut, so these have nothing to look for.
+			storeInBlocks(t, fs, nil, []string{"s.x"}, []string{"s.x"})
+
+			sl := gsl.NewSimpleSublist()
+			require_NoError(t, sl.Insert("s.*", struct{}{}))
+			for _, want := range [][]int{{11, 12, 13, 14, 15, 16, 17, 18, 19, 20}, nil} {
+				blks := forgetBlocks(t, fs)
+				require_Len(t, len(blks), 22)
+				read := blocksRead(blks, func() {
+					var total uint64
+					var err error
+					// The second message of block 11. Of its two subjects, only s.k has one later.
+					if multi {
+						total, _, err = fs.NumPendingMulti(22, sl, true)
+					} else {
+						total, _, err = fs.NumPending(22, "s.*", true)
+					}
+					require_NoError(t, err)
+					require_Equal(t, total, 11)
+				})
+				if !slices.Equal(read, want) {
+					t.Fatalf("Expected blocks %v to be read, got %v", want, read)
+				}
+			}
+		})
 	}
 }
 
-// Once a subject has a new last message there is nothing to look for, so that a count reads its starting block alone.
+// Once a subject has a new last message there is nothing to look for, so that a count reads no block.
 func TestFileStoreTruncateNumPendingReadsAfterStore(t *testing.T) {
 	cfg := StreamConfig{Name: "zzz", Subjects: []string{"s.*"}, Storage: FileStorage}
 	fcfg := FileStoreConfig{StoreDir: t.TempDir()}
@@ -1610,11 +1608,11 @@ func TestFileStoreTruncateNumPendingReadsAfterStore(t *testing.T) {
 			require_NoError(t, err)
 			require_Equal(t, total, 3)
 		})
-		if !slices.Equal(read, []int{2}) {
-			t.Fatalf("Expected only block 2 to be read, got %v, restarted: %v", read, restarted)
+		if len(read) > 0 {
+			t.Fatalf("Expected no block to be read, got %v, restarted: %v", read, restarted)
 		}
 	}
-	requireIndexMatchesRebuild(t, fs, []string{"s.a", "s.b", "s.k"}, []uint64{1, 2, 3, 4, 5, 6, 7}, true)
+	requireIndexMatchesRebuild(t, fs, []string{"s.a", "s.b", "s.k"}, []uint64{1, 2, 3, 4, 5, 6, 7})
 }
 
 func TestFileStoreTruncateIndexMatchesRebuild(t *testing.T) {
@@ -1698,7 +1696,7 @@ func TestFileStoreTruncateIndexMatchesRebuild(t *testing.T) {
 				require_NoError(t, fs.forceWriteFullState())
 				restarted := FileStoreConfig{StoreDir: t.TempDir()}
 				require_NoError(t, os.CopyFS(restarted.StoreDir, os.DirFS(fs.fcfg.StoreDir)))
-				requireIndexMatchesRebuild(t, fs, subjs, starts, true)
+				requireIndexMatchesRebuild(t, fs, subjs, starts)
 
 				rfs, err := newFileStore(restarted, cfg)
 				require_NoError(t, err)
@@ -1707,7 +1705,7 @@ func TestFileStoreTruncateIndexMatchesRebuild(t *testing.T) {
 				dirty := rfs.dirty
 				rfs.mu.RUnlock()
 				require_Equal(t, dirty, 0)
-				requireIndexMatchesRebuild(t, rfs, subjs, starts, true)
+				requireIndexMatchesRebuild(t, rfs, subjs, starts)
 			})
 		}
 	}
@@ -1759,13 +1757,22 @@ func TestFileStoreTruncateIndexMatchesRebuildOnRandomStores(t *testing.T) {
 			for range 20 + rng.IntN(100) {
 				var err error
 				fs.FastState(&state)
-				switch seq := state.FirstSeq + rng.Uint64N(state.LastSeq+2-state.FirstSeq); rng.IntN(20) {
+				switch seq := state.FirstSeq + rng.Uint64N(state.LastSeq+2-state.FirstSeq); rng.IntN(24) {
 				case 0:
 					_, err = fs.SkipMsg(state.LastSeq + 1)
 				case 1, 2, 3:
 					_, err = fs.RemoveMsg(seq)
 				case 4:
 					_, err = fs.EraseMsg(seq)
+				case 5:
+					_, err = fs.PurgeEx([]string{"s.*", subjs[0]}[rng.IntN(2)], seq, 0)
+				case 6:
+					_, err = fs.PurgeEx("s.*", 0, 1+rng.Uint64N(3))
+				case 7:
+					// What the index knows of the last messages comes from lookups too.
+					_, err = fs.LoadLastSeq([]string{"s.*", subjs[rng.IntN(len(subjs))]}[rng.IntN(2)])
+				case 8:
+					fs.rebuildState(nil)
 				default:
 					store(1)
 				}
@@ -1781,15 +1788,6 @@ func TestFileStoreTruncateIndexMatchesRebuildOnRandomStores(t *testing.T) {
 				restart(rng.IntN(2) == 0)
 			}
 
-			// Removing a subject's last message leaves its last block as it was. An answer that relies on that block is
-			// off then, before any truncate, so only compare these when starting from an exact index.
-			exactLast := rng.IntN(3) > 0
-			if exactLast {
-				fs.mu.Lock()
-				err := fs.resetGlobalPerSubjectInfo()
-				fs.mu.Unlock()
-				require_NoError(t, err)
-			}
 			for range 1 + rng.IntN(3) {
 				if rng.IntN(4) > 0 {
 					forgetBlocks(t, fs)
@@ -1807,9 +1805,7 @@ func TestFileStoreTruncateIndexMatchesRebuildOnRandomStores(t *testing.T) {
 			case 0, 1:
 				restart(true)
 			case 2:
-				// Recovery removes messages of an earlier block by their tombstones, with the same effect.
 				restart(false)
-				exactLast = false
 			}
 
 			fs.FastState(&state)
@@ -1818,7 +1814,8 @@ func TestFileStoreTruncateIndexMatchesRebuildOnRandomStores(t *testing.T) {
 				starts = append(starts, 1+rng.Uint64N(state.LastSeq+1))
 			}
 			rng.Shuffle(len(starts), func(i, j int) { starts[i], starts[j] = starts[j], starts[i] })
-			requireIndexMatchesRebuild(t, fs, subjs, starts, exactLast)
+			requireLastSeqs(t, fs)
+			requireIndexMatchesRebuild(t, fs, subjs, starts)
 		})
 	}
 	// Blocks are still compressed in the background.
@@ -1886,7 +1883,7 @@ func TestFileStoreTruncateDamagedCutBlock(t *testing.T) {
 				}
 				return nil
 			})
-			requireIndexMatchesRebuild(t, fs, []string{"s.a", "s.b", "s.c", "s.d"}, []uint64{1, 2, 3, 4}, true)
+			requireIndexMatchesRebuild(t, fs, []string{"s.a", "s.b", "s.c", "s.d"}, []uint64{1, 2, 3, 4})
 		})
 	}
 }
@@ -1971,8 +1968,7 @@ func TestFileStoreTruncateAgainAfterKill(t *testing.T) {
 				}
 			}
 			require_True(t, reflect.DeepEqual(got, want))
-			// Recovery alone leaves the last block of a removed message's subject as it was.
-			requireIndexMatchesRebuild(t, fs, []string{"s.a", "s.b", "s.c", "s.d", "s.k"}, []uint64{1, 2, 3, 4, 5, 6, 7}, false)
+			requireIndexMatchesRebuild(t, fs, []string{"s.a", "s.b", "s.c", "s.d", "s.k"}, []uint64{1, 2, 3, 4, 5, 6, 7})
 		}
 	})
 }
@@ -2046,6 +2042,681 @@ func TestFileStoreTruncateKVKeysEnds(t *testing.T) {
 	nc, js = jsClientConnect(t, s)
 	defer nc.Close()
 	requireKeys()
+}
+
+// requireLastSeqs fails unless the store says of each subject's last message what a scan of all messages says.
+func requireLastSeqs(t *testing.T, fs *fileStore) {
+	t.Helper()
+	var state StreamState
+	fs.FastState(&state)
+	last, newest := make(map[string]uint64), uint64(0)
+	for seq := state.FirstSeq; state.Msgs > 0 && seq <= state.LastSeq; seq++ {
+		sm, err := fs.LoadMsg(seq, nil)
+		if isMsgGone(err) {
+			continue
+		}
+		require_NoError(t, err)
+		last[sm.subj], newest = seq, seq
+	}
+	sl := gsl.NewSimpleSublist()
+	require_NoError(t, sl.Insert("s.*", struct{}{}))
+	// The counts come first, since a lookup can correct what they rely on.
+	for sseq := state.FirstSeq; state.Msgs > 0 && sseq <= state.LastSeq; sseq++ {
+		var want uint64
+		for _, seq := range last {
+			if seq >= sseq {
+				want++
+			}
+		}
+		got, _, err := fs.NumPending(sseq, "s.*", true)
+		require_NoError(t, err)
+		multi, _, err := fs.NumPendingMulti(sseq, sl, true)
+		require_NoError(t, err)
+		if got != want || multi != want {
+			t.Fatalf("Expected %d subjects from %d on, NumPending says %d and NumPendingMulti %d", want, sseq, got, multi)
+		}
+	}
+	if newest > 0 {
+		got, err := fs.LoadLastSeq("s.*")
+		require_NoError(t, err)
+		require_Equal(t, got, newest)
+	}
+	for subj, want := range last {
+		got, err := fs.LoadLastSeq(subj)
+		require_NoError(t, err)
+		sm, err := fs.LoadLastMsg(subj, nil)
+		require_NoError(t, err)
+		if got != want || sm.seq != want || sm.subj != subj {
+			t.Fatalf("Expected %d for %s, LoadLastSeq says %d and LoadLastMsg %d", want, subj, got, sm.seq)
+		}
+	}
+	// Whatever was removed whole must be gone from the index too.
+	fs.mu.RLock()
+	defer fs.mu.RUnlock()
+	require_Len(t, fs.psim.Size(), len(last))
+}
+
+// The write of a message that depends on its subject's last one waits for the lookup, and so does every other write to
+// the stream. No block is read for that, however long the subject was at rest.
+func TestFileStoreLastSeqReadsNoBlock(t *testing.T) {
+	cfg := StreamConfig{Name: "zzz", Subjects: []string{"s.>"}, Storage: FileStorage}
+	fcfg := FileStoreConfig{StoreDir: t.TempDir()}
+	fs, err := newFileStore(fcfg, cfg)
+	require_NoError(t, err)
+	defer func() { fs.Stop() }()
+	blocks := make([][]string, 20)
+	for i := range blocks {
+		blocks[i] = []string{fmt.Sprintf("s.%d.a", i), fmt.Sprintf("s.%d.b", i), "s.k.k"}
+	}
+	storeInBlocks(t, fs, blocks...)
+	sl := gsl.NewSimpleSublist()
+	require_NoError(t, sl.Insert("s.>", struct{}{}))
+
+	for _, start := range []string{"None", "Clean", "FromBlocks"} {
+		t.Run("Restart="+start, func(t *testing.T) {
+			if start != "None" {
+				require_NoError(t, fs.Stop())
+				if start == "FromBlocks" {
+					require_NoError(t, os.Remove(filepath.Join(fcfg.StoreDir, msgDir, streamStreamStateFile)))
+				}
+				fs, err = newFileStore(fcfg, cfg)
+				require_NoError(t, err)
+			}
+			read := blocksRead(forgetBlocks(t, fs), func() {
+				for i := range blocks {
+					seq, err := fs.LoadLastSeq(fmt.Sprintf("s.%d.a", i))
+					require_NoError(t, err)
+					require_Equal(t, seq, uint64(3*i+1))
+					seq, err = fs.LoadLastSeq(fmt.Sprintf("s.%d.*", i))
+					require_NoError(t, err)
+					require_Equal(t, seq, uint64(3*i+2))
+				}
+				// From the middle of block 11 on, there's its second subject, two in each later block, and s.k.k.
+				total, _, err := fs.NumPending(32, "s.>", true)
+				require_NoError(t, err)
+				require_Equal(t, total, 20)
+				total, _, err = fs.NumPendingMulti(32, sl, true)
+				require_NoError(t, err)
+				require_Equal(t, total, 20)
+			})
+			if len(read) > 0 {
+				t.Fatalf("Expected no block to be read, got %v", read)
+			}
+		})
+	}
+}
+
+// Of many matches, not all are looked at once one of them is in the last block.
+func TestFileStoreLastSeqOfManySubjects(t *testing.T) {
+	const subjects = 3000
+	// Some have another message in the last block. Whatever order the index gives the subjects in, the last message is
+	// then not always that of the first one found there.
+	var subjs, again []string
+	for i := range subjects {
+		subjs = append(subjs, fmt.Sprintf("s.%04d", i))
+		if i%300 == 0 {
+			again = append(again, subjs[i])
+		}
+	}
+	reversed := slices.Clone(again)
+	slices.Reverse(reversed)
+	for i, again := range [][]string{again, reversed} {
+		for _, forget := range []bool{false, true} {
+			t.Run(fmt.Sprintf("Reversed=%v/Forget=%v", i == 1, forget), func(t *testing.T) {
+				fs := newBlocksOf(t)
+				storeInBlocks(t, fs, subjs, []string{"o.a"}, append(slices.Clone(again), "o.a"))
+				for left := len(again); left >= 0; left-- {
+					// The last block begins after the messages of all subjects and one more.
+					want := uint64(subjects + 1 + left)
+					if left == 0 {
+						want = subjects
+					}
+					if forget {
+						fs.rebuildState(nil)
+					}
+					seq, err := fs.LoadLastSeq("s.*")
+					require_NoError(t, err)
+					require_Equal(t, seq, want)
+					sm, err := fs.LoadLastMsg("s.*", nil)
+					require_NoError(t, err)
+					require_Equal(t, sm.seq, want)
+					_, err = fs.RemoveMsg(want)
+					require_NoError(t, err)
+				}
+			})
+		}
+	}
+}
+
+// A subject's last message is read while others are stored, also if it has to be searched for first.
+func TestFileStoreLoadLastMsgDoesNotBlockWriters(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		filter string
+		// Makes the store forget where the last message is.
+		forget bool
+		// The last message is removed, and the one before is two blocks back.
+		remove bool
+	}{
+		{"Known", "s.a", false, false},
+		{"KnownByWildcard", "*.a", false, false},
+		{"Unknown", "s.a", true, false},
+		{"UnknownByWildcard", "*.a", true, false},
+		{"Removed", "s.a", false, true},
+		{"RemovedByWildcard", "*.a", false, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			fs := newBlocksOf(t, []string{"s.a"}, []string{"s.b", "s.a"}, []string{"s.c"}, []string{"s.c", "s.a"})
+			want, held := uint64(6), 3
+			if test.remove {
+				_, err := fs.RemoveMsg(6)
+				require_NoError(t, err)
+				want, held = 3, 1
+			}
+			if test.forget {
+				fs.rebuildState(nil)
+			}
+			mb := forgetBlocks(t, fs)[held]
+			mb.mu.RLock()
+			release := sync.OnceFunc(mb.mu.RUnlock)
+			defer release()
+
+			type answer struct {
+				sm  *StoreMsg
+				err error
+			}
+			answers, stored := make(chan answer, 1), make(chan error, 1)
+			go func() {
+				sm, err := fs.LoadLastMsg(test.filter, nil)
+				answers <- answer{sm, err}
+			}()
+			waitForBlockWaiter(t, mb)
+			go func() {
+				_, _, err := fs.StoreMsg("s.b", nil, nil, 0)
+				stored <- err
+			}()
+			select {
+			case err := <-stored:
+				require_NoError(t, err)
+			case <-time.After(2 * time.Second):
+				t.Fatal("a write waited for the read of a subject's last message")
+			}
+			release()
+			got := require_ChanRead(t, answers, 5*time.Second)
+			require_NoError(t, got.err)
+			require_Equal(t, got.sm.seq, want)
+		})
+	}
+}
+
+// A program takes "no message" for a subject that has none, and can start over with it.
+func TestFileStoreLoadLastMsgOfUnreadableBlock(t *testing.T) {
+	for _, forget := range []bool{false, true} {
+		t.Run(fmt.Sprintf("Forget=%v", forget), func(t *testing.T) {
+			fs := newBlocksOf(t, []string{"s.a"}, []string{"s.a", "s.b"}, []string{"s.b"})
+			if forget {
+				fs.rebuildState(nil)
+			}
+			mb := forgetBlocks(t, fs)[1]
+			repair := breakBlock(mb)
+			for _, filter := range []string{"s.a", "*.a"} {
+				_, err := fs.LoadLastMsg(filter, nil)
+				require_Error(t, err)
+				require_False(t, isMsgGone(err))
+			}
+			_, err := fs.LoadLastMsg("s.c", nil)
+			require_Error(t, err, ErrStoreMsgNotFound)
+			mb.mu.Lock()
+			repair()
+			mb.mu.Unlock()
+			requireLastSeqs(t, fs)
+		})
+	}
+}
+
+// Whatever removes messages, the store must not go on with a last message that is gone, or with one that has a later one.
+func TestFileStoreLastSeqAfterRemovals(t *testing.T) {
+	remove := func(seqs ...uint64) func(*testing.T, *fileStore) {
+		return func(t *testing.T, fs *fileStore) {
+			for _, seq := range seqs {
+				removed, err := fs.RemoveMsg(seq)
+				require_NoError(t, err)
+				require_True(t, removed)
+			}
+		}
+	}
+	purge := func(subj string, seq, keep uint64) func(*testing.T, *fileStore) {
+		return func(t *testing.T, fs *fileStore) {
+			_, err := fs.PurgeEx(subj, seq, keep)
+			require_NoError(t, err)
+		}
+	}
+	compact := func(seq uint64) func(*testing.T, *fileStore) {
+		return func(t *testing.T, fs *fileStore) {
+			_, err := fs.Compact(seq)
+			require_NoError(t, err)
+		}
+	}
+	truncate := func(seq uint64) func(*testing.T, *fileStore) {
+		return func(t *testing.T, fs *fileStore) { require_NoError(t, fs.Truncate(seq)) }
+	}
+	limit := func(change func(*StreamConfig)) func(*testing.T, *fileStore) {
+		return func(t *testing.T, fs *fileStore) {
+			cfg := fs.cfg.StreamConfig
+			change(&cfg)
+			require_NoError(t, fs.UpdateConfig(&cfg))
+			fs.expireMsgs()
+		}
+	}
+	removeRange := func(first, last uint64) func(*testing.T, *fileStore) {
+		return func(t *testing.T, fs *fileStore) {
+			fs.mu.Lock()
+			defer fs.mu.Unlock()
+			require_NoError(t, fs.removeMsgsInRange(first, last, true, nil))
+		}
+	}
+	for _, test := range []struct {
+		name   string
+		remove func(*testing.T, *fileStore)
+		left   uint64
+	}{
+		{"Last", remove(10), 9},
+		{"LastTwice", remove(10, 8), 8},
+		{"LastOfAll", remove(10, 8, 9, 7), 6},
+		{"Only", remove(4), 9},
+		{"Older", remove(8), 9},
+		{"OlderAndLast", remove(8, 10), 8},
+		{"Erase", func(t *testing.T, fs *fileStore) {
+			_, err := fs.EraseMsg(10)
+			require_NoError(t, err)
+		}, 9},
+		{"PurgeSubjectTo", purge("s.a", 10, 0), 8},
+		{"PurgeSubjectKeep", purge("s.a", 0, 1), 8},
+		{"PurgeAllKeep", purge("s.*", 0, 1), 1},
+		{"PurgeSubject", purge("s.a", 0, 0), 7},
+		{"CompactBlocks", compact(6), 5},
+		{"CompactInBlock", compact(5), 6},
+		{"CompactInLastBlock", compact(9), 2},
+		// All of the third block, with the last s.b.
+		{"RangeOfBlock", removeRange(6, 7), 8},
+		{"RangeInBlocks", removeRange(7, 8), 8},
+		{"TruncateInBlock", truncate(9), 9},
+		{"TruncateBlocks", truncate(5), 5},
+		{"MaxMsgs", limit(func(cfg *StreamConfig) { cfg.MaxMsgs = 4 }), 4},
+		{"MaxBytes", limit(func(cfg *StreamConfig) { cfg.MaxBytes = 4 * int64(fileStoreMsgSize("s.a", nil, nil)) }), 4},
+		{"MaxMsgsPer", limit(func(cfg *StreamConfig) { cfg.MaxMsgsPer = 1 }), 5},
+		{"MaxAge", limit(func(cfg *StreamConfig) { cfg.MaxAge = time.Hour }), 6},
+		// Applied with the next start.
+		{"MaxAgeAtStart", func(_ *testing.T, fs *fileStore) {
+			fs.mu.Lock()
+			fs.cfg.MaxAge = time.Hour
+			fs.mu.Unlock()
+		}, 10},
+	} {
+		for _, forget := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/Forget=%v", test.name, forget), func(t *testing.T) {
+				fcfg := FileStoreConfig{StoreDir: t.TempDir()}
+				fs, err := newFileStore(fcfg, StreamConfig{Name: "zzz", Subjects: []string{"s.*"}, Storage: FileStorage})
+				require_NoError(t, err)
+				defer func() { fs.Stop() }()
+				// The first four messages are older than an hour, with the only ones of s.d and s.e.
+				ts, seq := time.Now().Add(-2*time.Hour).UnixNano(), uint64(0)
+				for i, subjs := range [][]string{{"s.a", "s.d", "s.c"}, {"s.e", "s.b"}, {"s.b", "s.c"}, {"s.a", "s.c", "s.a"}} {
+					if i > 0 {
+						fs.mu.Lock()
+						_, err = fs.newMsgBlockForWrite()
+						fs.mu.Unlock()
+						require_NoError(t, err)
+					}
+					for _, subj := range subjs {
+						if seq++; seq == 5 {
+							ts = time.Now().UnixNano()
+						}
+						ts++
+						require_NoError(t, fs.StoreRawMsg(subj, nil, nil, seq, ts, 0, false))
+					}
+				}
+				if forget {
+					fs.rebuildState(nil)
+				}
+				forgetBlocks(t, fs)
+				test.remove(t, fs)
+				checkFor(t, 5*time.Second, 10*time.Millisecond, func() error {
+					var state StreamState
+					if fs.FastState(&state); state.Msgs != test.left {
+						return fmt.Errorf("expected %d messages, got %d", test.left, state.Msgs)
+					}
+					return nil
+				})
+
+				// What it writes down must be right without the lookups below.
+				fs.mu.RLock()
+				cfg := fs.cfg.StreamConfig
+				fs.mu.RUnlock()
+				require_NoError(t, fs.forceWriteFullState())
+				copied := FileStoreConfig{StoreDir: t.TempDir()}
+				require_NoError(t, os.CopyFS(copied.StoreDir, os.DirFS(fcfg.StoreDir)))
+				cfs, err := newFileStore(copied, cfg)
+				require_NoError(t, err)
+				defer cfs.Stop()
+				requireLastSeqs(t, cfs)
+
+				requireLastSeqs(t, fs)
+				storeInBlocks(t, fs, []string{"s.c"}, []string{"s.a"})
+				requireLastSeqs(t, fs)
+				require_NoError(t, fs.Stop())
+				require_NoError(t, os.Remove(filepath.Join(fcfg.StoreDir, msgDir, streamStreamStateFile)))
+				fs, err = newFileStore(fcfg, cfg)
+				require_NoError(t, err)
+				requireLastSeqs(t, fs)
+			})
+		}
+	}
+}
+
+// A block can lose messages without any removal. The store must not name one of them as the last of its subject, or no
+// write that depends on it is ever accepted again.
+func TestFileStoreLastSeqAfterLosses(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		lose func(*testing.T, *fileStore, *msgBlock)
+		last uint64
+		// Nothing can be stored after a failed write.
+		broken bool
+	}{
+		{"MissingBlock", func(t *testing.T, fs *fileStore, mb *msgBlock) {
+			require_NoError(t, os.Remove(mb.mfn))
+			_, err := fs.LoadMsg(6, nil)
+			require_Error(t, err)
+		}, 1, false},
+		{"ShortenedBlock", func(t *testing.T, fs *fileStore, mb *msgBlock) {
+			fi, err := os.Stat(mb.mfn)
+			require_NoError(t, err)
+			require_NoError(t, os.Truncate(mb.mfn, fi.Size()-1))
+			_, err = fs.LoadMsg(6, nil)
+			require_Error(t, err)
+		}, 4, false},
+		{"FailedFlush", func(t *testing.T, fs *fileStore, _ *msgBlock) {
+			fs.mu.RLock()
+			lmb := fs.lmb
+			fs.mu.RUnlock()
+			lmb.mu.Lock()
+			lmb.mockWriteErr = true
+			lmb.mu.Unlock()
+			_, _, _ = fs.StoreMsg("s.a", nil, nil, 0)
+			_ = lmb.flushPendingMsgs()
+			// The store can have flushed it in the background.
+			checkFor(t, 5*time.Second, time.Millisecond, func() error {
+				lmb.mu.RLock()
+				defer lmb.mu.RUnlock()
+				if lmb.werr == nil {
+					return errors.New("the write has not failed")
+				}
+				return nil
+			})
+			// A count from the last block on must not take the lost message for the last one.
+			total, _, err := fs.NumPending(7, "s.a", true)
+			require_NoError(t, err)
+			require_Equal(t, total, 0)
+		}, 6, true},
+	} {
+		for _, filter := range []string{"s.a", "*.a"} {
+			t.Run(test.name+"/"+filter, func(t *testing.T) {
+				fs, err := newFileStore(
+					FileStoreConfig{StoreDir: t.TempDir(), AsyncFlush: test.broken},
+					StreamConfig{Name: "zzz", Subjects: []string{"s.*"}, Storage: FileStorage})
+				require_NoError(t, err)
+				defer fs.Stop()
+				storeInBlocks(t, fs, []string{"s.a", "s.b"}, []string{"s.c", "s.a", "s.c", "s.a"}, []string{"s.b"})
+				blks := forgetBlocks(t, fs)
+				test.lose(t, fs, blks[1])
+
+				// The store's state follows the block in the background, so ask before that and after it.
+				requireLast := func(want uint64) {
+					t.Helper()
+					for range 50 {
+						seq, err := fs.LoadLastSeq(filter)
+						require_NoError(t, err)
+						require_Equal(t, seq, want)
+						time.Sleep(time.Millisecond)
+					}
+				}
+				requireLast(test.last)
+				if !test.broken {
+					_, _, err = fs.StoreMsg("s.b", nil, nil, 0)
+					require_NoError(t, err)
+					requireLast(test.last)
+					seq, _, err := fs.StoreMsg("s.a", nil, nil, 0)
+					require_NoError(t, err)
+					requireLast(seq)
+				}
+			})
+		}
+	}
+}
+
+// A search leaves the store to others while it reads a block. Its subject can get messages meanwhile and lose the last
+// one again. The search must not miss the others, and the store must not keep an older one as the last.
+func TestFileStoreLastSeqSearchSeesStoresMeanwhile(t *testing.T) {
+	for _, question := range []struct {
+		name string
+		ask  func(fs *fileStore) (uint64, error)
+		// The answer, or 0 if that is the sequence of the new message.
+		want uint64
+	}{
+		{"LoadLastSeq", func(fs *fileStore) (uint64, error) { return fs.LoadLastSeq("s.a") }, 0},
+		{"LoadLastSeqByWildcard", func(fs *fileStore) (uint64, error) { return fs.LoadLastSeq("*.a") }, 0},
+		{"NumPending", func(fs *fileStore) (uint64, error) {
+			total, _, err := fs.NumPending(2, "s.*", true)
+			return total, err
+		}, 2},
+	} {
+		// The sequences of the new messages are later ones, or were used before the truncate.
+		for _, truncate := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/Truncate=%v", question.name, truncate), func(t *testing.T) {
+				fs := newBlocksOf(t, []string{"s.a"}, []string{"s.b", "s.a"}, []string{"s.b", "s.a"}, []string{"s.b", "s.b"})
+				_, err := fs.RemoveMsg(5)
+				require_NoError(t, err)
+				// The search starts in the third block, where the last message was, and reads the second one next.
+				mb := forgetBlocks(t, fs)[1]
+				mb.mu.RLock()
+				release := sync.OnceFunc(mb.mu.RUnlock)
+				defer release()
+				type answer struct {
+					n   uint64
+					err error
+				}
+				answers, stored := make(chan answer, 1), make(chan error, 1)
+				go func() {
+					n, err := question.ask(fs)
+					answers <- answer{n, err}
+				}()
+				waitForBlockWaiter(t, mb)
+
+				// The state that a truncate writes at its end needs every block, so hold that up.
+				fs.wfsmu.Lock()
+				written := sync.OnceFunc(fs.wfsmu.Unlock)
+				defer written()
+				truncated := make(chan error, 1)
+				if truncate {
+					go func() { truncated <- fs.Truncate(4) }()
+				}
+				var seq uint64
+				go func() {
+					var state StreamState
+					for fs.FastState(&state); truncate && state.LastSeq != 4; fs.FastState(&state) {
+						time.Sleep(time.Millisecond)
+					}
+					var err error
+					if seq, _, err = fs.StoreMsg("s.a", nil, nil, 0); err == nil {
+						var last uint64
+						if last, _, err = fs.StoreMsg("s.a", nil, nil, 0); err == nil {
+							_, err = fs.RemoveMsg(last)
+						}
+					}
+					stored <- err
+				}()
+				select {
+				case err := <-stored:
+					require_NoError(t, err)
+				case <-time.After(2 * time.Second):
+					t.Fatal("writes waited for a search")
+				}
+				release()
+				got := require_ChanRead(t, answers, 5*time.Second)
+				require_NoError(t, got.err)
+				if question.want == 0 {
+					require_Equal(t, got.n, seq)
+				} else {
+					require_Equal(t, got.n, question.want)
+				}
+				requireLastSeqs(t, fs)
+				written()
+				if truncate {
+					require_NoError(t, require_ChanRead(t, truncated, 5*time.Second))
+				}
+			})
+		}
+	}
+}
+
+// An older version writes an index that doesn't say whose last message is gone. A truncate that moves the last block of
+// such a subject must not take the new one for exact.
+func TestFileStoreTruncateIndexOfOlderVersion(t *testing.T) {
+	fs := newBlocksOf(t, []string{"s.a"}, []string{"s.b"}, []string{"s.b", "s.a"}, []string{"s.b"})
+	_, err := fs.RemoveMsg(4)
+	require_NoError(t, err)
+	fs.mu.Lock()
+	fs.psim.IterFast(func(_ []byte, info *psi) bool {
+		info.last = 0
+		return true
+	})
+	fs.mu.Unlock()
+	require_NoError(t, fs.Truncate(3))
+	requireLastSeqs(t, fs)
+}
+
+// The index keeps what searches find while messages come and go.
+func TestFileStoreLastSeqWhileStreamChanges(t *testing.T) {
+	fs, err := newFileStore(
+		FileStoreConfig{StoreDir: t.TempDir(), BlockSize: 256},
+		StreamConfig{Name: "zzz", Subjects: []string{"s.*"}, Storage: FileStorage})
+	require_NoError(t, err)
+	defer fs.Stop()
+
+	rng := rand.New(rand.NewPCG(uint64(time.Now().UnixNano()), 0))
+	sl := gsl.NewSimpleSublist()
+	require_NoError(t, sl.Insert("s.*", struct{}{}))
+	// Nothing removes the last message of s.live, so no answer can be older than the last one stored before the question.
+	var live atomic.Uint64
+	store := func(subj string) uint64 {
+		seq, _, err := fs.StoreMsg(subj, nil, nil, 0)
+		require_NoError(t, err)
+		return seq
+	}
+	live.Store(store("s.live"))
+
+	for range 30 {
+		stop, failed := make(chan struct{}), make(chan error, 4)
+		var wg sync.WaitGroup
+		for r := range 4 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for i := r; ; i++ {
+					select {
+					case <-stop:
+						return
+					default:
+					}
+					var err error
+					switch before := live.Load(); i % 5 {
+					case 0:
+						var seq uint64
+						if seq, err = fs.LoadLastSeq("s.live"); err == nil && seq < before {
+							err = fmt.Errorf("the last message of s.live is %d, not %d", before, seq)
+						}
+					case 1:
+						_, err = fs.LoadLastSeq("s.*")
+					case 2:
+						_, err = fs.LoadLastMsg(fmt.Sprintf("s.%d", i%7), nil)
+					case 3:
+						_, _, err = fs.NumPending(before/2, "s.*", true)
+					case 4:
+						_, _, err = fs.NumPendingMulti(before/2, sl, true)
+					}
+					if err != nil && !isMsgGone(err) {
+						failed <- err
+						return
+					}
+				}
+			}()
+		}
+		var state StreamState
+		for range 200 {
+			subj := fmt.Sprintf("s.%d", rng.IntN(7))
+			switch rng.IntN(12) {
+			case 0:
+				live.Store(store("s.live"))
+			case 1, 2, 3:
+				if seq, err := fs.LoadLastSeq(subj); err == nil {
+					_, err = fs.RemoveMsg(seq)
+					require_NoError(t, err)
+				}
+			case 4:
+				_, err := fs.PurgeEx(subj, 0, uint64(rng.IntN(2)))
+				require_NoError(t, err)
+			case 5:
+				forgetBlocks(t, fs)
+			case 6:
+				if fs.FastState(&state); rng.IntN(10) == 0 {
+					_, err := fs.Compact(min(live.Load(), state.FirstSeq+20))
+					require_NoError(t, err)
+				}
+			case 7:
+				if rng.IntN(10) == 0 {
+					fs.rebuildState(nil)
+				}
+			default:
+				store(subj)
+			}
+		}
+		close(stop)
+		wg.Wait()
+		select {
+		case err := <-failed:
+			t.Fatal(err)
+		default:
+		}
+		requireLastSeqs(t, fs)
+	}
+}
+
+// The state file has fewer bits for a last sequence than a stream.
+func TestFileStoreLastSeqFarFromFirst(t *testing.T) {
+	fcfg := FileStoreConfig{StoreDir: t.TempDir()}
+	cfg := StreamConfig{Name: "zzz", Subjects: []string{"s.*"}, Storage: FileStorage}
+	fs, err := newFileStore(fcfg, cfg)
+	require_NoError(t, err)
+	defer func() { fs.Stop() }()
+	storeInBlocks(t, fs, []string{"s.a"})
+	require_NoError(t, fs.SkipMsgs(2, 1<<31-4))
+	storeInBlocks(t, fs, []string{"s.b", "s.c", "s.d", "s.e"})
+	for _, restarted := range []bool{false, true} {
+		if restarted {
+			require_NoError(t, fs.Stop())
+			fs, err = newFileStore(fcfg, cfg)
+			require_NoError(t, err)
+		}
+		for subj, want := range map[string]uint64{"s.a": 1, "s.b": 1<<31 - 2, "s.c": 1<<31 - 1, "s.d": 1 << 31, "s.e": 1<<31 + 1} {
+			total, _, err := fs.NumPending(want, subj, true)
+			require_NoError(t, err)
+			require_Equal(t, total, 1)
+			seq, err := fs.LoadLastSeq(subj)
+			require_NoError(t, err)
+			require_Equal(t, seq, want)
+		}
+	}
 }
 
 func TestFileStoreRemovePartialRecovery(t *testing.T) {
@@ -9152,10 +9823,10 @@ func TestFileStoreNumPendingLetsAWriterPassBetweenBlocks(t *testing.T) {
 	})
 }
 
-// A count of the last message of each subject, and any count in a stream that keeps one message per subject, reads its
-// one block with the store's lock held. Nothing is removed meanwhile, so a key-value watcher gets the exact number of
-// its first values.
-func TestFileStoreNumPendingOfLastMessagesHoldsTheStoreLock(t *testing.T) {
+// A count of the last message of each subject, and any count in a stream that keeps one message per subject, is of one
+// moment. Nothing is stored or removed meanwhile, so a key-value watcher gets the exact number of its first values. It
+// waits for no block.
+func TestFileStoreNumPendingOfLastMessagesIsOfOneMoment(t *testing.T) {
 	for _, test := range []struct {
 		name           string
 		maxMsgsPer     int64
@@ -9177,43 +9848,60 @@ func TestFileStoreNumPendingOfLastMessagesHoldsTheStoreLock(t *testing.T) {
 					require_NoError(t, err)
 				}
 				const sseq = 150
-				// A count that reads ahead begins with the starting block when that one is in the second half.
 				fs.mu.RLock()
-				index, held := fs.selectMsgBlockWithIndex(sseq)
-				half := len(fs.blks) / 2
+				held := fs.selectMsgBlock(sseq)
 				fs.mu.RUnlock()
-				require_True(t, index >= half)
-
 				sl := gsl.NewSublist[struct{}]()
 				require_NoError(t, sl.Insert("foo.*", struct{}{}))
-				held.mu.RLock()
-				release := sync.OnceFunc(held.mu.RUnlock)
-				defer release()
 				type result struct {
 					total uint64
 					err   error
 				}
-				done := make(chan result, 1)
-				go func() {
-					var r result
+				count := func() (r result) {
 					if multi {
 						r.total, _, r.err = fs.NumPendingMulti(sseq, sl, test.lastPerSubject)
 					} else {
 						r.total, _, r.err = fs.NumPending(sseq, "foo.*", test.lastPerSubject)
 					}
-					done <- r
-				}()
-				waitForBlockWaiter(t, held)
-				locked := fs.mu.TryLock()
-				if locked {
-					fs.mu.Unlock()
+					return r
 				}
-				require_False(t, locked)
-
-				release()
+				held.mu.RLock()
+				release := sync.OnceFunc(held.mu.RUnlock)
+				defer release()
+				done := make(chan result, 1)
+				go func() { done <- count() }()
 				r := require_ChanRead(t, done, 5*time.Second)
 				require_NoError(t, r.err)
 				require_Equal(t, r.total, 200-sseq+1)
+				release()
+
+				// The subjects that count get new last messages all the time, so a count over some time would see some of
+				// them twice or not at all. Now and then the store has to look for the last messages.
+				stop, stopped := make(chan struct{}), make(chan error, 1)
+				go func() {
+					for i := 0; ; i++ {
+						select {
+						case <-stop:
+							stopped <- nil
+							return
+						default:
+						}
+						if _, _, err := fs.StoreMsg(fmt.Sprintf("foo.%d", sseq-1+i%(200-sseq+1)), nil, msg, 0); err != nil {
+							stopped <- err
+							return
+						}
+						if i%500 == 0 {
+							fs.rebuildState(nil)
+						}
+					}
+				}()
+				for range 300 {
+					r := count()
+					require_NoError(t, r.err)
+					require_Equal(t, r.total, 200-sseq+1)
+				}
+				close(stop)
+				require_NoError(t, <-stopped)
 			})
 		}
 	}
@@ -22608,6 +23296,8 @@ func TestFileStoreLoadLastSeqPropagatesErrors(t *testing.T) {
 			raw[len(raw)/2] ^= 0xff
 			require_NoError(t, os.WriteFile(fn, raw, defaultFilePerms))
 		}
+		// Only a last sequence that isn't known has to be looked up in the block.
+		fs.rebuildState(nil)
 
 		for _, subj := range []string{"foo.a", fwcs, _EMPTY_} {
 			seq, err := fs.LoadLastSeq(subj)
@@ -22657,6 +23347,8 @@ func TestFileStoreLoadLastSeqPropagatesErrors(t *testing.T) {
 		require_NoError(t, os.Chmod(fn, 0))
 		defer os.Chmod(fn, defaultFilePerms)
 
+		// Only a last sequence that isn't known has to be looked up in the block.
+		fs.rebuildState(nil)
 		seq, err := fs.LoadLastSeq("foo.a")
 		require_Equal(t, seq, 0)
 		require_True(t, errors.Is(err, os.ErrPermission))

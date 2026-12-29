@@ -174,7 +174,17 @@ type psi struct {
 	total uint64
 	fblk  uint32
 	lblk  uint32
+	last  uint64 // The last message's sequence and the marks below. Written under the read lock too, so access is atomic there.
 }
+
+// A message's sequence has these two bits free, see ebit and tbit.
+const (
+	// lblkIsBound marks in psi.last that the subject's last message can be in an earlier block than lblk.
+	lblkIsBound = uint64(1) << 63
+	// lastIsBound marks in psi.last that the last message has to be looked up, and that no message was stored after the
+	// sequence that is left there. So a search that had to release the lock sees whether it has missed a message.
+	lastIsBound = uint64(1) << 62
+)
 
 type fileStore struct {
 	srv         *Server
@@ -204,7 +214,8 @@ type fileStore struct {
 	blks        []*msgBlock
 	bim         map[uint32]*msgBlock
 	psim        *stree.SubjectTree[psi]
-	lateLblk    map[string]struct{} // Subjects whose lblk can be past their last block. One listed without need only costs a lookup.
+	losses      atomic.Uint64 // Goes up whenever a block may have lost messages that psim still knows.
+	lossesSeen  uint64        // The losses that psim's last sequences account for. They don't count while there are more.
 	tsl         int
 	wfsmu       sync.Mutex   // Only one writeFullState at a time to protect from overwrites.
 	wfsrun      atomic.Int64 // Is writeFullState already running? For timer check only
@@ -1556,6 +1567,8 @@ func (fs *fileStore) rebuildStateLocked(ld *LostStreamData) {
 		fs.state.FirstSeq = fs.state.LastSeq + 1
 		fs.state.FirstTime = time.Time{}
 	}
+	fs.losses.Add(1)
+	fs.forgetLastSeqs()
 }
 
 // Attempt to convert the cipher used for this message block.
@@ -2229,8 +2242,11 @@ func (fs *fileStore) recoverFullState() (rerr error) {
 				if psi.total > 1 || version >= 4 {
 					lblk := readU64()
 					psi.lblk = uint32(lblk)
-					if lblk&lateLblkBit != 0 {
-						fs.markLateLblk(subj)
+					if lblk&savedLblkIsBound != 0 {
+						psi.last = lblkIsBound
+					}
+					if last := lblk >> savedLastShift; last > 0 {
+						psi.last |= state.FirstSeq + last - 1
 					}
 				} else {
 					psi.lblk = psi.fblk
@@ -2943,7 +2959,7 @@ func (fs *fileStore) expireMsgsOnRecover() error {
 			return err
 		}
 		mb.fss.IterOrdered(func(bsubj []byte, ss *SimpleState) bool {
-			fs.removePerSubject(bytesToString(bsubj), ss.Msgs)
+			fs.removePerSubject(bytesToString(bsubj), ss.Msgs, atomic.LoadUint64(&mb.last.seq), mb.index)
 			return true
 		})
 		if err := mb.dirtyCloseWithRemove(true); err != nil {
@@ -3035,7 +3051,7 @@ func (fs *fileStore) expireMsgsOnRecover() error {
 				mb.mu.Unlock()
 				return err
 			}
-			fs.removePerSubject(sm.subj, 1)
+			fs.removePerSubject(sm.subj, 1, seq, mb.index)
 		}
 		// Make sure we have a proper next first sequence.
 		if needNextFirst {
@@ -4664,8 +4680,7 @@ func (fs *fileStore) numPendingBlocks(sseq uint64, filter string, lastPerSubject
 	if fs.state.Msgs == 0 || sseq <= fs.state.FirstSeq || sseq > fs.state.LastSeq {
 		return nil, false, false
 	}
-	// Counting every subject reads no block. Counting one message per subject reads at most the first one, unless a
-	// truncate left subjects whose last block has to be looked up.
+	// Counting every subject, or one message per subject, has no messages of blocks to count.
 	if filter == _EMPTY_ || filter == fwcs || lastPerSubject || fs.cfg.MaxMsgsPer == 1 {
 		return nil, false, false
 	}
@@ -4709,8 +4724,7 @@ func (fs *fileStore) numPendingMultiBlocks(sseq uint64, sl *gsl.SimpleSublist, l
 	if fs.state.Msgs == 0 || sseq <= fs.state.FirstSeq || sseq > fs.state.LastSeq {
 		return nil, false, false
 	}
-	// Counting every subject reads no block. Counting one message per subject reads at most the first one, unless a
-	// truncate left subjects whose last block has to be looked up.
+	// Counting every subject, or one message per subject, has no messages of blocks to count.
 	if sl == nil || lastPerSubject || fs.cfg.MaxMsgsPer == 1 || fs.psim.Size() == 1 {
 		return nil, false, false
 	}
@@ -4739,48 +4753,140 @@ func (fs *fileStore) numPendingMultiBlocks(sseq uint64, sl *gsl.SimpleSublist, l
 	return fs.numPendingBlocksBefore(sseq, seqStart, blkStart, blkEnd, start), false, true
 }
 
-// markLateLblk remembers that the subject's lblk can be past its last block.
-// Lock should be held.
-func (fs *fileStore) markLateLblk(subj []byte) {
-	if fs.lateLblk == nil {
-		fs.lateLblk = make(map[string]struct{})
+// numPendingLast counts the subjects given by match whose last message is at sseq or later.
+// Read lock should be held. It's released while the blocks of subjects are read whose last sequence isn't known, but the
+// count is made under one hold of it, so it's exact for validThrough.
+func (fs *fileStore) numPendingLast(sseq uint64, match func(cb func(subj []byte, info *psi) bool)) (total, validThrough uint64, err error) {
+	for yield := true; ; yield = false {
+		total, validThrough = 0, fs.state.LastSeq
+		if fs.state.Msgs == 0 || sseq > fs.state.LastSeq {
+			return 0, validThrough, nil
+		}
+		start := fs.blks[0].index
+		if mb := fs.selectMsgBlock(sseq); mb != nil {
+			start = mb.index
+		}
+		var unknown []string
+		var stop uint32
+		match(func(subj []byte, info *psi) bool {
+			if info.lblk < start {
+				return true
+			}
+			if last := fs.knownLastSeq(info); last > 0 {
+				if last >= sseq {
+					total++
+				}
+			} else if info.lblk > start && atomic.LoadUint64(&info.last)&lblkIsBound == 0 {
+				// Its last message is in a later block, unless that was lost. The index's totals keep a lost message too, and
+				// to look for each subject would read every block from start on.
+				total++
+			} else {
+				unknown, stop = append(unknown, string(subj)), max(stop, info.lblk)
+			}
+			return true
+		})
+		if len(unknown) > 0 {
+			err = fs.searchLastSeqs(unknown, start, stop, yield, func(seq uint64) {
+				if seq >= sseq {
+					total++
+				}
+			})
+			if err != nil {
+				return 0, 0, err
+			}
+		}
+		// What was found while the lock was released is known now, unless something has changed again.
+		if len(unknown) == 0 || !yield {
+			return total, validThrough, nil
+		}
 	}
-	fs.lateLblk[string(subj)] = struct{}{}
 }
 
-// countLateSubjects returns how many of the subjects have a message in the block at start or a later one, and adds
-// those that have none in a later one to lbm. None of them has a message past the block with index stop.
-// Lock should be held.
-func (fs *fileStore) countLateSubjects(subjs []string, start int, stop uint32, lbm map[string]bool) (total uint64, err error) {
-	for i := len(fs.blks) - 1; i >= start && len(subjs) > 0; i-- {
-		mb := fs.blks[i]
-		if mb.index > stop {
+// searchLastSeqs looks for the last sequence of each subject in the blocks from index stop down to start, keeps it and
+// passes it to found. None of them has a message after stop.
+// Read lock should be held. With yield it's released while a block is read, so a writer waits for one block at most. A
+// subject that got messages meanwhile and lost the last one again is left out then.
+func (fs *fileStore) searchLastSeqs(subjs []string, start, stop uint32, yield bool, found func(seq uint64)) error {
+	since, losses := fs.state.LastSeq, fs.losses.Load()
+	for i := min(stop, fs.lmb.index); i >= start && len(subjs) > 0; i-- {
+		mb := fs.bim[i]
+		if mb == nil {
 			continue
 		}
-		mb.mu.Lock()
-		shouldExpire := mb.fssNotLoaded() && !mb.cacheAlreadyLoaded()
-		if err = mb.ensurePerSubjectInfoLoaded(); err != nil {
-			mb.mu.Unlock()
-			return 0, err
-		}
-		subjs = slices.DeleteFunc(subjs, func(subj string) bool {
-			_, ok := mb.fss.Find(stringToBytes(subj))
-			if ok {
-				total++
-				if i == start {
-					lbm[subj] = true
-				}
+		if yield {
+			fs.mu.RUnlock()
+			err := mb.lastSeqs(subjs, func(string, uint64) {})
+			fs.mu.RLock()
+			if err != nil {
+				return err
+			} else if fs.isClosed() {
+				return ErrStoreClosed
+			} else if fs.losses.Load() != losses {
+				return nil
+			} else if fs.bim[i] != mb {
+				continue
 			}
-			return ok
-		})
-		if shouldExpire {
-			mb.tryForceExpireCacheLocked()
-		} else {
-			mb.finishedWithCache()
 		}
-		mb.mu.Unlock()
+		left := subjs[:0]
+		err := mb.lastSeqs(subjs, func(subj string, seq uint64) {
+			info, ok := fs.psim.Find(stringToBytes(subj))
+			if !ok {
+				return
+			}
+			if last := fs.knownLastSeq(info); last > 0 {
+				found(last)
+			} else if lastBound(info) > since {
+				return
+			} else if seq > 0 {
+				fs.keepLastSeq(info, seq)
+				found(seq)
+			} else {
+				left = append(left, subj)
+			}
+		})
+		if err != nil {
+			return err
+		}
+		subjs = left
 	}
-	return total, nil
+	if !yield || len(subjs) == 0 {
+		return nil
+	}
+	// The rest have no message from start on. Remember that, so the next search doesn't read these blocks again.
+	fs.mu.RUnlock()
+	fs.mu.Lock()
+	if fs.losses.Load() == losses {
+		for _, subj := range subjs {
+			info, ok := fs.psim.Find(stringToBytes(subj))
+			if ok && fs.knownLastSeq(info) == 0 && lastBound(info) <= since && info.lblk >= start {
+				info.lblk = start - 1
+				info.last |= lblkIsBound | lastIsBound
+			}
+		}
+	}
+	fs.mu.Unlock()
+	fs.mu.RLock()
+	return nil
+}
+
+// lastSeqs passes each subject to each with the sequence of its last message in the block, or 0 if it has none.
+func (mb *msgBlock) lastSeqs(subjs []string, each func(subj string, seq uint64)) error {
+	mb.mu.Lock()
+	defer mb.mu.Unlock()
+	// Keep only the per-subject state of a block that is read in here.
+	if mb.fssNotLoaded() && !mb.cacheAlreadyLoaded() {
+		defer mb.tryForceExpireCacheLocked()
+	} else {
+		defer mb.finishedWithCache()
+	}
+	for _, subj := range subjs {
+		seq, err := mb.lastSeqLocked(subj, false)
+		if err != nil {
+			return err
+		}
+		each(subj, seq)
+	}
+	return nil
 }
 
 // NumPending will return the number of pending messages matching the filter subject starting at sequence.
@@ -4861,6 +4967,14 @@ func (fs *fileStore) NumPending(sseq uint64, filter string, lastPerSubject bool)
 		return fs.state.LastSeq - sseq + 1, validThrough, nil
 	}
 
+	// Use the per-subject index when at most one message per subject should be counted.
+	// This applies to last-per-subject consumers and streams limited to one message per subject.
+	if lastPerSubject || fs.cfg.MaxMsgsPer == 1 {
+		return fs.numPendingLast(sseq, func(cb func(subj []byte, info *psi) bool) {
+			fs.psim.MatchUntil(stringToBytes(filter), cb)
+		})
+	}
+
 	// The remaining paths start after FirstSeq and need the starting block.
 	seqStart, _ := fs.selectMsgBlockWithIndex(sseq)
 	// This should not, but can return -1, so make sure we check to avoid panic below.
@@ -4879,133 +4993,8 @@ func (fs *fileStore) NumPending(sseq uint64, filter string, lastPerSubject bool)
 			return 0, validThrough, nil
 		}
 		if seqStart < blkStart {
-			if lastPerSubject {
-				return 1, validThrough, nil
-			}
 			return info.total, validThrough, nil
 		}
-	}
-
-	_tsa, _fsa := [32]string{}, [32]string{}
-	tsa, fsa := _tsa[:0], _fsa[:0]
-	if wc {
-		fsa = tokenizeSubjectIntoSlice(fsa[:0], filter)
-	}
-
-	isMatch := func(subj string) bool {
-		if isAll {
-			return true
-		}
-		if !wc {
-			return subj == filter
-		}
-		tsa = tokenizeSubjectIntoSlice(tsa[:0], subj)
-		return isSubsetMatchTokenized(tsa, fsa)
-	}
-
-	// Use the per-subject index when at most one message per subject should be counted.
-	// This applies to last-per-subject consumers and streams limited to one message per subject.
-	// We will scan PSIM since we accurately track the last block we have seen the subject in. This
-	// allows us to only need to load at most one block now, besides those to look up what is in lateLblk.
-	// For the last block, we need to track the subjects that we know are in that block, and track seen
-	// while in the block itself, but complexity there worth it.
-	if lastPerSubject || fs.cfg.MaxMsgsPer == 1 {
-		// If we are here we need to scan. We are going to scan the PSIM looking for lblks that are >= seqStart.
-		// This will build up a list of all subjects from the selected block onward.
-		lbm := make(map[string]bool)
-		mb := fs.blks[seqStart]
-		bi := mb.index
-
-		var late []string
-		var lateStop uint32
-		fs.psim.Match(stringToBytes(filter), func(subj []byte, psi *psi) {
-			// If the select blk start is greater than entry's last blk skip.
-			if bi > psi.lblk {
-				return
-			}
-			if _, ok := fs.lateLblk[string(subj)]; ok {
-				late, lateStop = append(late, string(subj)), max(lateStop, psi.lblk)
-				return
-			}
-			total++
-			// We will track the subjects that are an exact match to the last block.
-			// This is needed for last block processing.
-			if psi.lblk == bi {
-				lbm[string(subj)] = true
-			}
-		})
-		n, err := fs.countLateSubjects(late, seqStart, lateStop, lbm)
-		if err != nil {
-			return 0, 0, err
-		}
-		total += n
-
-		// Subjects whose last block is later need no correction in this block.
-		if len(lbm) == 0 {
-			return total, validThrough, nil
-		}
-
-		// Now check if we need to inspect the seqStart block.
-		// Grab write lock in case we need to load in msgs.
-		mb.mu.Lock()
-		var updateLLTS bool
-		var shouldExpire bool
-		// We need to walk this block to correct accounting from above.
-		if sseq > mb.first.seq {
-			// Track the ones we add back in case more than one.
-			seen := make(map[string]bool)
-			// We need to discount the total by subjects seen before sseq, but also add them right back in if they are >= sseq for this blk.
-			// This only should be subjects we know have the last blk in this block.
-			if mb.cacheNotLoaded() {
-				if err = mb.loadMsgsWithLock(); err != nil {
-					mb.mu.Unlock()
-					return 0, 0, err
-				}
-				shouldExpire = true
-			}
-			var smv StoreMsg
-			for seq, lseq := atomic.LoadUint64(&mb.first.seq), atomic.LoadUint64(&mb.last.seq); seq <= lseq; seq++ {
-				if end, deleted := mb.dmap.SpanEnd(seq); deleted {
-					// Skip the deleted span without calling cacheLookup, which hits time.Now().
-					updateLLTS = true
-					if end >= lseq {
-						break
-					}
-					seq = end
-					continue
-				}
-				sm, _ := mb.cacheLookupNoCopy(seq, &smv)
-				if sm == nil || sm.subj == _EMPTY_ || !lbm[sm.subj] {
-					continue
-				}
-				updateLLTS = false // cacheLookup already updated it.
-				if isMatch(sm.subj) {
-					// If less than sseq adjust off of total as long as this subject matched the last block.
-					if seq < sseq {
-						if !seen[sm.subj] {
-							total--
-							seen[sm.subj] = true
-						}
-					} else if seen[sm.subj] {
-						// This is equal or more than sseq, so add back in.
-						total++
-						// Make sure to not process anymore.
-						delete(seen, sm.subj)
-					}
-				}
-			}
-		}
-		// If we loaded the block try to force expire.
-		if shouldExpire {
-			mb.tryForceExpireCacheLocked()
-		} else {
-			mb.finishedWithCache()
-		}
-		if updateLLTS {
-			mb.llts = ats.AccessTime()
-		}
-		mb.mu.Unlock()
-		return total, validThrough, nil
 	}
 
 	// If we would need to scan more from the beginning, revert back to calculating directly here.
@@ -5155,6 +5144,18 @@ func (fs *fileStore) NumPendingMulti(sseq uint64, sl *gsl.SimpleSublist, lastPer
 		return fs.state.LastSeq - sseq + 1, validThrough, nil
 	}
 
+	// Use the per-subject index when at most one message per subject should be counted.
+	// This applies to last-per-subject consumers and streams limited to one message per subject.
+	if lastPerSubject || fs.cfg.MaxMsgsPer == 1 {
+		return fs.numPendingLast(sseq, func(cb func(subj []byte, info *psi) bool) {
+			if sl == nil {
+				fs.psim.IterFast(cb)
+			} else {
+				stree.IntersectGSL(fs.psim, sl, cb)
+			}
+		})
+	}
+
 	// The remaining paths start after FirstSeq and need the starting block.
 	seqStart, _ := fs.selectMsgBlockWithIndex(sseq)
 	// This should not, but can return -1, so make sure we check to avoid panic below.
@@ -5166,29 +5167,12 @@ func (fs *fileStore) NumPendingMulti(sseq uint64, sl *gsl.SimpleSublist, lastPer
 	// indexes can have gaps, and first-block tracking can lag after deletions.
 	blkStart, blkEnd := 0, len(fs.blks)
 	start, stop := uint32(math.MaxUint32), uint32(0)
-	var matchedMsgs, matchedSubjects, pendingSubjects uint64
-	var lbm map[string]bool
-	if lastPerSubject || fs.cfg.MaxMsgsPer == 1 {
-		lbm = make(map[string]bool)
-	}
-	var late []string
-	var lateStop uint32
+	var matchedMsgs, matchedSubjects uint64
 	if sl != nil {
-		bi := fs.blks[seqStart].index
-		stree.IntersectGSL(fs.psim, sl, func(subj []byte, info *psi) bool {
+		stree.IntersectGSL(fs.psim, sl, func(_ []byte, info *psi) bool {
 			matchedMsgs += info.total
 			matchedSubjects++
 			start, stop = min(start, info.fblk), max(stop, info.lblk)
-			if lbm != nil && info.lblk >= bi {
-				if _, ok := fs.lateLblk[string(subj)]; ok {
-					late, lateStop = append(late, string(subj)), max(lateStop, info.lblk)
-					return true
-				}
-				pendingSubjects++
-				if info.lblk == bi {
-					lbm[string(subj)] = true
-				}
-			}
 			return true
 		})
 		if matchedSubjects == 0 {
@@ -5200,121 +5184,8 @@ func (fs *fileStore) NumPendingMulti(sseq uint64, sl *gsl.SimpleSublist, lastPer
 			return 0, validThrough, nil
 		}
 		if seqStart < blkStart {
-			if lastPerSubject {
-				return matchedSubjects, validThrough, nil
-			}
 			return matchedMsgs, validThrough, nil
 		}
-	}
-
-	// Setup the isMatch function.
-	isMatch := func(subj string) bool {
-		if isAll {
-			return true
-		}
-		return sl.HasInterest(subj)
-	}
-
-	// Use the per-subject index when at most one message per subject should be counted.
-	// This applies to last-per-subject consumers and streams limited to one message per subject.
-	// We will scan PSIM since we accurately track the last block we have seen the subject in. This
-	// allows us to only need to load at most one block now, besides those to look up what is in lateLblk.
-	// For the last block, we need to track the subjects that we know are in that block, and track seen
-	// while in the block itself, but complexity there worth it.
-	if lastPerSubject || fs.cfg.MaxMsgsPer == 1 {
-		// If we are here we need to scan. We are going to scan the PSIM looking for lblks that are >= seqStart.
-		// This will build up a list of all subjects from the selected block onward.
-		mb := fs.blks[seqStart]
-		bi := mb.index
-
-		if sl != nil {
-			total = pendingSubjects
-		} else {
-			fs.psim.IterFast(func(subj []byte, info *psi) bool {
-				if info.lblk >= bi {
-					if _, ok := fs.lateLblk[string(subj)]; ok {
-						late, lateStop = append(late, string(subj)), max(lateStop, info.lblk)
-						return true
-					}
-					total++
-					if info.lblk == bi {
-						lbm[string(subj)] = true
-					}
-				}
-				return true
-			})
-		}
-		n, err := fs.countLateSubjects(late, seqStart, lateStop, lbm)
-		if err != nil {
-			return 0, 0, err
-		}
-		total += n
-		// Subjects whose last block is later need no correction in this block.
-		if len(lbm) == 0 {
-			return total, validThrough, nil
-		}
-
-		// Now check if we need to inspect the seqStart block.
-		// Grab write lock in case we need to load in msgs.
-		mb.mu.Lock()
-		var shouldExpire bool
-		var updateLLTS bool
-		// We need to walk this block to correct accounting from above.
-		if sseq > atomic.LoadUint64(&mb.first.seq) {
-			// Track the ones we add back in case more than one.
-			seen := make(map[string]bool)
-			// We need to discount the total by subjects seen before sseq, but also add them right back in if they are >= sseq for this blk.
-			// This only should be subjects we know have the last blk in this block.
-			if mb.cacheNotLoaded() {
-				if err = mb.loadMsgsWithLock(); err != nil {
-					mb.mu.Unlock()
-					return 0, 0, err
-				}
-				shouldExpire = true
-			}
-			var smv StoreMsg
-			for seq, lseq := atomic.LoadUint64(&mb.first.seq), atomic.LoadUint64(&mb.last.seq); seq <= lseq; seq++ {
-				if end, deleted := mb.dmap.SpanEnd(seq); deleted {
-					// Skip the deleted span without calling cacheLookup, which hits time.Now().
-					updateLLTS = true
-					if end >= lseq {
-						break
-					}
-					seq = end
-					continue
-				}
-				sm, _ := mb.cacheLookupNoCopy(seq, &smv)
-				if sm == nil || sm.subj == _EMPTY_ || !lbm[sm.subj] {
-					continue
-				}
-				updateLLTS = false // cacheLookup already updated it.
-				if isMatch(sm.subj) {
-					// If less than sseq adjust off of total as long as this subject matched the last block.
-					if seq < sseq {
-						if !seen[sm.subj] {
-							total--
-							seen[sm.subj] = true
-						}
-					} else if seen[sm.subj] {
-						// This is equal or more than sseq, so add back in.
-						total++
-						// Make sure to not process anymore.
-						delete(seen, sm.subj)
-					}
-				}
-			}
-		}
-		// If we loaded the block try to force expire.
-		if shouldExpire {
-			mb.tryForceExpireCacheLocked()
-		} else {
-			mb.finishedWithCache()
-		}
-		if updateLLTS {
-			mb.llts = ats.AccessTime()
-		}
-		mb.mu.Unlock()
-		return total, validThrough, nil
 	}
 
 	// If we would need to scan more from the beginning, revert back to calculating directly here.
@@ -5786,6 +5657,9 @@ func (fs *fileStore) storeRawMsg(subj string, hdr, msg []byte, seq uint64, ts, t
 		}
 	}()
 
+	// Before the write, so that the last sequence we set below doesn't count if this message gets lost right after it.
+	fs.forgetLastSeqs()
+
 	// Write msg record.
 	// Add expiry bit to sequence if needed. This is so that if we need to
 	// rebuild, we know which messages to look at more quickly.
@@ -5805,11 +5679,11 @@ func (fs *fileStore) storeRawMsg(subj string, hdr, msg []byte, seq uint64, ts, t
 			if index > info.lblk {
 				info.lblk = index
 			}
+			info.last = seq
 		} else {
-			info, _ = fs.psim.Insert(stringToBytes(subj), psi{total: 1, fblk: index, lblk: index})
+			info, _ = fs.psim.Insert(stringToBytes(subj), psi{total: 1, fblk: index, lblk: index, last: seq})
 			fs.tsl += len(subj)
 		}
-		delete(fs.lateLblk, subj)
 	}
 
 	// Adjust first if needed.
@@ -6584,11 +6458,13 @@ func (fs *fileStore) EraseMsg(seq uint64) (bool, error) {
 }
 
 // Convenience function to remove n messages from per subject tracking at the filestore level.
+// They were in the block with this index, and none of them came after seq.
 // Lock should be held.
-func (fs *fileStore) removePerSubject(subj string, n uint64) uint64 {
+func (fs *fileStore) removePerSubject(subj string, n, seq uint64, index uint32) uint64 {
 	if len(subj) == 0 || fs.psim == nil || n == 0 {
 		return 0
 	}
+	fs.forgetLastSeqs()
 	// We do not update sense of fblk here but will do so when we resolve during lookup.
 	bsubj := stringToBytes(subj)
 	if info, ok := fs.psim.Find(bsubj); ok {
@@ -6596,9 +6472,12 @@ func (fs *fileStore) removePerSubject(subj string, n uint64) uint64 {
 		if info.total == 0 {
 			if _, ok = fs.psim.Delete(bsubj); ok {
 				fs.tsl -= len(subj)
-				delete(fs.lateLblk, subj)
 				return 0
 			}
+		}
+		// The last message can be one of them, unless a later one is known or lblk is a later block.
+		if last := fs.knownLastSeq(info); last > 0 && last <= seq || last == 0 && info.lblk <= index {
+			info.last |= lblkIsBound | lastIsBound
 		}
 		return info.total
 	}
@@ -6608,15 +6487,54 @@ func (fs *fileStore) removePerSubject(subj string, n uint64) uint64 {
 // removeCutPerSubject removes what a truncate cut from a block from per subject tracking at the filestore level.
 // fss is what the block held for each subject before, and left what it still holds, nil if the block is gone.
 // Lock should be held.
-func (fs *fileStore) removeCutPerSubject(fss, left *stree.SubjectTree[SimpleState]) {
+func (fs *fileStore) removeCutPerSubject(mb *msgBlock, fss, left *stree.SubjectTree[SimpleState]) {
 	fss.IterFast(func(bsubj []byte, ss *SimpleState) bool {
 		n := ss.Msgs
 		if lss, ok := left.Find(bsubj); ok {
 			n -= min(n, lss.Msgs)
 		}
-		fs.removePerSubject(bytesToString(bsubj), n)
+		// A cut takes the end of the stream, so also the last message of each subject that it takes something of.
+		fs.removePerSubject(bytesToString(bsubj), n, math.MaxUint64, mb.index)
 		return true
 	})
+}
+
+// knownLastSeq returns the sequence of the subject's last message, or 0 if that has to be looked up.
+// Read lock should be held.
+func (fs *fileStore) knownLastSeq(info *psi) uint64 {
+	last := atomic.LoadUint64(&info.last)
+	if last&lastIsBound != 0 || fs.losses.Load() != fs.lossesSeen {
+		return 0
+	}
+	return last &^ lblkIsBound
+}
+
+// lastBound returns a sequence after which the subject got no message, or 0 if nothing was stored since the start.
+// Read lock should be held.
+func lastBound(info *psi) uint64 {
+	return atomic.LoadUint64(&info.last) & (lastIsBound - 1)
+}
+
+// keepLastSeq remembers the sequence of the subject's last message.
+// Read lock should be held since it was looked up. Nothing is stored or removed meanwhile, so others can only write the
+// same. A block that loses the message meanwhile raises losses.
+func (fs *fileStore) keepLastSeq(info *psi, seq uint64) {
+	atomic.StoreUint64(&info.last, atomic.LoadUint64(&info.last)&lblkIsBound|seq)
+}
+
+// forgetLastSeqs makes every subject's last sequence a bound if a block may have lost messages since the last time.
+// Lock should be held.
+func (fs *fileStore) forgetLastSeqs() {
+	losses := fs.losses.Load()
+	if losses == fs.lossesSeen {
+		return
+	}
+	fs.psim.IterFast(func(_ []byte, info *psi) bool {
+		// The state can have been built anew, with an earlier last sequence.
+		info.last = info.last&lblkIsBound | lastIsBound | min(lastBound(info), fs.state.LastSeq)
+		return true
+	})
+	fs.lossesSeen = losses
 }
 
 // Remove a message, optionally rewriting the mb file.
@@ -6819,7 +6737,7 @@ func (fs *fileStore) removeMsgFromBlock(mb *msgBlock, seq uint64, secure, viaLim
 		mb.mu.Unlock()
 		return false, err
 	}
-	fs.removePerSubject(subj, 1)
+	fs.removePerSubject(subj, 1, seq, mb.index)
 	if fs.ttls != nil && ttl > 0 {
 		expires := time.Duration(ts) + (time.Second * time.Duration(ttl))
 		fs.ttls.Remove(seq, int64(expires))
@@ -9377,6 +9295,7 @@ func (mb *msgBlock) flushPendingMsgsLocked() (*LostStreamData, error) {
 			// Ignore the errors here, we'll try reloading just to figure out and return the lost data if we can.
 			_ = mb.dirtyCloseWithRemove(false)
 			ld, _, _ := mb.rebuildStateLocked()
+			mb.fs.losses.Add(1)
 			mb.werr = err
 			assert.Unreachable("Filestore msg block encountered flush error", map[string]any{
 				"name":     mb.fs.cfg.Name,
@@ -9586,7 +9505,9 @@ checkCache:
 	if err != nil {
 		mb.fs.warn("loadBlock error: %v", err)
 		if err == errNoBlkData {
-			if ld, _, _ := mb.rebuildStateLocked(); ld != nil {
+			ld, _, _ := mb.rebuildStateLocked()
+			mb.fs.losses.Add(1)
+			if ld != nil {
 				// Rebuild fs state too.
 				go mb.fs.rebuildState(ld)
 			}
@@ -9610,6 +9531,7 @@ checkCache:
 		if err == errCorruptState {
 			var ld *LostStreamData
 			ld, _, err = mb.rebuildStateLocked()
+			mb.fs.losses.Add(1)
 			// We do not know if fs is locked or not at this point.
 			// This should be an exceptional condition so do so in Go routine.
 			// Always rebuild the filestore's state if indexing fails, even if no data was lost,
@@ -10077,11 +9999,28 @@ func (fs *fileStore) LoadMsg(seq uint64, sm *StoreMsg) (*StoreMsg, error) {
 }
 
 // loadLast will load the last message for a subject. Subject should be non empty and not ">".
+// No block is read with the lock held, so that no write waits for one.
 func (fs *fileStore) loadLast(subj string, sm *StoreMsg) (lsm *StoreMsg, err error) {
-	if fs.isClosed() {
-		return nil, ErrStoreClosed
+	fs.mu.RLock()
+	mb, seq, err := fs.searchLastSeq(subj, true)
+	fs.mu.RUnlock()
+	if err != nil || seq == 0 {
+		return nil, err
 	}
 
+	mb.mu.Lock()
+	if mb.closed {
+		err = ErrStoreMsgNotFound
+	} else {
+		lsm, _, err = mb.fetchMsgEx(seq, sm, true)
+		mb.finishedWithCache()
+	}
+	mb.mu.Unlock()
+	if !isMsgGone(err) {
+		return lsm, err
+	}
+
+	// The message was removed in between.
 	fs.mu.RLock()
 	defer fs.mu.RUnlock()
 	return fs.loadLastLocked(subj, sm)
@@ -10116,69 +10055,185 @@ func (fs *fileStore) loadLastLocked(subj string, sm *StoreMsg) (lsm *StoreMsg, e
 // The sequence is zero if no message matches. Subject should be non empty and not ">".
 // Lock should be held.
 func (fs *fileStore) lastSeqLocked(subj string) (*msgBlock, uint64, error) {
-	if fs.isClosed() {
-		return nil, 0, ErrStoreClosed
-	}
+	return fs.searchLastSeq(subj, false)
+}
 
-	if len(fs.blks) == 0 || fs.lmb == nil {
-		return nil, 0, ErrStoreMsgNotFound
-	}
-
+// searchLastSeq is lastSeqLocked, but with yield it releases the lock while a block is read.
+// Read lock should be held.
+func (fs *fileStore) searchLastSeq(subj string, yield bool) (*msgBlock, uint64, error) {
 	wc := subjectHasWildcard(subj)
-	start, stop := fs.filteredBlockRange(subj, wc)
-	if stop == 0 {
-		return nil, 0, ErrStoreMsgNotFound
-	}
-
-	// Walk blocks backwards.
-	start, stop = stop, start
-	for i := start; i >= stop; i-- {
-		mb := fs.bim[i]
-		if mb == nil {
-			continue
+	// No block after top holds a match whose last sequence isn't known, as long as none of these got a message after
+	// since, and no block lost any.
+	top, since, losses := uint32(math.MaxUint32), fs.state.LastSeq, fs.losses.Load()
+	var ready *msgBlock
+	for {
+		if fs.isClosed() {
+			return nil, 0, ErrStoreClosed
 		}
-		mb.mu.Lock()
-		if err := mb.ensurePerSubjectInfoLoaded(); err != nil {
-			mb.mu.Unlock()
-			return nil, 0, err
+		if len(fs.blks) == 0 || fs.lmb == nil {
+			return nil, 0, ErrStoreMsgNotFound
 		}
-		// Mark fss activity.
-		mb.lsts = ats.AccessTime()
+		r := fs.lastSeqRange(subj, wc)
+		if r.mb != nil {
+			return r.mb, r.seq, nil
+		} else if r.stop == 0 {
+			return nil, 0, ErrStoreMsgNotFound
+		}
+		if n := fs.losses.Load(); n != losses || r.bound > since || r.full {
+			top, since, losses = math.MaxUint32, fs.state.LastSeq, n
+		}
 
-		var l uint64
-		// Optimize if subject is not a wildcard.
-		if !wc {
-			if ss, ok := mb.fss.Find(stringToBytes(subj)); ok && ss != nil {
-				// Check if we need to recalculate. We only care about the last sequence.
-				if ss.lastNeedsUpdate {
-					// mb is already loaded into the cache so should be fast-ish.
-					if err := mb.recalculateForSubj(subj, ss); err != nil {
-						mb.mu.Unlock()
-						return nil, 0, err
-					}
-				}
-				l = ss.Last
+		// Walk blocks backwards.
+		var next *msgBlock
+		for i := min(r.stop, top); i >= r.start; i-- {
+			mb := fs.bim[i]
+			if mb == nil {
+				continue
 			}
-		}
-		if l == 0 {
-			var err error
-			_, _, l, err = mb.filteredPendingLocked(subj, wc, atomic.LoadUint64(&mb.first.seq))
+			if yield && mb != ready && !r.full {
+				next = mb
+				break
+			}
+			seq, err := fs.lastSeqInBlock(mb, subj, wc, r.unknown)
 			if err != nil {
-				mb.mu.Unlock()
 				return nil, 0, err
 			}
-		}
-		mb.mu.Unlock()
-		if l > 0 {
-			// The last match is below lblk, since lblk isn't moved down when messages are removed.
-			// We may only hold the read lock, so update in a go routine to acquire the write lock.
-			if i < start {
-				go fs.updateLastBlock(subj, wc, i, mb, fs.lmb.index)
+			if seq > 0 {
+				// The last match is below lblk, since lblk isn't moved down when messages are removed.
+				// We may only hold the read lock, so update in a go routine to acquire the write lock.
+				if i < r.stop {
+					go fs.updateLastBlock(subj, wc, i, mb, fs.lmb.index)
+				}
+				return mb, seq, nil
 			}
-			return mb, l, nil
+			top = i - 1
+		}
+		if next == nil {
+			return nil, 0, nil
+		}
+
+		fs.mu.RUnlock()
+		next.mu.Lock()
+		_, err := next.lastSeqLocked(subj, wc)
+		next.mu.Unlock()
+		fs.mu.RLock()
+		if err != nil {
+			return nil, 0, err
+		}
+		ready = next
+	}
+}
+
+// lastSeqRange tells where the last message is that matches a filter.
+type lastSeqRange struct {
+	// Its block and sequence, if that is known.
+	mb  *msgBlock
+	seq uint64
+	// The indexes of the last and the first block that can hold it, if not. Stop is zero if no subject matches.
+	start, stop uint32
+	// Whether there are matches whose last sequence isn't known, and a sequence after which these got no message.
+	unknown bool
+	bound   uint64
+	// The range is all blocks, and not all matches were looked at.
+	full bool
+}
+
+// Read lock should be held.
+func (fs *fileStore) lastSeqRange(filter string, wc bool) (r lastSeqRange) {
+	r.start = math.MaxUint32
+	first, last := fs.blks[0].index, fs.lmb.index
+	lfseq, matches := atomic.LoadUint64(&fs.lmb.first.seq), 0
+	look := func(_ []byte, info *psi) bool {
+		matches++
+		if known := fs.knownLastSeq(info); known > 0 {
+			r.seq = max(r.seq, known)
+			// The last block holds the last one, whatever the other matches are. To look there can mean to read it, so
+			// that's for when there are many.
+			r.full = known >= lfseq && matches > 1000
+		} else {
+			r.unknown = true
+			r.bound = max(r.bound, lastBound(info))
+			r.start, r.stop = min(r.start, info.fblk), max(r.stop, info.lblk)
+			r.full = r.start <= first && r.stop >= last
+		}
+		return !r.full
+	}
+	if wc {
+		fs.psim.MatchUntil(stringToBytes(filter), look)
+	} else if info, ok := fs.psim.Find(stringToBytes(filter)); ok {
+		look(nil, info)
+		r.full = false
+	}
+	if r.seq > 0 && !r.full {
+		mb := fs.selectMsgBlock(r.seq)
+		if mb != nil && mb.index > r.stop {
+			r.mb = mb
+			return r
+		}
+		// Without its block, the message was lost just now.
+		if r.full = mb == nil; !r.full {
+			r.start = mb.index
 		}
 	}
-	return nil, 0, nil
+	if r.full {
+		r.start, r.stop = first, last
+	}
+	r.start = max(r.start, 1)
+	return r
+}
+
+// lastSeqInBlock returns the sequence of the last match in the block, or 0 if there is none. With keep it remembers the
+// last sequence of each subject that matches, for which no later block may hold one whose last sequence isn't known.
+// Read lock should be held.
+func (fs *fileStore) lastSeqInBlock(mb *msgBlock, filter string, wc, keep bool) (uint64, error) {
+	mb.mu.Lock()
+	defer mb.mu.Unlock()
+	seq, err := mb.lastSeqLocked(filter, wc)
+	if err != nil || seq == 0 || !keep {
+		return seq, err
+	}
+	if !wc {
+		if info, ok := fs.psim.Find(stringToBytes(filter)); ok {
+			fs.keepLastSeq(info, seq)
+		}
+		return seq, nil
+	}
+	mb.fss.Match(stringToBytes(filter), func(bsubj []byte, ss *SimpleState) {
+		if info, ok := fs.psim.Find(bsubj); ok && !ss.lastNeedsUpdate && fs.knownLastSeq(info) == 0 {
+			fs.keepLastSeq(info, ss.Last)
+		}
+	})
+	return seq, nil
+}
+
+// lastSeqLocked returns the sequence of the last message in the block that matches the filter, or 0 if there is none.
+// Lock should be held.
+func (mb *msgBlock) lastSeqLocked(filter string, wc bool) (uint64, error) {
+	// A block that was removed has no file to read either.
+	if mb.closed {
+		return 0, nil
+	}
+	if err := mb.ensurePerSubjectInfoLoaded(); err != nil {
+		return 0, err
+	}
+	// Mark fss activity.
+	mb.lsts = ats.AccessTime()
+	if wc {
+		_, _, last, err := mb.filteredPendingLocked(filter, wc, atomic.LoadUint64(&mb.first.seq))
+		return last, err
+	}
+	ss, ok := mb.fss.Find(stringToBytes(filter))
+	if !ok || ss == nil {
+		return 0, nil
+	}
+	// Check if we need to recalculate. We only care about the last sequence.
+	if ss.lastNeedsUpdate {
+		// mb is already loaded into the cache so should be fast-ish.
+		if err := mb.recalculateForSubj(filter, ss); err != nil {
+			return 0, err
+		}
+	}
+	return ss.Last, nil
 }
 
 // updateLastBlock moves lblk down to index i for subjects matching the filter.
@@ -10239,7 +10294,7 @@ func (fs *fileStore) LoadLastMsg(subject string, smv *StoreMsg) (sm *StoreMsg, e
 	} else {
 		sm, err = fs.loadLast(subject, smv)
 	}
-	if sm == nil {
+	if sm == nil && (err == nil || isMsgGone(err)) {
 		err = ErrStoreMsgNotFound
 	}
 	return sm, err
@@ -10267,7 +10322,7 @@ func (fs *fileStore) LoadLastSeq(subject string) (uint64, error) {
 	}
 
 	fs.mu.RLock()
-	_, seq, err := fs.lastSeqLocked(subject)
+	_, seq, err := fs.searchLastSeq(subject, true)
 	fs.mu.RUnlock()
 	if err != nil {
 		return 0, err
@@ -11288,7 +11343,7 @@ func (fs *fileStore) PurgeEx(subject string, sequence, keep uint64) (purged uint
 					fs.mu.Unlock()
 					return purged, err
 				}
-				nrg = fs.removePerSubject(sm.subj, 1)
+				nrg = fs.removePerSubject(sm.subj, 1, seq, mb.index)
 
 				// Track tombstones we need to write.
 				tombs = append(tombs, msgId{sm.seq, sm.ts})
@@ -11683,7 +11738,7 @@ func (fs *fileStore) compactLocked(seq uint64) (purged, bytes uint64, err error)
 			return 0, 0, err
 		}
 		mb.fss.IterOrdered(func(bsubj []byte, ss *SimpleState) bool {
-			fs.removePerSubject(bytesToString(bsubj), ss.Msgs)
+			fs.removePerSubject(bytesToString(bsubj), ss.Msgs, atomic.LoadUint64(&mb.last.seq), mb.index)
 			return true
 		})
 		// Now close.
@@ -11742,7 +11797,7 @@ func (fs *fileStore) compactLocked(seq uint64) (purged, bytes uint64, err error)
 				smb.mu.Unlock()
 				return purged, bytes, err
 			}
-			fs.removePerSubject(sm.subj, 1)
+			fs.removePerSubject(sm.subj, 1, mseq, smb.index)
 			tombs = append(tombs, msgId{sm.seq, sm.ts})
 		}
 	}
@@ -11941,8 +11996,8 @@ func (fs *fileStore) reset() error {
 	// Reset blocks.
 	fs.blks, fs.lmb = nil, nil
 
-	// Reset subject mappings.
-	fs.psim, fs.tsl = fs.psim.Empty(), 0
+	// Reset subject mappings. The sequences start over, which a search that has released the lock must notice.
+	fs.psim, fs.tsl, fs.lossesSeen = fs.psim.Empty(), 0, fs.losses.Add(1)
 	fs.sdm.empty()
 	fs.bim = make(map[uint32]*msgBlock)
 
@@ -12207,7 +12262,7 @@ func (fs *fileStore) Truncate(seq uint64) (rerr error) {
 			fs.mu.Unlock()
 			return err
 		}
-		fs.removeCutPerSubject(fss, nil)
+		fs.removeCutPerSubject(mb, fss, nil)
 	}
 
 	// The selected block is cut after its last message, losing the tombstones stored after it.
@@ -12253,7 +12308,7 @@ func (fs *fileStore) Truncate(seq uint64) (rerr error) {
 				fs.mu.Unlock()
 				return err
 			}
-			fs.removeCutPerSubject(smbInfo, nil)
+			fs.removeCutPerSubject(smb, smbInfo, nil)
 			goto SKIP
 		}
 
@@ -12275,7 +12330,7 @@ func (fs *fileStore) Truncate(seq uint64) (rerr error) {
 		purged += nmsgs
 		bytes += nbytes
 		left = smb.fss
-		fs.removeCutPerSubject(smbInfo, left)
+		fs.removeCutPerSubject(smb, smbInfo, left)
 
 		// The selected message block is not the last anymore, need to close down resources.
 		if hasWrittenTombstones {
@@ -12331,18 +12386,28 @@ SKIP:
 		if removeSmb {
 			last--
 		}
-		// The last block of a subject that lost its last message is only known if it's the selected one. Searching for
-		// it would read blocks that the truncate leaves alone, so that's up to whoever needs it.
+		// The last message of a subject that lost its own is only known if it's in the selected block. Searching for it
+		// would read blocks that the truncate leaves alone, so that's up to whoever needs it.
 		fs.psim.IterFast(func(bsubj []byte, info *psi) bool {
 			if info.lblk >= smb.index {
 				info.lblk = last
-				if _, ok := left.Find(bsubj); !ok {
-					fs.markLateLblk(bsubj)
+				if ss, ok := left.Find(bsubj); ok {
+					info.last = ss.Last
+					return true
 				}
+				info.last |= lblkIsBound
+			}
+			// The last message was cut, or is gone since before. The next one gets a sequence that was used already.
+			if lastBound(info) > seq {
+				info.last = info.last&^(lastIsBound-1) | seq
 			}
 			return true
 		})
 	}
+	// The sequences that were cut are used again. A search that has released the lock must not take them for old ones.
+	fs.forgetLastSeqs()
+	fs.losses.Add(1)
+	fs.lossesSeen++
 
 	fs.dirty++
 
@@ -12477,7 +12542,7 @@ func (fs *fileStore) purgeMsgBlock(mb *msgBlock, agg *storeUpdateAgg) error {
 		return err
 	} else if mb.fss != nil {
 		mb.fss.IterFast(func(bsubj []byte, ss *SimpleState) bool {
-			fs.removePerSubject(bytesToString(bsubj), ss.Msgs)
+			fs.removePerSubject(bytesToString(bsubj), ss.Msgs, atomic.LoadUint64(&mb.last.seq), mb.index)
 			return true
 		})
 	}
@@ -12761,7 +12826,7 @@ func (mb *msgBlock) recalculateForSubj(subj string, ss *SimpleState) error {
 // Lock should be held.
 func (fs *fileStore) resetGlobalPerSubjectInfo() error {
 	// Clear any global subject state.
-	fs.psim, fs.tsl, fs.lateLblk = fs.psim.Empty(), 0, nil
+	fs.psim, fs.tsl, fs.lossesSeen = fs.psim.Empty(), 0, fs.losses.Load()
 	if fs.noTrackSubjects() {
 		return nil
 	}
@@ -12880,13 +12945,17 @@ func (fs *fileStore) populateGlobalPerSubjectInfo(mb *msgBlock) error {
 	// Now populate psim.
 	mb.fss.IterFast(func(bsubj []byte, ss *SimpleState) bool {
 		if len(bsubj) > 0 {
+			last := ss.Last
+			if ss.lastNeedsUpdate {
+				last |= lastIsBound
+			}
 			if info, ok := fs.psim.Find(bsubj); ok {
 				info.total += ss.Msgs
 				if mb.index > info.lblk {
-					info.lblk = mb.index
+					info.lblk, info.last = mb.index, last
 				}
 			} else {
-				fs.psim.Insert(bsubj, psi{total: ss.Msgs, fblk: mb.index, lblk: mb.index})
+				fs.psim.Insert(bsubj, psi{total: ss.Msgs, fblk: mb.index, lblk: mb.index, last: last})
 				fs.tsl += len(bsubj)
 			}
 		}
@@ -13064,9 +13133,14 @@ const (
 	fullStateVersion    = uint8(4) // What is the current version written out to index.db?
 )
 
-// lateLblkBit marks a subject's last block in index.db as one that can be too late. It's above the bits of a block's
-// index, where versions that don't know it drop it.
-const lateLblkBit = uint64(1) << 32
+// A subject's last block in index.db has these above the 32 bits of the block's index, where versions that don't know
+// them drop them: a bit for lblkIsBound, and how far the last sequence is from the stream's first one, plus 1. That's 0
+// if the last sequence isn't known, or too far for the bits that are left.
+const (
+	savedLblkIsBound = uint64(1) << 32
+	savedLastShift   = 33
+	maxSavedLast     = uint64(1)<<(64-savedLastShift) - 1
+)
 
 // This go routine periodically writes out our full stream state index.
 func (fs *fileStore) flushStreamStateLoop(qch, done chan struct{}) {
@@ -13231,8 +13305,11 @@ func (fs *fileStore) _writeFullState(force bool) error {
 			buf = binary.AppendUvarint(buf, psi.total)
 			buf = binary.AppendUvarint(buf, uint64(psi.fblk))
 			lblk := uint64(psi.lblk)
-			if _, ok := fs.lateLblk[string(subj)]; ok {
-				lblk |= lateLblkBit
+			if atomic.LoadUint64(&psi.last)&lblkIsBound != 0 {
+				lblk |= savedLblkIsBound
+			}
+			if last := fs.knownLastSeq(psi); last > 0 && last-fs.state.FirstSeq < maxSavedLast {
+				lblk |= (last - fs.state.FirstSeq + 1) << savedLastShift
 			}
 			buf = binary.AppendUvarint(buf, lblk)
 		})

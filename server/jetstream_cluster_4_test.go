@@ -13560,9 +13560,16 @@ func TestJetStreamClusterExpectedPerSubjectBlockLoadError(t *testing.T) {
 	mb.clearCacheAndOffset()
 	mb.mu.Unlock()
 
+	// The store knows the last sequence without the block.
+	_, err = js.Publish("foo", []byte("second"), nats.ExpectLastSequencePerSubject(0))
+	var apiErr *nats.APIError
+	require_True(t, errors.As(err, &apiErr))
+	require_Equal(t, apiErr.Description, "wrong last sequence: 1")
+
+	// Now it has to look into the block.
+	fs.rebuildState(nil)
 	_, err = js.Publish("foo", []byte("second"), nats.ExpectLastSequencePerSubject(0))
 	require_Error(t, err, NewJSStreamWrongLastSequenceError(0))
-	var apiErr *nats.APIError
 	require_True(t, errors.As(err, &apiErr))
 	require_Equal(t, apiErr.Description, "wrong last sequence: 0")
 
