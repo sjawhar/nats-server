@@ -27,6 +27,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -16557,4 +16558,94 @@ func TestJetStreamClusterConsumerBusyIsUpdatedOrRemoved(t *testing.T) {
 				longest, changeWaits, newWaits, time.Since(asked), held)
 		})
 	}
+}
+
+// What applies an assignment takes the consumer's lock several times, and each time it can wait for a consumer that is
+// busy. If it holds the JetStream lock then, the next one that wants to write there stops all that read there.
+func TestJetStreamClusterConsumerAssignmentWaitsWithoutJetStreamLock(t *testing.T) {
+	c := createJetStreamClusterExplicit(t, "R3S", 3)
+	defer c.shutdown()
+	nc, js := jsClientConnect(t, c.randomServer())
+	defer nc.Close()
+	_, err := js.AddStream(&nats.StreamConfig{Name: "TEST", Subjects: []string{"foo"}, Replicas: 3})
+	require_NoError(t, err)
+	_, err = js.AddConsumer("TEST", &nats.ConsumerConfig{Durable: "BUSY", AckPolicy: nats.AckExplicitPolicy})
+	require_NoError(t, err)
+	c.waitOnConsumerLeader(globalAccountName, "TEST", "BUSY")
+	leader := c.consumerLeader(globalAccountName, "TEST", "BUSY")
+	mset, err := leader.globalAccount().lookupStream("TEST")
+	require_NoError(t, err)
+	o := mset.lookupConsumer("BUSY")
+	require_NotNil(t, o)
+	sjs := leader.getJetStream()
+	sjs.mu.RLock()
+	ca := sjs.consumerAssignment(globalAccountName, "TEST", "BUSY")
+	sjs.mu.RUnlock()
+	require_NotNil(t, ca)
+
+	// The test always holds one of the two locks, and takes the other one before it gives that back. So the assignment
+	// stops wherever it takes one of them.
+	o.mu.Lock()
+	busy := true
+	release := sync.OnceFunc(func() {
+		if busy {
+			o.mu.Unlock()
+		} else {
+			sjs.mu.Unlock()
+		}
+	})
+	defer release()
+	swap := func() {
+		if busy {
+			sjs.mu.Lock()
+			o.mu.Unlock()
+		} else {
+			o.mu.Lock()
+			sjs.mu.Unlock()
+		}
+		busy = !busy
+	}
+	waitUntilIn := func(name string) {
+		t.Helper()
+		buf := make([]byte, 4<<20)
+		checkFor(t, 10*time.Second, 5*time.Millisecond, func() error {
+			for _, stack := range strings.Split(string(buf[:runtime.Stack(buf, true)]), "\n\n") {
+				if !strings.Contains(stack, "server.(*jetStream).processClusterCreateConsumer(") {
+					continue
+				}
+				// The first function of the server is the one that waits for a lock.
+				_, in, _ := strings.Cut(stack, "/server.")
+				if !strings.HasPrefix(in, name) {
+					return fmt.Errorf("the assignment has not come to %s:\n%s", name, stack)
+				}
+				return nil
+			}
+			return errors.New("nothing applies the assignment")
+		})
+	}
+
+	applied := make(chan struct{})
+	go func() {
+		defer close(applied)
+		sjs.processClusterCreateConsumer(ca, ca, nil, true)
+	}()
+	for _, name := range []string{
+		"(*consumer).consumerAssignment(",
+		"(*jetStream).createRaftGroup(",
+		"(*consumer).config(",
+		"(*jetStream).processClusterCreateConsumer(",
+	} {
+		waitUntilIn(name)
+		swap()
+	}
+	waitUntilIn("(*consumer).")
+	checkFor(t, 2*time.Second, time.Millisecond, func() error {
+		if !sjs.mu.TryLock() {
+			return errors.New("the JetStream lock is held while the assignment waits for a busy consumer")
+		}
+		sjs.mu.Unlock()
+		return nil
+	})
+	release()
+	require_ChanRead(t, applied, 10*time.Second)
 }

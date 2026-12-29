@@ -7962,10 +7962,11 @@ func (js *jetStream) processClusterCreateConsumer(oca, ca *consumerAssignment, s
 		}
 
 		var sendState bool
+		// This can wait for a consumer that counts or searches, so ask before we take the JetStream lock.
+		cca, oca := ca, o.consumerAssignment()
 		js.mu.RLock()
 		n := rg.node
 		// Check if we already had a consumer assignment and its still pending.
-		cca, oca := ca, o.consumerAssignment()
 		if oca != nil {
 			// An internal re-proposal (scale, move, peer remove, reconcile) carries
 			// the reply of the request it copied, only a client update brings a new one.
