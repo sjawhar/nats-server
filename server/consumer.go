@@ -5916,7 +5916,9 @@ func (o *consumer) checkNumPending() (uint64, error) {
 			// Raise the floor too, or a signal of these messages that is still to come would count one again.
 			o.npc, o.npf = 0, state.LastSeq
 		} else if npc > 0 {
-			o.npc = int64(min(npc, state.Msgs, state.LastSeq-o.sseq+1))
+			o.npc = int64(min(npc, state.LastSeq-o.sseq+1))
+			// Only for the answer. The store can have removed a message that we have yet to hear of, and then we take one off.
+			return min(o.numPending(), state.Msgs), nil
 		}
 	}
 	return o.numPending(), nil

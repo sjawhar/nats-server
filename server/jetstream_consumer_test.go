@@ -17113,3 +17113,62 @@ func TestJetStreamConsumerNumPendingInfoBeforeStoreSignal(t *testing.T) {
 	t.Run("NoInfo", func(t *testing.T) { test(t, false) })
 	t.Run("Info", func(t *testing.T) { test(t, true) })
 }
+
+func TestJetStreamConsumerNumPendingInfoDuringRemoval(t *testing.T) {
+	for _, storage := range []nats.StorageType{nats.FileStorage, nats.MemoryStorage} {
+		t.Run(storage.String(), func(t *testing.T) {
+			s := RunBasicJetStreamServer(t)
+			defer s.Shutdown()
+
+			nc, js := jsClientConnect(t, s)
+			defer nc.Close()
+
+			_, err := js.AddStream(&nats.StreamConfig{Name: "TEST", Subjects: []string{"foo"}, Storage: storage})
+			require_NoError(t, err)
+			for range 3 {
+				sendStreamMsg(t, nc, "foo", "msg")
+			}
+			ci, err := js.AddConsumer("TEST", &nats.ConsumerConfig{Durable: "CONSUMER", AckPolicy: nats.AckExplicitPolicy})
+			require_NoError(t, err)
+			require_Equal(t, ci.NumPending, 3)
+
+			mset, err := s.globalAccount().lookupStream("TEST")
+			require_NoError(t, err)
+			o := mset.lookupConsumer("CONSUMER")
+			require_NotNil(t, o)
+
+			// Remove a message like the store does when it expires, without the stream's lock. Ask for the info when it is gone
+			// from the store, and before the consumer hears of it.
+			during := make(chan uint64, 1)
+			mset.store.RegisterStorageUpdates(func(msgs, bytes int64, seq uint64, subj string) {
+				if msgs < 0 {
+					during <- o.info().NumPending
+				}
+				mset.storeUpdates(msgs, bytes, seq, subj)
+			})
+			removed, err := mset.store.RemoveMsg(1)
+			require_NoError(t, err)
+			require_True(t, removed)
+			mset.store.RegisterStorageUpdates(mset.storeUpdates)
+			require_Equal(t, <-during, 2)
+
+			sub, err := js.PullSubscribe("foo", "CONSUMER", nats.Bind("TEST", "CONSUMER"))
+			require_NoError(t, err)
+			defer sub.Unsubscribe()
+			for _, left := range []uint64{2, 1, 0} {
+				ci, err := js.ConsumerInfo("TEST", "CONSUMER")
+				require_NoError(t, err)
+				require_Equal(t, ci.NumPending, left)
+				if left == 0 {
+					break
+				}
+				msgs, err := sub.Fetch(1)
+				require_NoError(t, err)
+				meta, err := msgs[0].Metadata()
+				require_NoError(t, err)
+				require_Equal(t, meta.NumPending, left-1)
+				require_NoError(t, msgs[0].AckSync())
+			}
+		})
+	}
+}
