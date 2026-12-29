@@ -40,6 +40,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -6801,7 +6802,7 @@ func TestFileStoreSyncIntervals(t *testing.T) {
 		lmb := fs.lmb
 		fs.mu.RUnlock()
 		lmb.mu.RLock()
-		syncNeeded := lmb.needSync
+		syncNeeded := lmb.needSync.Load()
 		lmb.mu.RUnlock()
 		if syncNeeded != expected {
 			t.Fatalf("Expected needSync to be %v", expected)
@@ -6833,10 +6834,7 @@ func requireBlocksNeedSync(t *testing.T, fs *fileStore, expected bool) {
 	defer fs.mu.RUnlock()
 	require_NotEqual(t, len(fs.blks), 0)
 	for _, mb := range fs.blks {
-		mb.mu.RLock()
-		needSync := mb.needSync
-		mb.mu.RUnlock()
-		require_Equal(t, needSync, expected)
+		require_Equal(t, mb.needSync.Load() || mb.recovered.Load(), expected)
 	}
 }
 
@@ -10303,7 +10301,7 @@ func TestFileStoreInlineCompactionSync(t *testing.T) {
 			fs.mu.RLock()
 			fmb := fs.blks[0]
 			fmb.mu.RLock()
-			oldRawbytes, needSync := fmb.rbytes, fmb.needSync
+			oldRawbytes, needSync := fmb.rbytes, fmb.needSync.Load()
 			fmb.mu.RUnlock()
 			fs.mu.RUnlock()
 
@@ -10319,7 +10317,7 @@ func TestFileStoreInlineCompactionSync(t *testing.T) {
 			}
 
 			fmb.mu.RLock()
-			newRawbytes, needSync := fmb.rbytes, fmb.needSync
+			newRawbytes, needSync := fmb.rbytes, fmb.needSync.Load()
 			fmb.mu.RUnlock()
 			// Compaction happened
 			require_LessThan(t, newRawbytes, oldRawbytes)
@@ -10492,7 +10490,7 @@ func TestFileStoreSyncBlocksSyncsCompaction(t *testing.T) {
 		fs.mu.RUnlock()
 		for _, mb := range blks {
 			mb.mu.RLock()
-			needSync := mb.needSync
+			needSync := mb.needSync.Load()
 			mb.mu.RUnlock()
 			require_Equal(t, needSync, expected)
 		}
@@ -10513,7 +10511,7 @@ func TestFileStoreSyncBlocksSyncsCompaction(t *testing.T) {
 		require_NoError(t, err)
 	}
 	mb.mu.RLock()
-	shouldCompact, needSync, rbytes := mb.shouldCompactSync(), mb.needSync, mb.rbytes
+	shouldCompact, needSync, rbytes := mb.shouldCompactSync(), mb.needSync.Load(), mb.rbytes
 	mb.mu.RUnlock()
 	require_True(t, shouldCompact)
 	require_False(t, needSync)
@@ -16474,7 +16472,7 @@ func TestFileStoreCompactSync(t *testing.T) {
 	mb.mu.RLock()
 	defer mb.mu.RUnlock()
 	require_LessThan(t, mb.rbytes, rbytes)
-	require_False(t, mb.needSync)
+	require_False(t, mb.needSync.Load())
 }
 
 func TestFileStoreIndexCacheBufIdxMismatch(t *testing.T) {
@@ -20737,7 +20735,7 @@ func TestFileStoreStopWaitsForInflightSync(t *testing.T) {
 	require_NoError(t, err)
 
 	// Stand in for a running syncBlocks.
-	fs.syncMu.Lock()
+	fs.syncMu.RLock()
 	deleteDone := make(chan error, 1)
 	go func() { deleteDone <- fs.Delete(true) }()
 
@@ -20749,8 +20747,312 @@ func TestFileStoreStopWaitsForInflightSync(t *testing.T) {
 	_, err = os.Stat(fs.fcfg.StoreDir)
 	require_NoError(t, err)
 
-	fs.syncMu.Unlock()
+	fs.syncMu.RUnlock()
 	require_NoError(t, <-deleteDone)
+}
+
+// newSyncOnFlushStore gives a store that syncs its messages when it's flushed. It has n blocks of three messages that
+// are synced, and a last block with one that isn't. The first and the last message of the stream are on live.
+func newSyncOnFlushStore(t *testing.T, n int) (*fileStore, []*msgBlock) {
+	t.Helper()
+	fs, err := newFileStore(
+		FileStoreConfig{StoreDir: t.TempDir(), SyncInterval: time.Hour, SyncAlways: true, SyncOnFlush: true},
+		StreamConfig{Name: "zzz", Subjects: []string{"foo", "live"}, Storage: FileStorage})
+	require_NoError(t, err)
+	for i := range 3*n + 1 {
+		subj := "foo"
+		if i == 0 || i == 3*n {
+			subj = "live"
+		}
+		_, _, err = fs.StoreMsg(subj, nil, []byte("hello"), 0)
+		require_NoError(t, err)
+		if i%3 == 2 {
+			fs.mu.Lock()
+			_, err = fs.newMsgBlockForWrite()
+			fs.mu.Unlock()
+			require_NoError(t, err)
+		}
+	}
+	require_Equal(t, fs.numMsgBlocks(), n+1)
+	return fs, fs.blks
+}
+
+// restartStore stops the store and opens it again.
+func restartStore(t *testing.T, fs *fileStore) (*fileStore, []*msgBlock) {
+	t.Helper()
+	require_NoError(t, fs.Stop())
+	fs, err := newFileStore(fs.fcfg, fs.cfg.StreamConfig)
+	require_NoError(t, err)
+	return fs, fs.blks
+}
+
+// A search or a count reads one block after the other from disk, and holds the lock of each meanwhile. If a flush waited
+// for a block that is read, the next one would be taken before the flush came to it, and so on to the last one. No write
+// is applied until the flush is done.
+func TestFileStoreFlushDoesNotFollowSearchOrCount(t *testing.T) {
+	const blocks = 200
+	for _, walk := range []struct {
+		name string
+		run  func(fs *fileStore, seq uint64) error
+	}{
+		{"Search", func(fs *fileStore, seq uint64) error {
+			_, _, err := fs.LoadNextMsg("live", false, seq, new(StoreMsg))
+			return err
+		}},
+		{"Count", func(fs *fileStore, seq uint64) error {
+			_, _, err := fs.NumPending(seq, "live", false)
+			return err
+		}},
+	} {
+		for _, recovered := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/Recovered=%v", walk.name, recovered), func(t *testing.T) {
+				fs, blks := newSyncOnFlushStore(t, blocks)
+				if recovered {
+					// The flush has to sync every block then.
+					fs, blks = restartStore(t, fs)
+				}
+				defer fs.Stop()
+
+				// A count goes over the half of the stream that has fewer blocks.
+				blks = blks[blocks/2:]
+				seq := atomic.LoadUint64(&blks[0].first.seq)
+				// The walk gets a block every 20 ms, and the lock of the next one is taken before.
+				var walked atomic.Bool
+				blks[0].mu.Lock()
+				go func() {
+					for i, mb := range blks {
+						time.Sleep(20 * time.Millisecond)
+						if i+1 < len(blks) {
+							blks[i+1].mu.Lock()
+						} else {
+							walked.Store(true)
+						}
+						mb.mu.Unlock()
+					}
+				}()
+				walkDone := make(chan error, 1)
+				go func() { walkDone <- walk.run(fs, seq) }()
+
+				start := time.Now()
+				require_NoError(t, fs.FlushAllPending())
+				t.Logf("the flush took %v", time.Since(start))
+				if walked.Load() {
+					t.Fatal("the flush went on behind the walk to the last block")
+				}
+				require_Len(t, len(walkDone), 0)
+				require_NoError(t, <-walkDone)
+				requireBlocksNeedSync(t, fs, false)
+			})
+		}
+	}
+}
+
+// A flush doesn't wait for a block that wasn't written to since the last sync, also not if the periodic sync waits for it.
+// A block that the periodic sync is about to sync, or could not sync, isn't synced yet.
+func TestFileStoreFlushSyncsWhatIsNotSynced(t *testing.T) {
+	flush := func(t *testing.T, fs *fileStore) error {
+		t.Helper()
+		flushed := make(chan error, 1)
+		go func() { flushed <- fs.FlushAllPending() }()
+		select {
+		case err := <-flushed:
+			return err
+		case <-time.After(5 * time.Second):
+			t.Fatal("the flush waits for a block that is synced")
+			return nil
+		}
+	}
+	hold := func(mb *msgBlock) (release func()) {
+		mb.mu.Lock()
+		return sync.OnceFunc(mb.mu.Unlock)
+	}
+	// Gives the block unsynced data, and a file that can't be synced.
+	breakBlock := func(t *testing.T, mb *msgBlock) {
+		t.Helper()
+		mb.mu.Lock()
+		defer mb.mu.Unlock()
+		fd, err := os.Open(mb.mfn)
+		require_NoError(t, err)
+		require_NoError(t, fd.Close())
+		mb.closeFDsLockedNoCheck()
+		mb.mfd = fd
+		// The periodic sync closes the file of an idle block before it comes to the sync.
+		mb.lwts = ats.AccessTime()
+		mb.needSync.Store(true)
+	}
+	needSync := func(mb *msgBlock) bool {
+		mb.mu.RLock()
+		defer mb.mu.RUnlock()
+		return mb.needSync.Load()
+	}
+	// Starts the periodic sync, and returns once that has cleared the mark.
+	periodicSync := func(t *testing.T, fs *fileStore, mark func(set bool) bool) (done chan struct{}) {
+		t.Helper()
+		mark(true)
+		done = make(chan struct{})
+		go func() {
+			defer close(done)
+			fs.syncBlocks()
+		}()
+		checkFor(t, 5*time.Second, time.Millisecond, func() error {
+			if mark(false) {
+				return errors.New("the periodic sync has not come this far")
+			}
+			return nil
+		})
+		return done
+	}
+
+	t.Run("SyncedBlockHeld", func(t *testing.T) {
+		fs, blks := newSyncOnFlushStore(t, 2)
+		defer fs.Stop()
+		defer hold(blks[0])()
+		require_True(t, needSync(fs.lmb))
+		require_NoError(t, flush(t, fs))
+		require_False(t, needSync(fs.lmb))
+
+		breakBlock(t, fs.lmb)
+		require_Error(t, flush(t, fs), os.ErrClosed)
+	})
+
+	t.Run("PeriodicSyncWaits", func(t *testing.T) {
+		fs, blks := newSyncOnFlushStore(t, 2)
+		defer fs.Stop()
+		release := hold(blks[0])
+		defer release()
+		// Cleared before it goes to the first block.
+		done := periodicSync(t, fs, func(set bool) bool {
+			fs.mu.Lock()
+			defer fs.mu.Unlock()
+			fs.firstMoved = fs.firstMoved || set
+			return fs.firstMoved
+		})
+		require_NoError(t, flush(t, fs))
+		require_False(t, needSync(fs.lmb))
+		release()
+		<-done
+	})
+
+	t.Run("PeriodicSyncIsAboutToSync", func(t *testing.T) {
+		fs, blks := newSyncOnFlushStore(t, 2)
+		defer fs.Stop()
+		// Before it syncs a block that it compacts, the periodic sync reads what was deleted in all of them.
+		for _, seq := range []uint64{1, 2} {
+			_, err := fs.RemoveMsg(seq)
+			require_NoError(t, err)
+		}
+		mb := blks[0]
+		breakBlock(t, mb)
+		release := hold(blks[1])
+		defer release()
+		// Cleared before it lets go of the block, which it syncs later.
+		done := periodicSync(t, fs, func(set bool) bool {
+			mb.mu.Lock()
+			defer mb.mu.Unlock()
+			mb.needKeySync = mb.needKeySync || set
+			return mb.needKeySync
+		})
+		require_Error(t, flush(t, fs), os.ErrClosed)
+		release()
+		<-done
+	})
+
+	for _, recovered := range []bool{false, true} {
+		t.Run(fmt.Sprintf("PeriodicSyncFailed/Recovered=%v", recovered), func(t *testing.T) {
+			fs, blks := newSyncOnFlushStore(t, 2)
+			if recovered {
+				fs, blks = restartStore(t, fs)
+			}
+			defer fs.Stop()
+			mb := blks[0]
+			breakBlock(t, mb)
+			if recovered {
+				// A block that wasn't written to since the restart has only the other mark.
+				mb.needSync.Store(false)
+			}
+			fs.syncBlocks()
+			// Between the failed sync and this error, a flush can come.
+			fs.mu.Lock()
+			err := fs.werr
+			fs.werr = nil
+			fs.mu.Unlock()
+			var failed *os.PathError
+			require_True(t, errors.As(err, &failed))
+			require_Equal(t, failed.Op, "sync")
+			// The file can be synced again, but what the failed sync lost is still missing.
+			mb.mu.Lock()
+			mb.mfd = nil
+			mb.mu.Unlock()
+			require_Error(t, flush(t, fs), os.ErrClosed)
+		})
+	}
+
+	// Many reads at once can hold as many blocks, and every block needs a sync after a restart.
+	t.Run("RecoveredBlocksHeld", func(t *testing.T) {
+		fs, _ := newSyncOnFlushStore(t, 10)
+		fs, blks := restartStore(t, fs)
+		defer fs.Stop()
+		requireBlocksNeedSync(t, fs, true)
+		for _, mb := range blks {
+			defer hold(mb)()
+		}
+		require_NoError(t, flush(t, fs))
+		requireBlocksNeedSync(t, fs, false)
+	})
+
+	t.Run("RecoveredBlockFails", func(t *testing.T) {
+		fs, _ := newSyncOnFlushStore(t, 2)
+		fs, blks := restartStore(t, fs)
+		defer fs.Stop()
+		// A directory can't be opened to be synced.
+		require_NoError(t, os.Remove(blks[0].mfn))
+		require_NoError(t, os.Mkdir(blks[0].mfn, defaultDirPerms))
+		require_Error(t, flush(t, fs), syscall.EISDIR)
+	})
+
+	// A purge or a compact can remove the block's file when the flush is about to sync it.
+	t.Run("RecoveredBlockGone", func(t *testing.T) {
+		fs, _ := newSyncOnFlushStore(t, 2)
+		fs, blks := restartStore(t, fs)
+		defer fs.Stop()
+		require_NoError(t, os.Remove(blks[0].mfn))
+		require_NoError(t, flush(t, fs))
+		requireBlocksNeedSync(t, fs, false)
+	})
+}
+
+// A purge or a compact removes the files of blocks that a flush is about to sync. That is no write error.
+func TestFileStoreFlushBesidePurge(t *testing.T) {
+	fs, _ := newSyncOnFlushStore(t, 1)
+	defer fs.Stop()
+	for i := range 100 {
+		for range 3 {
+			_, _, err := fs.StoreMsg("foo", nil, []byte("hello"), 0)
+			require_NoError(t, err)
+			fs.mu.Lock()
+			_, err = fs.newMsgBlockForWrite()
+			fs.mu.Unlock()
+			require_NoError(t, err)
+		}
+		for _, mb := range fs.blks {
+			mb.mu.Lock()
+			mb.needSync.Store(true)
+			mb.recovered.Store(true)
+			mb.mu.Unlock()
+		}
+		flushed := make(chan error, 1)
+		go func() { flushed <- fs.FlushAllPending() }()
+		var err error
+		if i%2 == 0 {
+			_, err = fs.Purge()
+		} else {
+			_, err = fs.Compact(fs.lastSeq())
+		}
+		require_NoError(t, err)
+		require_NoError(t, <-flushed)
+	}
+	_, _, err := fs.StoreMsg("foo", nil, []byte("hello"), 0)
+	require_NoError(t, err)
 }
 
 func testFileStoreConcurrentCompaction(t *testing.T, read func(*fileStore, uint64) error) {
@@ -21009,7 +21311,7 @@ func TestFileStoreSyncsFullBlockBeforeNext(t *testing.T) {
 				require_Equal(t, fs.numMsgBlocks(), 2)
 				mb := fs.getFirstBlock()
 				mb.mu.RLock()
-				needSync := mb.needSync
+				needSync := mb.needSync.Load()
 				mb.mu.RUnlock()
 				require_Equal(t, needSync, !mode.syncAlways && !recovered)
 
@@ -21090,7 +21392,7 @@ func TestFileStoreFullStateOnlyNamesSyncedMsgs(t *testing.T) {
 		crashed.StoreDir = t.TempDir()
 		require_NoError(t, os.CopyFS(crashed.StoreDir, os.DirFS(fcfg.StoreDir)))
 		mb.mu.RLock()
-		needSync := mb.needSync
+		needSync := mb.needSync.Load()
 		mb.mu.RUnlock()
 		if needSync {
 			blk := filepath.Join(crashed.StoreDir, msgDir, filepath.Base(mb.mfn))
@@ -21169,7 +21471,7 @@ func TestFileStoreNoFullStateAfterFailedSync(t *testing.T) {
 				storeMsgs()
 				mb := fs.getFirstBlock()
 				mb.mu.Lock()
-				mb.needSync = true
+				mb.needSync.Store(true)
 				mb.mfd.Close()
 				mb.mu.Unlock()
 				fs.syncBlocks()

@@ -2349,7 +2349,7 @@ func TestJetStreamAtomicBatchStoreReadyForCommitSyncs(t *testing.T) {
 	var pendingOrDirty bool
 	for _, mb := range blks {
 		mb.mu.RLock()
-		pendingOrDirty = pendingOrDirty || mb.pendingWriteSizeLocked() > 0 || mb.needSync
+		pendingOrDirty = pendingOrDirty || mb.pendingWriteSizeLocked() > 0 || mb.needSync.Load()
 		mb.mu.RUnlock()
 	}
 	require_True(t, pendingOrDirty)
@@ -2359,7 +2359,7 @@ func TestJetStreamAtomicBatchStoreReadyForCommitSyncs(t *testing.T) {
 
 	for _, mb := range blks {
 		mb.mu.RLock()
-		pending, needsSync := mb.pendingWriteSizeLocked(), mb.needSync
+		pending, needsSync := mb.pendingWriteSizeLocked(), mb.needSync.Load()
 		mb.mu.RUnlock()
 		require_Equal(t, pending, 0)
 		require_False(t, needsSync)
@@ -2448,7 +2448,7 @@ func TestJetStreamAtomicBatchPublishFinalSyncState(t *testing.T) {
 		require_NotEqual(t, len(stagingBlocks), 0)
 		for _, mb := range stagingBlocks {
 			mb.mu.RLock()
-			pending, needsSync := mb.pendingWriteSizeLocked(), mb.needSync
+			pending, needsSync := mb.pendingWriteSizeLocked(), mb.needSync.Load()
 			mb.mu.RUnlock()
 			require_Equal(t, pending, 0)
 			require_False(t, needsSync)
