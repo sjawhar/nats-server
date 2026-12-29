@@ -3720,6 +3720,70 @@ func (mb *msgBlock) filteredPendingLocked(filter string, wc bool, sseq uint64) (
 	return total, first, last, nil
 }
 
+// filteredPendingMultiLocked returns how many messages of the block from sseq on match a subject of the sublist.
+// Lock should be held.
+func (mb *msgBlock) filteredPendingMultiLocked(sl *gsl.SimpleSublist, sseq uint64) (total uint64, err error) {
+	if err = mb.ensurePerSubjectInfoLoaded(); err != nil {
+		return 0, err
+	}
+	var havePartial bool
+	stree.IntersectGSL(mb.fss, sl, func(bsubj []byte, ss *SimpleState) bool {
+		if ss.firstNeedsUpdate || ss.lastNeedsUpdate {
+			if err = mb.recalculateForSubj(bytesToString(bsubj), ss); err != nil {
+				return false
+			}
+		}
+		if sseq <= ss.First {
+			total += ss.Msgs
+		} else if sseq <= ss.Last {
+			// We matched but its a partial.
+			havePartial = true
+		}
+		return !havePartial
+	})
+	if err != nil {
+		return 0, err
+	}
+	if !havePartial {
+		return total, nil
+	}
+
+	// If we load the cache for a linear scan we want to expire that cache upon exit.
+	var shouldExpire bool
+	if mb.cacheNotLoaded() {
+		if err = mb.loadMsgsWithLock(); err != nil {
+			return 0, err
+		}
+		shouldExpire = true
+	}
+	// Clear on partial.
+	total = 0
+	var smv StoreMsg
+	var updateLLTS bool
+	for seq, lseq := max(sseq, atomic.LoadUint64(&mb.first.seq)), atomic.LoadUint64(&mb.last.seq); seq <= lseq; seq++ {
+		if end, deleted := mb.dmap.SpanEnd(seq); deleted {
+			// Skip the deleted span without calling cacheLookup, which hits time.Now().
+			updateLLTS = true
+			if end >= lseq {
+				break
+			}
+			seq = end
+			continue
+		}
+		if sm, _ := mb.cacheLookupNoCopy(seq, &smv); sm != nil && sl.HasInterest(sm.subj) {
+			total++
+			updateLLTS = false // cacheLookup already updated it.
+		}
+	}
+	if updateLLTS {
+		mb.llts = ats.AccessTime()
+	}
+	if shouldExpire {
+		mb.tryForceExpireCacheLocked()
+	}
+	return total, nil
+}
+
 // FilteredState will return the SimpleState associated with the filtered subject and a proposed starting sequence.
 func (fs *fileStore) FilteredState(sseq uint64, subj string) (SimpleState, error) {
 	fs.mu.RLock()
@@ -4485,7 +4549,26 @@ func (mb *msgBlock) version() blockVersion {
 	return blockVersion{mb.msgs, atomic.LoadUint64(&mb.last.seq), mb.last.ts}
 }
 
-// blockCount is how many messages of a block match a filter, and the version of the block that was counted.
+// msgsFrom returns how many messages the block has from seq on, without reading them.
+// Lock should be held.
+func (mb *msgBlock) msgsFrom(seq uint64) uint64 {
+	fseq, lseq := atomic.LoadUint64(&mb.first.seq), atomic.LoadUint64(&mb.last.seq)
+	if seq <= fseq {
+		return mb.msgs
+	} else if seq > lseq {
+		return 0
+	}
+	n := lseq - seq + 1
+	mb.dmap.Range(func(deleted uint64) bool {
+		if deleted >= seq {
+			n--
+		}
+		return true
+	})
+	return n
+}
+
+// blockCount is how many messages of a block a count adds up, and the version of the block that was counted.
 type blockCount struct {
 	blockVersion
 	matches uint64
@@ -4500,12 +4583,37 @@ func (c blockCounts) matches(mb *msgBlock) (uint64, bool) {
 	return n.matches, ok && n.blockVersion == mb.version()
 }
 
+// count returns the count of a block, made now by the given function unless the block has one and has not changed since.
+// Block's lock should be held.
+func (c blockCounts) count(mb *msgBlock, count func(mb *msgBlock) (uint64, error)) (uint64, error) {
+	if n, ok := c.matches(mb); ok {
+		return n, nil
+	}
+	return mb.countPerSubject(count)
+}
+
+// countPerSubject counts with the block's per-subject state in memory. Of a block that is read in here only that state
+// stays.
+// Lock should be held.
+func (mb *msgBlock) countPerSubject(count func(mb *msgBlock) (uint64, error)) (n uint64, err error) {
+	shouldExpire := mb.fssNotLoaded() && !mb.cacheAlreadyLoaded()
+	if err = mb.ensurePerSubjectInfoLoaded(); err == nil {
+		n, err = count(mb)
+	}
+	if shouldExpire {
+		mb.tryForceExpireCacheLocked()
+	} else {
+		mb.finishedWithCache()
+	}
+	return n, err
+}
+
 // countBlocks counts the matching messages of each block, holding only the block's lock. A count of pending messages
 // that counts its blocks first holds the store's lock only to add them up, and to count again those that changed
 // meanwhile, so a writer of the store waits for at most one block's read, not for all of them.
 // The per-subject state that is read in here stays for a while, for that and for the next count.
 // Lock should not be held.
-func (fs *fileStore) countBlocks(blks []*msgBlock, matching func(fss *stree.SubjectTree[SimpleState]) uint64) blockCounts {
+func (fs *fileStore) countBlocks(blks []*msgBlock, count func(mb *msgBlock) (uint64, error)) blockCounts {
 	counts := make(blockCounts, len(blks))
 	for _, mb := range blks {
 		// Stand behind whoever holds the store's lock, for reading too, and whoever waits for it. A holder can be going
@@ -4514,16 +4622,9 @@ func (fs *fileStore) countBlocks(blks []*msgBlock, matching func(fss *stree.Subj
 		fs.mu.Unlock() //nolint:staticcheck // Only the wait counts.
 		mb.mu.Lock()
 		if !mb.closed {
-			// Keep only the per-subject state of a block that is read in here.
-			shouldExpire := mb.fssNotLoaded() && !mb.cacheAlreadyLoaded()
 			// An error is for the count that holds the store's lock to report, when it reads the block in again.
-			if err := mb.ensurePerSubjectInfoLoaded(); err == nil {
-				counts[mb] = blockCount{mb.version(), matching(mb.fss)}
-			}
-			if shouldExpire {
-				mb.tryForceExpireCacheLocked()
-			} else {
-				mb.finishedWithCache()
+			if n, err := mb.countPerSubject(count); err == nil {
+				counts[mb] = blockCount{mb.version(), n}
 			}
 		}
 		mb.mu.Unlock()
@@ -4531,9 +4632,9 @@ func (fs *fileStore) countBlocks(blks []*msgBlock, matching func(fss *stree.Subj
 	return counts
 }
 
-// numPendingBlocksBefore returns the blocks up to the count's first block (seqStart) whose
-// per-subject state a count of pending messages reads when it subtracts the matches below sseq from
-// the subjects' totals, from the first block that holds a matching subject (start).
+// numPendingBlocksBefore returns the blocks up to the count's first block (seqStart) that a count of
+// pending messages reads when it subtracts the matches below sseq from the subjects' totals, from the
+// first block that holds a matching subject (start).
 // Read lock should be held.
 func (fs *fileStore) numPendingBlocksBefore(sseq uint64, seqStart, blkStart, blkEnd int, start uint32) []*msgBlock {
 	var blks []*msgBlock
@@ -4546,16 +4647,16 @@ func (fs *fileStore) numPendingBlocksBefore(sseq uint64, seqStart, blkStart, blk
 				continue
 			}
 		}
-		if sseq > atomic.LoadUint64(&mb.last.seq) {
+		if sseq > atomic.LoadUint64(&mb.first.seq) {
 			blks = append(blks, mb)
 		}
 	}
 	return blks
 }
 
-// numPendingBlocks returns the blocks whose per-subject state NumPending reads for the same
-// arguments, chosen as NumPending chooses them, or none when it reads at most one block. When it has chosen, up tells
-// whether these are the blocks from the starting one on, or the ones below it.
+// numPendingBlocks returns the blocks that NumPending reads for the same arguments, chosen as NumPending chooses them,
+// or none when it counts at most one message per subject. When it has chosen, up tells whether these are the blocks from
+// the starting one on, or the ones up to it.
 // Lock should not be held.
 func (fs *fileStore) numPendingBlocks(sseq uint64, filter string, lastPerSubject bool) (blks []*msgBlock, up, chosen bool) {
 	fs.mu.RLock()
@@ -4563,8 +4664,8 @@ func (fs *fileStore) numPendingBlocks(sseq uint64, filter string, lastPerSubject
 	if fs.state.Msgs == 0 || sseq <= fs.state.FirstSeq || sseq > fs.state.LastSeq {
 		return nil, false, false
 	}
-	// Counting every subject, or one message per subject, reads at most the first block, unless a truncate left
-	// subjects whose last block has to be looked up.
+	// Counting every subject reads no block. Counting one message per subject reads at most the first one, unless a
+	// truncate left subjects whose last block has to be looked up.
 	if filter == _EMPTY_ || filter == fwcs || lastPerSubject || fs.cfg.MaxMsgsPer == 1 {
 		return nil, false, false
 	}
@@ -4598,9 +4699,9 @@ func (fs *fileStore) numPendingBlocks(sseq uint64, filter string, lastPerSubject
 	return fs.numPendingBlocksBefore(sseq, seqStart, blkStart, blkEnd, start), false, true
 }
 
-// numPendingMultiBlocks returns the blocks whose per-subject state NumPendingMulti reads for the
-// same arguments, chosen as NumPendingMulti chooses them, or none when it reads at most one block. When it has chosen,
-// up tells whether these are the blocks from the starting one on, or the ones below it.
+// numPendingMultiBlocks returns the blocks that NumPendingMulti reads for the same arguments, chosen as NumPendingMulti
+// chooses them, or none when it counts at most one message per subject. When it has chosen, up tells whether these are
+// the blocks from the starting one on, or the ones up to it.
 // Lock should not be held.
 func (fs *fileStore) numPendingMultiBlocks(sseq uint64, sl *gsl.SimpleSublist, lastPerSubject bool) (blks []*msgBlock, up, chosen bool) {
 	fs.mu.RLock()
@@ -4608,8 +4709,8 @@ func (fs *fileStore) numPendingMultiBlocks(sseq uint64, sl *gsl.SimpleSublist, l
 	if fs.state.Msgs == 0 || sseq <= fs.state.FirstSeq || sseq > fs.state.LastSeq {
 		return nil, false, false
 	}
-	// Counting every subject, or one message per subject, reads at most the first block, unless a truncate left
-	// subjects whose last block has to be looked up.
+	// Counting every subject reads no block. Counting one message per subject reads at most the first one, unless a
+	// truncate left subjects whose last block has to be looked up.
 	if sl == nil || lastPerSubject || fs.cfg.MaxMsgsPer == 1 || fs.psim.Size() == 1 {
 		return nil, false, false
 	}
@@ -4686,10 +4787,20 @@ func (fs *fileStore) countLateSubjects(subjs []string, start int, stop uint32, l
 // Optimized for stream num pending calculations for consumers.
 func (fs *fileStore) NumPending(sseq uint64, filter string, lastPerSubject bool) (total, validThrough uint64, err error) {
 	blks, up, chosen := fs.numPendingBlocks(sseq, filter, lastPerSubject)
-	counts := fs.countBlocks(blks, func(fss *stree.SubjectTree[SimpleState]) (n uint64) {
-		fss.Match(stringToBytes(filter), func(_ []byte, ss *SimpleState) { n += ss.Msgs })
-		return n
-	})
+	// Going up, a count adds the matching messages from sseq on. Else it takes those before sseq from the total.
+	count := func(mb *msgBlock) (uint64, error) {
+		var all uint64
+		mb.fss.Match(stringToBytes(filter), func(_ []byte, ss *SimpleState) { all += ss.Msgs })
+		if up && sseq <= atomic.LoadUint64(&mb.first.seq) || !up && sseq > atomic.LoadUint64(&mb.last.seq) {
+			return all, nil
+		}
+		from, _, _, err := mb.filteredPendingLocked(filter, subjectHasWildcard(filter), sseq)
+		if up {
+			return from, err
+		}
+		return all - min(from, all), err
+	}
+	counts := fs.countBlocks(blks, count)
 
 	fs.mu.RLock()
 	defer fs.mu.RUnlock()
@@ -4905,29 +5016,17 @@ func (fs *fileStore) NumPending(sseq uint64, filter string, lastPerSubject bool)
 	if up {
 		for i := max(seqStart, blkStart); i < blkEnd; i++ {
 			mb := fs.blks[i]
+			var n uint64
 			mb.mu.Lock()
-			if isAll && sseq <= atomic.LoadUint64(&mb.first.seq) {
-				total += mb.msgs
-				mb.mu.Unlock()
-				continue
-			}
-			if n, ok := counts.matches(mb); ok && sseq <= atomic.LoadUint64(&mb.first.seq) {
-				total += n
-				mb.mu.Unlock()
-				continue
-			}
-			shouldExpire := mb.fssNotLoaded()
-			n, _, _, err := mb.filteredPendingLocked(filter, wc, sseq)
-			if err != nil {
-				mb.mu.Unlock()
-				return 0, 0, err
-			}
-			if shouldExpire {
-				mb.tryForceExpireCacheLocked()
+			if isAll {
+				n = mb.msgsFrom(sseq)
 			} else {
-				mb.finishedWithCache()
+				n, err = counts.count(mb, count)
 			}
 			mb.mu.Unlock()
+			if err != nil {
+				return 0, 0, err
+			}
 			total += n
 		}
 		return total, validThrough, nil
@@ -4966,79 +5065,18 @@ func (fs *fileStore) NumPending(sseq uint64, filter string, lastPerSubject bool)
 				continue
 			}
 		}
-		// We need to scan this block.
-		var shouldExpire bool
-		var updateLLTS bool
+		var n uint64
 		mb.mu.Lock()
-		// Check if we should include all of this block in adjusting. If so work with metadata.
-		if sseq > atomic.LoadUint64(&mb.last.seq) {
-			if isAll {
-				adjust += mb.msgs
-			} else if n, ok := counts.matches(mb); ok {
-				adjust += n
-			} else {
-				// We need to adjust for all matches in this block.
-				// Make sure we have fss loaded. This loads whole block now.
-				if mb.fssNotLoaded() {
-					if err = mb.loadMsgsWithLock(); err != nil {
-						mb.mu.Unlock()
-						return 0, 0, err
-					}
-					shouldExpire = true
-				}
-				// Mark fss activity.
-				mb.lsts = ats.AccessTime()
-
-				mb.fss.Match(stringToBytes(filter), func(bsubj []byte, ss *SimpleState) {
-					adjust += ss.Msgs
-				})
-			}
+		if isAll || sseq <= atomic.LoadUint64(&mb.first.seq) {
+			n = mb.msgs - mb.msgsFrom(sseq)
 		} else {
-			// This is the last block. We need to scan per message here.
-			if mb.cacheNotLoaded() {
-				if err = mb.loadMsgsWithLock(); err != nil {
-					mb.mu.Unlock()
-					return 0, 0, err
-				}
-				shouldExpire = true
-			}
-			var last = atomic.LoadUint64(&mb.last.seq)
-			if sseq < last {
-				last = sseq
-			}
-			// We need to walk all messages in this block
-			var smv StoreMsg
-			for seq := atomic.LoadUint64(&mb.first.seq); seq < last; seq++ {
-				if end, deleted := mb.dmap.SpanEnd(seq); deleted {
-					// Skip the deleted span without calling cacheLookup, which hits time.Now().
-					updateLLTS = true
-					if end >= last {
-						break
-					}
-					seq = end
-					continue
-				}
-				sm, _ := mb.cacheLookupNoCopy(seq, &smv)
-				if sm == nil || sm.subj == _EMPTY_ {
-					continue
-				}
-				updateLLTS = false // cacheLookup already updated it.
-				// Check if it matches our filter.
-				if sm.seq < sseq && isMatch(sm.subj) {
-					adjust++
-				}
-			}
-		}
-		// If we loaded the block try to force expire.
-		if shouldExpire {
-			mb.tryForceExpireCacheLocked()
-		} else {
-			mb.finishedWithCache()
-		}
-		if updateLLTS {
-			mb.llts = ats.AccessTime()
+			n, err = counts.count(mb, count)
 		}
 		mb.mu.Unlock()
+		if err != nil {
+			return 0, 0, err
+		}
+		adjust += n
 	}
 	// Make final adjustment.
 	if adjust > total {
@@ -5055,13 +5093,23 @@ func (fs *fileStore) NumPending(sseq uint64, filter string, lastPerSubject bool)
 // Subjects should not overlap, this property is held when doing multi-filtered consumers.
 func (fs *fileStore) NumPendingMulti(sseq uint64, sl *gsl.SimpleSublist, lastPerSubject bool) (total, validThrough uint64, err error) {
 	blks, up, chosen := fs.numPendingMultiBlocks(sseq, sl, lastPerSubject)
-	counts := fs.countBlocks(blks, func(fss *stree.SubjectTree[SimpleState]) (n uint64) {
-		stree.IntersectGSL(fss, sl, func(_ []byte, ss *SimpleState) bool {
-			n += ss.Msgs
+	// Going up, a count adds the matching messages from sseq on. Else it takes those before sseq from the total.
+	count := func(mb *msgBlock) (uint64, error) {
+		var all uint64
+		stree.IntersectGSL(mb.fss, sl, func(_ []byte, ss *SimpleState) bool {
+			all += ss.Msgs
 			return true
 		})
-		return n
-	})
+		if up && sseq <= atomic.LoadUint64(&mb.first.seq) || !up && sseq > atomic.LoadUint64(&mb.last.seq) {
+			return all, nil
+		}
+		from, err := mb.filteredPendingMultiLocked(sl, sseq)
+		if up {
+			return from, err
+		}
+		return all - min(from, all), err
+	}
+	counts := fs.countBlocks(blks, count)
 
 	fs.mu.RLock()
 	defer fs.mu.RUnlock()
@@ -5276,101 +5324,19 @@ func (fs *fileStore) NumPendingMulti(sseq uint64, sl *gsl.SimpleSublist, lastPer
 	}
 	if up {
 		for i := max(seqStart, blkStart); i < blkEnd; i++ {
-			var shouldExpire bool
 			mb := fs.blks[i]
-			// Hold write lock in case we need to load cache.
+			var n uint64
 			mb.mu.Lock()
-			if isAll && sseq <= atomic.LoadUint64(&mb.first.seq) {
-				total += mb.msgs
-				mb.mu.Unlock()
-				continue
-			}
-			if n, ok := counts.matches(mb); ok && sseq <= atomic.LoadUint64(&mb.first.seq) {
-				total += n
-				mb.mu.Unlock()
-				continue
-			}
-			// If we are here we need to at least scan the subject fss.
-			// Make sure we have fss loaded.
-			if mb.fssNotLoaded() {
-				if err = mb.loadMsgsWithLock(); err != nil {
-					mb.mu.Unlock()
-					return 0, 0, err
-				}
-				shouldExpire = true
-			}
-			// Mark fss activity.
-			mb.lsts = ats.AccessTime()
-
-			var t uint64
-			var ierr error
-			var havePartial bool
-			var updateLLTS bool
-			stree.IntersectGSL[SimpleState](mb.fss, sl, func(bsubj []byte, ss *SimpleState) bool {
-				subj := bytesToString(bsubj)
-				if ss.firstNeedsUpdate || ss.lastNeedsUpdate {
-					if ierr = mb.recalculateForSubj(subj, ss); ierr != nil {
-						return false
-					}
-				}
-				if sseq <= ss.First {
-					t += ss.Msgs
-				} else if sseq <= ss.Last {
-					// We matched but its a partial.
-					havePartial = true
-					return false
-				}
-				return true
-			})
-			if ierr != nil {
-				mb.mu.Unlock()
-				return 0, 0, ierr
-			}
-
-			// See if we need to scan msgs here.
-			if havePartial {
-				// Make sure we have the cache loaded.
-				if mb.cacheNotLoaded() {
-					if err = mb.loadMsgsWithLock(); err != nil {
-						mb.mu.Unlock()
-						return 0, 0, err
-					}
-					shouldExpire = true
-				}
-				// Clear on partial.
-				t = 0
-				start := sseq
-				if fseq := atomic.LoadUint64(&mb.first.seq); fseq > start {
-					start = fseq
-				}
-				var smv StoreMsg
-				for seq, lseq := start, atomic.LoadUint64(&mb.last.seq); seq <= lseq; seq++ {
-					if end, deleted := mb.dmap.SpanEnd(seq); deleted {
-						// Skip the deleted span without calling cacheLookup, which hits time.Now().
-						updateLLTS = true
-						if end >= lseq {
-							break
-						}
-						seq = end
-						continue
-					}
-					if sm, _ := mb.cacheLookupNoCopy(seq, &smv); sm != nil && isMatch(sm.subj) {
-						t++
-						updateLLTS = false // cacheLookup already updated it.
-					}
-				}
-			}
-			// If we loaded this block for this operation go ahead and expire it here.
-			if shouldExpire {
-				mb.tryForceExpireCacheLocked()
+			if isAll {
+				n = mb.msgsFrom(sseq)
 			} else {
-				mb.finishedWithCache()
-			}
-			if updateLLTS {
-				mb.llts = ats.AccessTime()
+				n, err = counts.count(mb, count)
 			}
 			mb.mu.Unlock()
-			total += t
+			if err != nil {
+				return 0, 0, err
+			}
+			total += n
 		}
 		return total, validThrough, nil
 	}
@@ -5400,79 +5366,18 @@ func (fs *fileStore) NumPendingMulti(sseq uint64, sl *gsl.SimpleSublist, lastPer
 				continue
 			}
 		}
-		// We need to scan this block.
-		var shouldExpire bool
-		var updateLLTS bool
+		var n uint64
 		mb.mu.Lock()
-		// Check if we should include all of this block in adjusting. If so work with metadata.
-		if sseq > atomic.LoadUint64(&mb.last.seq) {
-			if isAll {
-				adjust += mb.msgs
-			} else if n, ok := counts.matches(mb); ok {
-				adjust += n
-			} else {
-				// We need to adjust for all matches in this block.
-				// Make sure we have fss loaded. This loads whole block now.
-				if mb.fssNotLoaded() {
-					if err = mb.loadMsgsWithLock(); err != nil {
-						mb.mu.Unlock()
-						return 0, 0, err
-					}
-					shouldExpire = true
-				}
-				// Mark fss activity.
-				mb.lsts = ats.AccessTime()
-				stree.IntersectGSL(mb.fss, sl, func(bsubj []byte, ss *SimpleState) bool {
-					adjust += ss.Msgs
-					return true
-				})
-			}
+		if isAll || sseq <= atomic.LoadUint64(&mb.first.seq) {
+			n = mb.msgs - mb.msgsFrom(sseq)
 		} else {
-			// This is the last block. We need to scan per message here.
-			if mb.cacheNotLoaded() {
-				if err = mb.loadMsgsWithLock(); err != nil {
-					mb.mu.Unlock()
-					return 0, 0, err
-				}
-				shouldExpire = true
-			}
-			var last = atomic.LoadUint64(&mb.last.seq)
-			if sseq < last {
-				last = sseq
-			}
-			// We need to walk all messages in this block
-			var smv StoreMsg
-			for seq := atomic.LoadUint64(&mb.first.seq); seq < last; seq++ {
-				if end, deleted := mb.dmap.SpanEnd(seq); deleted {
-					// Skip the deleted span without calling cacheLookup, which hits time.Now().
-					updateLLTS = true
-					if end >= last {
-						break
-					}
-					seq = end
-					continue
-				}
-				sm, _ := mb.cacheLookupNoCopy(seq, &smv)
-				if sm == nil || sm.subj == _EMPTY_ {
-					continue
-				}
-				updateLLTS = false // cacheLookup already updated it.
-				// Check if it matches our filter.
-				if sm.seq < sseq && isMatch(sm.subj) {
-					adjust++
-				}
-			}
-		}
-		// If we loaded the block try to force expire.
-		if shouldExpire {
-			mb.tryForceExpireCacheLocked()
-		} else {
-			mb.finishedWithCache()
-		}
-		if updateLLTS {
-			mb.llts = ats.AccessTime()
+			n, err = counts.count(mb, count)
 		}
 		mb.mu.Unlock()
+		if err != nil {
+			return 0, 0, err
+		}
+		adjust += n
 	}
 	// Make final adjustment.
 	if adjust > total {
