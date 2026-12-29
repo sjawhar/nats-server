@@ -7370,15 +7370,19 @@ func (o *consumer) processStreamRemovalLocked(sseq uint64) {
 	}
 }
 
-// The stream has removed many messages at once, and first is its first sequence now.
-func (o *consumer) processStreamBulkRemoval(first uint64) {
-	if o.mu.TryLock() {
-		o.streamNumPending()
+// The stream has removed many messages at once, and first is its first sequence now. A purge holds the stream's lock, so
+// it leaves the count to the delivery loop. Only the leader has one, and only there num pending counts.
+func (o *consumer) processStreamBulkRemoval(first uint64, purge bool) {
+	isLeader := o.isLeader()
+	if !(purge && isLeader) && o.mu.TryLock() {
+		if !purge {
+			o.streamNumPending()
+		}
 		o.removeRedeliveredBelowLocked(first)
 		o.mu.Unlock()
 		return
 	}
-	if !o.isLeader() {
+	if !isLeader {
 		// Without a delivery loop, only the stored state matters.
 		if o.store != nil {
 			o.store.RemoveRedeliveredBelow(first)

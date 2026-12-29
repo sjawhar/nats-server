@@ -16227,8 +16227,9 @@ func (s *heldStore) LoadNextMsg(filter string, wc bool, start uint64, smp *Store
 	return s.StreamStore.LoadNextMsg(filter, wc, start, smp)
 }
 
-// A purge or a rollup doesn't wait for a consumer that counts or searches, and nothing waits behind it. The consumer
-// ends where one that was free does. It gets each message that is left once, and none that is gone stays pending.
+// A purge or a rollup doesn't wait for a consumer that counts or searches, also not for the count that it causes itself,
+// and nothing waits behind it. The consumer ends where one that was free does. It gets each message that is left once,
+// and none that is gone stays pending.
 func TestJetStreamConsumerBusyDoesNotDelayPurge(t *testing.T) {
 	purge := func(req *nats.StreamPurgeRequest) func(js nats.JetStreamContext) error {
 		return func(js nats.JetStreamContext) error { return js.PurgeStream("TEST", req) }
@@ -16300,8 +16301,13 @@ func TestJetStreamConsumerBusyDoesNotDelayPurge(t *testing.T) {
 					o.streamNumPending()
 				}()
 				require_ChanRead(t, store.held, 5*time.Second)
+			} else if state == "CountingAfter" {
+				store.count.Store(true)
 			}
 			requireNoWait(t, "a purge", func() error { return test.purge(js) })
+			if state != "Free" {
+				require_ChanRead(t, store.held, 5*time.Second)
+			}
 			requireNoWaitForConsumers(t, mset, js)
 			b.requireSignaled(t)
 			store.release()
@@ -16340,10 +16346,235 @@ func TestJetStreamConsumerBusyDoesNotDelayPurge(t *testing.T) {
 			})
 		}
 		t.Run(test.name, func(t *testing.T) {
-			for _, state := range []string{"Free", "Counting", "Searching"} {
+			for _, state := range []string{"Free", "Counting", "Searching", "CountingAfter"} {
 				t.Run(state, func(t *testing.T) { run(t, state) })
 			}
 		})
+	}
+}
+
+// addIdleConsumerWithHeldStores adds a stream of three replicas with ten messages of foo, and a consumer of them that
+// nobody asks for any. It returns the stream's store on each server, and the server that leads the consumer.
+func addIdleConsumerWithHeldStores(t *testing.T, c *cluster, js nats.JetStreamContext) (map[*Server]*heldStore, *Server) {
+	t.Helper()
+	_, err := js.AddStream(&nats.StreamConfig{Name: "TEST", Subjects: []string{"foo", "bar"}, Replicas: 3})
+	require_NoError(t, err)
+	for range 10 {
+		_, err = js.Publish("foo", nil)
+		require_NoError(t, err)
+	}
+	// The server never changes a stream's store, so a consumer's goroutines read it without a lock. So this comes first.
+	stores := make(map[*Server]*heldStore)
+	for _, s := range c.servers {
+		var mset *stream
+		checkFor(t, 5*time.Second, 10*time.Millisecond, func() (err error) {
+			if mset, err = s.globalAccount().lookupStream("TEST"); err != nil {
+				return err
+			}
+			if last := mset.lastSeq(); last != 10 {
+				return fmt.Errorf("server %s has the messages up to %d, want 10", s.Name(), last)
+			}
+			return nil
+		})
+		stores[s] = holdStore(mset, "foo")
+	}
+	_, err = js.AddConsumer("TEST", &nats.ConsumerConfig{Durable: "IDLE", FilterSubject: "foo", AckPolicy: nats.AckExplicitPolicy})
+	require_NoError(t, err)
+	for _, s := range c.servers {
+		mset, err := s.globalAccount().lookupStream("TEST")
+		require_NoError(t, err)
+		checkFor(t, 5*time.Second, 10*time.Millisecond, func() error {
+			if mset.lookupConsumer("IDLE") == nil {
+				return fmt.Errorf("server %s has no consumer yet", s.Name())
+			}
+			return nil
+		})
+	}
+	c.waitOnConsumerLeader(globalAccountName, "TEST", "IDLE")
+	return stores, c.consumerLeader(globalAccountName, "TEST", "IDLE")
+}
+
+func requireStored(t *testing.T, stores map[*Server]*heldStore, msgs, last uint64) {
+	t.Helper()
+	for s, store := range stores {
+		checkFor(t, 5*time.Second, 10*time.Millisecond, func() error {
+			var state StreamState
+			store.FastState(&state)
+			if state.Msgs != msgs || state.LastSeq != last {
+				return fmt.Errorf("server %s has %d messages up to %d, want %d up to %d", s.Name(), state.Msgs, state.LastSeq, msgs, last)
+			}
+			return nil
+		})
+	}
+}
+
+// A purge holds the stream's lock on each server, so none of them counts for a consumer meanwhile.
+func TestJetStreamConsumerClusterPurgeDoesNotWaitForCounts(t *testing.T) {
+	c := createJetStreamClusterExplicit(t, "R3S", 3)
+	defer c.shutdown()
+	nc, js := jsClientConnect(t, c.randomServer())
+	defer nc.Close()
+
+	stores, leader := addIdleConsumerWithHeldStores(t, c, js)
+	for _, store := range stores {
+		store.count.Store(true)
+		defer store.release()
+	}
+	requireNoWait(t, "a purge", func() error { return js.PurgeStream("TEST", &nats.StreamPurgeRequest{Subject: "foo"}) })
+	requireNoWait(t, "a publish", func() error { _, err := js.Publish("bar", nil); return err })
+	requireStored(t, stores, 1, 11)
+	require_ChanRead(t, stores[leader].held, 5*time.Second)
+}
+
+// A server that takes over the lead right after a purge has the right num pending from the start, though the leader
+// before it has not counted. So does one that the purge finds counting because it takes over.
+func TestJetStreamConsumerClusterLeaderChangeAtPurge(t *testing.T) {
+	test := func(t *testing.T, purgedBefore bool) {
+		c := createJetStreamClusterExplicit(t, "R3S", 3)
+		defer c.shutdown()
+		nc, js := jsClientConnect(t, c.randomServer())
+		defer nc.Close()
+
+		stores, old := addIdleConsumerWithHeldStores(t, c, js)
+		consumers := make(map[*Server]*consumer)
+		for s, store := range stores {
+			defer store.release()
+			mset, err := s.globalAccount().lookupStream("TEST")
+			require_NoError(t, err)
+			consumers[s] = mset.lookupConsumer("IDLE")
+			require_NotNil(t, consumers[s])
+		}
+		node := consumers[old].raftNode()
+		purge := func() {
+			t.Helper()
+			requireNoWait(t, "a purge", func() error { return js.PurgeStream("TEST", &nats.StreamPurgeRequest{Subject: "foo", Keep: 3}) })
+			requireStored(t, stores, 3, 10)
+		}
+
+		if purgedBefore {
+			stores[old].count.Store(true)
+			purge()
+			require_ChanRead(t, stores[old].held, 5*time.Second)
+			require_NoError(t, node.StepDown())
+		} else {
+			for s, store := range stores {
+				store.count.Store(s != old)
+			}
+			require_NoError(t, node.StepDown())
+			checkFor(t, 10*time.Second, 10*time.Millisecond, func() error {
+				for _, store := range stores {
+					select {
+					case <-store.held:
+						return nil
+					default:
+					}
+				}
+				return errors.New("no server counts to take over the lead")
+			})
+			purge()
+			for _, store := range stores {
+				store.release()
+			}
+		}
+
+		// The delivery loop starts once qch is set.
+		leads := func(s *Server) bool {
+			o := consumers[s]
+			o.mu.RLock()
+			defer o.mu.RUnlock()
+			return o.isLeader() && o.qch != nil
+		}
+		checkFor(t, 10*time.Second, time.Millisecond, func() error {
+			for s, o := range consumers {
+				if s != old && leads(s) {
+					require_Equal(t, o.info().NumPending, 3)
+					return nil
+				}
+			}
+			return errors.New("no other server leads the consumer")
+		})
+
+		// The old leader finds the right number too when the lead comes back, after what it had not counted.
+		stores[old].release()
+		_, err := js.Publish("foo", nil)
+		require_NoError(t, err)
+		requireStored(t, stores, 4, 11)
+		c.stepDownConsumerLeader(nc, globalAccountName, "TEST", "IDLE", old)
+		checkFor(t, 10*time.Second, 10*time.Millisecond, func() error {
+			if !leads(old) {
+				return errors.New("the old leader does not lead again")
+			}
+			if n := consumers[old].info().NumPending; n != 4 {
+				return fmt.Errorf("%d messages are pending, want 4", n)
+			}
+			return nil
+		})
+	}
+	t.Run("PurgedBefore", func(t *testing.T) { test(t, true) })
+	t.Run("PurgedMeanwhile", func(t *testing.T) { test(t, false) })
+}
+
+// A consumer that nobody asks for messages counts again after a purge, before anyone reads its num pending, also if only
+// the purge moves its floors.
+func TestJetStreamConsumerWithoutInterestCountsAfterPurge(t *testing.T) {
+	test := func(t *testing.T, push bool, delivered int) {
+		s := RunBasicJetStreamServer(t)
+		defer s.Shutdown()
+		nc, js := jsClientConnect(t, s)
+		defer nc.Close()
+
+		mset, _ := addStreamInBlocks(t, s)
+		cfg := &ConsumerConfig{Durable: "IDLE", FilterSubject: "foo", AckPolicy: AckExplicit, MaxAckPending: 3}
+		inbox := nats.NewInbox()
+		if push {
+			cfg.DeliverSubject = inbox
+		}
+		o, err := mset.addConsumer(cfg)
+		require_NoError(t, err)
+		if delivered > 0 {
+			sub, err := nc.SubscribeSync(inbox)
+			require_NoError(t, err)
+			if !push {
+				require_NoError(t, nc.PublishRequest("$JS.API.CONSUMER.MSG.NEXT.TEST.IDLE", inbox, fmt.Appendf(nil, `{"batch":%d}`, delivered)))
+			}
+			for range delivered {
+				_, err := sub.NextMsg(5 * time.Second)
+				require_NoError(t, err)
+			}
+			require_NoError(t, sub.Unsubscribe())
+		}
+		checkFor(t, 5*time.Second, time.Millisecond, func() error {
+			o.mu.RLock()
+			defer o.mu.RUnlock()
+			if o.active && push || !push && !o.waiting.isEmpty() {
+				return errors.New("someone still wants its messages")
+			}
+			return nil
+		})
+
+		require_NoError(t, js.PurgeStream("TEST", &nats.StreamPurgeRequest{Keep: 5}))
+		info := o.info()
+		require_Equal(t, info.NumPending, 3)
+		require_Equal(t, info.NumAckPending, 0)
+		require_Equal(t, info.Delivered.Consumer, uint64(delivered))
+		require_Equal(t, info.Delivered.Stream, 19)
+		require_Equal(t, info.AckFloor.Consumer, uint64(delivered))
+		require_Equal(t, info.AckFloor.Stream, 19)
+
+		// Nobody asks for the number here, so the consumer has to count by itself.
+		require_NoError(t, js.PurgeStream("TEST", &nats.StreamPurgeRequest{Keep: 3}))
+		checkFor(t, 5*time.Second, time.Millisecond, func() error {
+			o.mu.RLock()
+			defer o.mu.RUnlock()
+			if o.npc != 2 || o.sseq != 22 || o.asflr != 21 {
+				return fmt.Errorf("%d messages are pending, want 2; the next sequence is %d, want 22; the ack floor is %d, want 21", o.npc, o.sseq, o.asflr)
+			}
+			return nil
+		})
+	}
+	for _, delivered := range []int{0, 3} {
+		t.Run(fmt.Sprintf("Pull-%d", delivered), func(t *testing.T) { test(t, false, delivered) })
+		t.Run(fmt.Sprintf("Push-%d", delivered), func(t *testing.T) { test(t, true, delivered) })
 	}
 }
 

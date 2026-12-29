@@ -637,6 +637,9 @@ type stream struct {
 	sigq  *ipQueue[*cMsg]                // Intra-process queue for the messages to signal to the consumers.
 	csl   *gsl.GenericSublist[*consumer] // Consumer subscription list.
 
+	// Set while a purge or a rollup removes messages from the store, with the main stream lock held.
+	purging atomic.Bool
+
 	// Leader will store seq/msgTrace in clustering mode. Used in applyStreamEntries
 	// to know if trace event should be sent after processing.
 	mt map[uint64]*msgTrace
@@ -3211,11 +3214,13 @@ func (mset *stream) purgeLocked(preq *JSApiStreamPurgeRequest, needLock bool) (p
 	}
 	store, mlseq := mset.store, mset.lseq
 
+	mset.purging.Store(true)
 	if preq != nil {
 		purged, err = mset.store.PurgeEx(preq.Subject, preq.Sequence, preq.Keep)
 	} else {
 		purged, err = mset.store.Purge()
 	}
+	mset.purging.Store(false)
 	if err != nil {
 		return purged, err
 	}
@@ -5671,8 +5676,9 @@ func (mset *stream) storeUpdates(md, bd int64, seq uint64, subj string) {
 		mset.store.FastState(&ss)
 		// A count can take long, and adding or removing a consumer waits for clsMu with the stream's lock held. So
 		// don't count under clsMu. A consumer that is added after this counts its pending messages itself.
+		purging := mset.purging.Load()
 		for _, o := range mset.getConsumers() {
-			o.processStreamBulkRemoval(ss.FirstSeq)
+			o.processStreamBulkRemoval(ss.FirstSeq, purging)
 		}
 	}
 
