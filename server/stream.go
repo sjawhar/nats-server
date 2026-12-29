@@ -6524,7 +6524,7 @@ func directGetErrHdr(err error) []byte {
 }
 
 // Do actual work on a direct msg request.
-// This could be called in a Go routine if we are inline for a non-client connection.
+// This is called by directGetLoop if the request came from a non-client connection.
 func (mset *stream) getDirectRequest(req *JSApiMsgGetRequest, reply string) {
 	// Handle multi in separate function.
 	if len(req.MultiLastFor) > 0 {
@@ -8703,6 +8703,7 @@ func (mset *stream) setupSendCapabilities() {
 	qname := fmt.Sprintf("[ACC:%s] stream '%s' sendQ", mset.acc.Name, mset.cfg.Name)
 	mset.outq = &jsOutQ{newIPQueue[*jsPubMsg](mset.srv, qname)}
 	go mset.internalLoop()
+	go mset.directGetLoop(mset.qch)
 }
 
 // Returns the associated account name.
@@ -8742,7 +8743,7 @@ func (mset *stream) internalLoop() {
 	c := s.createInternalJetStreamClient()
 	c.registerWithAccount(mset.acc)
 	defer c.closeConnection(ClientClosed)
-	outq, qch, msgs, gets := mset.outq, mset.qch, mset.msgs, mset.gets
+	outq, qch, msgs := mset.outq, mset.qch, mset.msgs
 
 	// For the ack msgs queue for interest retention.
 	var (
@@ -8845,14 +8846,6 @@ func (mset *stream) internalLoop() {
 			}
 			mset.writeMu.RUnlock()
 			msgs.recycle(&ims)
-		case <-gets.ch:
-			dgs := gets.pop()
-			for _, dg := range dgs {
-				mset.getDirectRequest(&dg.req, dg.reply)
-				dgPool.Put(dg)
-			}
-			gets.recycle(&dgs)
-
 		case <-amch:
 			seqs := ackq.pop()
 			for _, seq := range seqs {
@@ -8862,6 +8855,27 @@ func (mset *stream) internalLoop() {
 		case <-qch:
 			return
 		case <-s.quitCh:
+			return
+		}
+	}
+}
+
+// directGetLoop answers the direct gets that came over a route, a gateway or a leaf node, one after the other. Each can
+// have to wait for the disk. No write should wait for that, so internalLoop doesn't do it.
+func (mset *stream) directGetLoop(qch chan struct{}) {
+	gets, quitCh := mset.gets, mset.srv.quitCh
+	for {
+		select {
+		case <-gets.ch:
+			dgs := gets.pop()
+			for _, dg := range dgs {
+				mset.getDirectRequest(&dg.req, dg.reply)
+				dgPool.Put(dg)
+			}
+			gets.recycle(&dgs)
+		case <-qch:
+			return
+		case <-quitCh:
 			return
 		}
 	}
@@ -9041,6 +9055,7 @@ func (mset *stream) stop(deleteFlag, advisory bool) error {
 		// Unregistering ipQueues do not prevent them from push/pop
 		// just will remove them from the central monitoring map
 		mset.msgs.unregister()
+		mset.gets.unregister()
 		mset.ackq.unregister()
 		mset.outq.unregister()
 		mset.sigq.unregister()

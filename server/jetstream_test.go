@@ -26251,6 +26251,163 @@ func TestJetStreamMsgGetSeesNoPartOfAnAtomicBatch(t *testing.T) {
 	}
 }
 
+// addStreamForRoutedGets adds the stream TEST of one replica with the subject foo, with the sequences 3i+1 to 3i+3 in
+// block i and an empty block after them. It gives a connection to the stream's server, and one to another server, whose
+// direct gets come over a route.
+func addStreamForRoutedGets(t *testing.T, c *cluster) (mset *stream, direct, routed *nats.Conn) {
+	t.Helper()
+	nc, js := jsClientConnect(t, c.randomServer())
+	defer nc.Close()
+	_, err := js.AddStream(&nats.StreamConfig{Name: "TEST", Subjects: []string{"foo"}, AllowDirect: true})
+	require_NoError(t, err)
+	mset, err = c.streamLeader(globalAccountName, "TEST").globalAccount().lookupStream("TEST")
+	require_NoError(t, err)
+	fs := mset.store.(*fileStore)
+	for i := range 12 {
+		_, err = js.Publish("foo", nil)
+		require_NoError(t, err)
+		if i%3 == 2 {
+			fs.mu.Lock()
+			_, err = fs.newMsgBlockForWrite()
+			fs.mu.Unlock()
+			require_NoError(t, err)
+		}
+	}
+	direct, _ = jsClientConnect(t, mset.srv)
+	other := c.servers[0]
+	if other == mset.srv {
+		other = c.servers[1]
+	}
+	routed, _ = jsClientConnect(t, other)
+	checkSubInterest(t, other, globalAccountName, "$JS.API.DIRECT.GET.TEST", 5*time.Second)
+	return mset, direct, routed
+}
+
+// holdRoutedGet sends a direct get over a route and waits until it stands at the second block, which stays held until
+// release is called.
+func holdRoutedGet(t *testing.T, mset *stream, routed *nats.Conn, req string) (answers *nats.Subscription, release func()) {
+	t.Helper()
+	fs := mset.store.(*fileStore)
+	fs.mu.RLock()
+	mb := fs.blks[1]
+	fs.mu.RUnlock()
+	mb.mu.RLock()
+	release = sync.OnceFunc(mb.mu.RUnlock)
+
+	inbox := nats.NewInbox()
+	answers, err := routed.SubscribeSync(inbox)
+	require_NoError(t, err)
+	require_NoError(t, routed.PublishRequest("$JS.API.DIRECT.GET.TEST", inbox, []byte(req)))
+	waitForBlockWaiter(t, mb)
+	return answers, release
+}
+
+// A direct get that comes over a route can have to wait for the disk. The stream's answers to others don't wait for that,
+// and no write does unless the get holds the lock that keeps writes out.
+func TestJetStreamRoutedDirectGetDoesNotBlockStream(t *testing.T) {
+	c := createJetStreamClusterExplicit(t, "R3S", 3)
+	defer c.shutdown()
+	mset, direct, routed := addStreamForRoutedGets(t, c)
+	defer direct.Close()
+	defer routed.Close()
+
+	for _, test := range []struct {
+		name, req string
+		locks     bool
+	}{
+		{"Sequence", `{"seq":5}`, false},
+		{"Next", `{"seq":5,"next_by_subj":"foo"}`, false},
+		{"NextBatch", `{"seq":5,"next_by_subj":"foo","batch":1}`, false},
+		{"Batch", `{"seq":5,"batch":1}`, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			answers, release := holdRoutedGet(t, mset, routed, test.req)
+			defer release()
+
+			msg, err := direct.Request("$JS.API.DIRECT.GET.TEST", []byte(`{"seq":10}`), 2*time.Second)
+			if err != nil {
+				t.Errorf("an answer waited for the read of another message: %v", err)
+			} else {
+				require_Equal(t, msg.Header.Get(JSSequence), "10")
+			}
+			if !test.locks {
+				if _, err = direct.Request("foo", nil, 2*time.Second); err != nil {
+					t.Errorf("a write waited for the read of another message: %v", err)
+				}
+			}
+
+			release()
+			msg, err = answers.NextMsg(5 * time.Second)
+			require_NoError(t, err)
+			require_Equal(t, msg.Header.Get(JSSequence), "5")
+		})
+	}
+}
+
+// A server that was restarted sends the direct gets of its clients over a route until its own copy is current. A client
+// there that has the answer to its publish finds the message.
+func TestJetStreamRoutedDirectGetSeesConfirmedPublish(t *testing.T) {
+	c := createJetStreamClusterExplicit(t, "R3S", 3)
+	defer c.shutdown()
+	nc, js := jsClientConnect(t, c.randomServer())
+	defer nc.Close()
+	_, err := js.AddStream(&nats.StreamConfig{Name: "TEST", Subjects: []string{"foo"}, Replicas: 3, AllowDirect: true})
+	require_NoError(t, err)
+
+	restarted := c.randomNonStreamLeader(globalAccountName, "TEST")
+	restarted.Shutdown()
+	restarted.WaitForShutdown()
+	restarted = c.restartServer(restarted)
+	c.waitOnServerCurrent(restarted)
+	c.waitOnStreamLeader(globalAccountName, "TEST")
+	c.waitOnStreamCurrent(restarted, globalAccountName, "TEST")
+	leader := c.streamLeader(globalAccountName, "TEST")
+	require_True(t, leader != restarted)
+	// The state from before the copy of the restarted server is current. A follower that answers can be behind the leader.
+	onlyLeaderAnswersDirectGets(t, c, restarted)
+
+	rc, rjs := jsClientConnect(t, restarted)
+	defer rc.Close()
+	for range 500 {
+		pa, err := rjs.Publish("foo", nil)
+		require_NoError(t, err)
+		msg, err := rc.Request("$JS.API.DIRECT.GET.TEST", fmt.Appendf(nil, `{"seq":%d}`, pa.Sequence), 5*time.Second)
+		require_NoError(t, err)
+		require_Equal(t, msg.Header.Get(JSSequence), strconv.FormatUint(pa.Sequence, 10))
+	}
+	require_Equal(t, leader, c.streamLeader(globalAccountName, "TEST"))
+}
+
+// A stream that is deleted while a direct get waits for one of its blocks leaves nothing behind that works off such gets.
+func TestJetStreamRoutedDirectGetEndsWithStream(t *testing.T) {
+	loops := func() int {
+		buf := make([]byte, 8<<20)
+		return bytes.Count(buf[:runtime.Stack(buf, true)], []byte("(*stream).directGetLoop("))
+	}
+	c := createJetStreamClusterExplicit(t, "R3S", 3)
+	defer c.shutdown()
+	before := loops()
+	mset, direct, routed := addStreamForRoutedGets(t, c)
+	defer direct.Close()
+	defer routed.Close()
+
+	_, release := holdRoutedGet(t, mset, routed, `{"seq":5}`)
+	defer release()
+	deleted := make(chan error, 1)
+	go func() { deleted <- mset.delete() }()
+	time.Sleep(100 * time.Millisecond)
+	release()
+	require_NoError(t, require_ChanRead(t, deleted, 5*time.Second))
+	checkFor(t, 5*time.Second, 10*time.Millisecond, func() error {
+		if n := loops(); n > before {
+			return fmt.Errorf("%d loops, %d before the stream", n, before)
+		}
+		return nil
+	})
+	_, registered := mset.srv.ipQueues.Load("[ACC:$G] stream 'TEST' direct gets")
+	require_False(t, registered)
+}
+
 func TestJetStreamMaxConcurrentIO(t *testing.T) {
 	for _, test := range []struct {
 		Name    string
