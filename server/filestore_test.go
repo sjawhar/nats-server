@@ -2436,6 +2436,25 @@ func TestFileStoreLastSeqAfterLosses(t *testing.T) {
 			_, err = fs.LoadMsg(6, nil)
 			require_Error(t, err)
 		}, 4, false},
+		{"ShortenedBlockBeforeStateRebuild", func(t *testing.T, fs *fileStore, mb *msgBlock) {
+			fi, err := os.Stat(mb.mfn)
+			require_NoError(t, err)
+			require_NoError(t, os.Truncate(mb.mfn, fi.Size()-1))
+			func() {
+				// Keep the global rebuild behind this read, as another reader can.
+				fs.mu.RLock()
+				defer fs.mu.RUnlock()
+				mb.mu.Lock()
+				err := mb.loadMsgsWithLock()
+				mb.mu.Unlock()
+				require_NoError(t, err)
+				for _, filter := range []string{"s.a", "*.a"} {
+					_, seq, err := fs.searchLastSeq(filter, false)
+					require_NoError(t, err)
+					require_Equal(t, seq, 4)
+				}
+			}()
+		}, 4, false},
 		{"FailedFlush", func(t *testing.T, fs *fileStore, _ *msgBlock) {
 			fs.mu.RLock()
 			lmb := fs.lmb
@@ -21435,7 +21454,7 @@ func TestFileStoreStateSeesBlockLoadHolesTogether(t *testing.T) {
 	release()
 	require_NoError(t, require_ChanRead(t, loaded, 5*time.Second))
 	_, err = fs.LoadMsg(2, nil)
-	require_Error(t, err, ErrStoreMsgNotFound)
+	require_Error(t, err, errDeletedMsg)
 }
 
 func TestFileStoreStateDoesNotWaitForBlockWrite(t *testing.T) {
