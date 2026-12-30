@@ -5874,6 +5874,12 @@ func (fs *fileStore) storeRawMsg(subj string, hdr, msg []byte, seq uint64, ts, t
 			} else {
 				break
 			}
+			// The message that was just stored is the subject's only one. The others that are counted were gone before, as
+			// they can be after a kill with an older index.db. So don't remove it, but correct the count.
+			if fseq == seq && fs.state.LastSeq == seq && info.total > 1 {
+				info.total, info.fblk = 1, info.lblk
+				psmc = 1
+			}
 			// Re-check if we're at the limit.
 			continue
 		}

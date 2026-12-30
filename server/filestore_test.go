@@ -23504,3 +23504,75 @@ func TestFileStoreTruncateWithOlderIndex(t *testing.T) {
 		require_Equal(t, fs.State().Msgs, 2)
 	})
 }
+
+// A write at the limit per subject removes the oldest message, and never itself. If index.db still counts messages that a
+// limit has removed, there may be no older one.
+func TestFileStoreMaxMsgsPerSubjectWithOlderIndex(t *testing.T) {
+	for _, test := range []struct{ limit, gone, held int }{{1, 0, 1}, {1, 1, 0}, {5, 0, 5}, {5, 5, 0}, {5, 3, 2}} {
+		t.Run(fmt.Sprintf("Limit=%d/Gone=%d/Held=%d", test.limit, test.gone, test.held), func(t *testing.T) {
+			block := []string{"a"}
+			var gone, want []uint64
+			for i := range test.gone + test.held {
+				block = append(block, "k")
+				if seq := uint64(i + 2); i < test.gone {
+					gone = append(gone, seq)
+				} else {
+					want = append(want, seq)
+				}
+			}
+			cfg := StreamConfig{MaxMsgsPer: int64(test.limit)}
+			fs := openWithOlderIndex(t, cfg, [][]string{append(block, "b")}, nil, gone)
+			held := func() (seqs []uint64) {
+				state := fs.State()
+				for seq := state.FirstSeq; seq <= state.LastSeq; seq++ {
+					if sm, err := fs.LoadMsg(seq, nil); err == nil && sm.subj == "k" {
+						seqs = append(seqs, seq)
+					}
+				}
+				return seqs
+			}
+			// store stores a message, and what is left must be the newest ones.
+			store := func() {
+				t.Helper()
+				seq, _, err := fs.StoreMsg("k", nil, nil, 0)
+				require_NoError(t, err)
+				want = append(want, seq)
+				want = want[max(0, len(want)-test.limit):]
+				last, err := fs.LoadLastSeq("k")
+				require_NoError(t, err)
+				require_Equal(t, last, seq)
+				_, err = fs.LoadMsg(seq, nil)
+				require_NoError(t, err)
+			}
+			requireRight := func() {
+				t.Helper()
+				require_True(t, slices.Equal(held(), want))
+				require_Equal(t, fs.SubjectsTotals("k")["k"], uint64(len(want)))
+			}
+			for range test.limit + 2 {
+				store()
+				// If some of the counted messages are left, the count stays too high, and the limit removes too early.
+				if test.gone == 0 || test.held == 0 {
+					requireRight()
+				}
+			}
+			// The next start corrects the count. What the limit has removed too early can be back then.
+			fcfg, scfg, newest := fs.fcfg, fs.cfg.StreamConfig, want[len(want)-1]
+			require_NoError(t, fs.Stop())
+			var err error
+			fs, err = newFileStore(fcfg, scfg)
+			require_NoError(t, err)
+			defer fs.Stop()
+			if test.gone > 0 && test.held > 0 {
+				want = held()
+				require_True(t, len(want) > 0 && len(want) <= test.limit)
+				require_Equal(t, want[len(want)-1], newest)
+			}
+			requireRight()
+			for range test.limit + 2 {
+				store()
+				requireRight()
+			}
+		})
+	}
+}
