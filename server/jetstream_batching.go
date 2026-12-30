@@ -844,7 +844,7 @@ func checkMsgHeadersPreClusteredProposal(
 				}
 				e.clseq = mset.clseq
 			} else {
-				fseq, err := mset.store.LoadLastSeq(seqSubj)
+				fseq, err := loadLastSeqForWrite(mset.store, seqSubj, seq, hdr)
 				if err == ErrStoreMsgNotFound && seq == 0 {
 					fseq, err = 0, nil
 				}

@@ -1062,8 +1062,8 @@ func TestFileStoreRemoveWholeBlocksPerSubjectTotals(t *testing.T) {
 
 		// Removing more than the subject's total removes the subject.
 		fs.mu.Lock()
-		require_Equal(t, fs.removePerSubject("foo", 1), 1)
-		require_Equal(t, fs.removePerSubject("foo", 5), 0)
+		require_Equal(t, fs.removePerSubject("foo", 1, 8), 1)
+		require_Equal(t, fs.removePerSubject("foo", 5, 8), 0)
 		_, ok := fs.psim.Find([]byte("foo"))
 		require_False(t, ok)
 		require_Equal(t, fs.tsl, len("bar"))
@@ -22670,6 +22670,11 @@ func TestFileStoreLoadLastSeqPropagatesErrors(t *testing.T) {
 			require_NoError(t, os.WriteFile(fn, raw, defaultFilePerms))
 		}
 
+		// The store has to read the block, as after a start.
+		fs.mu.Lock()
+		fs.forgetLastSeqsAfter(0)
+		fs.mu.Unlock()
+
 		for _, subj := range []string{"foo.a", fwcs, _EMPTY_} {
 			seq, err := fs.LoadLastSeq(subj)
 			require_Equal(t, seq, 0)
@@ -22718,7 +22723,17 @@ func TestFileStoreLoadLastSeqPropagatesErrors(t *testing.T) {
 		require_NoError(t, os.Chmod(fn, 0))
 		defer os.Chmod(fn, defaultFilePerms)
 
+		// The store knows the last sequence, so it doesn't read the block.
 		seq, err := fs.LoadLastSeq("foo.a")
+		require_NoError(t, err)
+		require_Equal(t, seq, 1)
+
+		// It has to read it after a start.
+		fs.mu.Lock()
+		fs.forgetLastSeqsAfter(0)
+		fs.mu.Unlock()
+
+		seq, err = fs.LoadLastSeq("foo.a")
 		require_Equal(t, seq, 0)
 		require_True(t, errors.Is(err, os.ErrPermission))
 	})

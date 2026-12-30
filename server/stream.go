@@ -5838,6 +5838,24 @@ func getRollup(hdr []byte) string {
 	return strings.ToLower(string(r))
 }
 
+// loadLastSeqForWrite returns the last sequence of the subject, for the check of a write that expects seq there.
+func loadLastSeqForWrite(store StreamStore, subj string, seq uint64, hdr []byte) (uint64, error) {
+	fseq, err := store.LoadLastSeq(subj)
+	if err != nil || fseq != seq || getRollup(hdr) == _EMPTY_ {
+		return fseq, err
+	}
+	// The store can know the sequence without reading the message. A rollup removes that message after it's stored
+	// itself, and if the store can't read it then, it stops. So it's refused if the message can't be read now.
+	var smv StoreMsg
+	if _, err = store.LoadMsg(fseq, &smv); isMsgGone(err) {
+		// The store has only noticed now that the message is gone.
+		return store.LoadLastSeq(subj)
+	} else if err != nil {
+		return 0, err
+	}
+	return fseq, nil
+}
+
 // Fast lookup of expected stream sequence per subject.
 func getExpectedLastSeqPerSubject(hdr []byte) (uint64, bool) {
 	bseq := sliceHeader(JSExpectedLastSubjSeq, hdr)
@@ -6998,7 +7016,7 @@ func (mset *stream) processJetStreamMsgWithBatch(subject, reply string, hdr, msg
 					seqSubj = optSubj
 				}
 
-				fseq, err := store.LoadLastSeq(seqSubj)
+				fseq, err := loadLastSeqForWrite(store, seqSubj, seq, hdr)
 				if err == ErrStoreMsgNotFound && seq == 0 {
 					fseq, err = 0, nil
 				}

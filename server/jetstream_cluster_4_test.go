@@ -13522,6 +13522,106 @@ func TestJetStreamClusterConsumerAssignmentNormalizedOnApply(t *testing.T) {
 	})
 }
 
+// The stream leader can't read the block of a quiet subject, and hasn't noticed. A write that names the right last
+// sequence is stored if it leaves that block alone. If it has to remove what the block holds, it's refused, as the
+// leader's copy of the stream would stop otherwise.
+func TestJetStreamClusterExpectedPerSubjectUnreadableBlock(t *testing.T) {
+	c := createJetStreamClusterExplicit(t, "R3S", 3)
+	defer c.shutdown()
+
+	nc, js := jsClientConnect(t, c.randomServer())
+	defer nc.Close()
+
+	for _, replicas := range []int{1, 3} {
+		for _, test := range []struct {
+			name    string
+			limit   int64
+			rollup  bool
+			refused bool
+		}{
+			{"NoLimit", -1, false, false},
+			{"BelowLimit", 2, false, false},
+			{"AtLimit", 1, false, true},
+			{"Rollup", -1, true, true},
+			{"RollupAtLimit", 1, true, true},
+		} {
+			t.Run(fmt.Sprintf("R%d/%s", replicas, test.name), func(t *testing.T) {
+				_, err := js.AddStream(&nats.StreamConfig{
+					Name:              "TEST",
+					Subjects:          []string{"foo.*"},
+					Replicas:          replicas,
+					MaxMsgsPerSubject: test.limit,
+					AllowRollup:       true,
+				})
+				require_NoError(t, err)
+				defer js.DeleteStream("TEST")
+				_, err = js.Publish("foo.quiet", []byte("first"))
+				require_NoError(t, err)
+
+				c.waitOnStreamLeader(globalAccountName, "TEST")
+				sl := c.streamLeader(globalAccountName, "TEST")
+				mset, err := sl.globalAccount().lookupStream("TEST")
+				require_NoError(t, err)
+				fs := mset.store.(*fileStore)
+				fs.mu.Lock()
+				mb := fs.lmb
+				_, err = fs.newMsgBlockForWrite()
+				fs.mu.Unlock()
+				require_NoError(t, err)
+				_, err = js.Publish("foo.busy", []byte("first"))
+				require_NoError(t, err)
+
+				// A directory in the file's place gives a read error, for any user.
+				buf, err := os.ReadFile(mb.mfn)
+				require_NoError(t, err)
+				require_NoError(t, os.Remove(mb.mfn))
+				require_NoError(t, os.Mkdir(mb.mfn, defaultDirPerms))
+				mb.mu.Lock()
+				mb.fss = nil
+				mb.clearCacheAndOffset()
+				mb.mu.Unlock()
+
+				write := func() (*nats.PubAck, error) {
+					m := nats.NewMsg("foo.quiet")
+					if test.rollup {
+						m.Header.Set(JSMsgRollup, JSMsgRollupSubject)
+					}
+					return js.PublishMsg(m, nats.ExpectLastSequencePerSubject(1), nats.AckWait(2*time.Second))
+				}
+				pa, err := write()
+				if test.refused {
+					require_Error(t, err, NewJSStreamWrongLastSequenceError(0))
+				} else {
+					require_NoError(t, err)
+					require_Equal(t, pa.Sequence, 3)
+				}
+
+				// Other writes go on, on this server as well.
+				pa, err = js.Publish("foo.busy", []byte("second"), nats.AckWait(2*time.Second))
+				require_NoError(t, err)
+				checkFor(t, 2*time.Second, 10*time.Millisecond, func() error {
+					if err := mset.getWriteErr(); err != nil {
+						return err
+					}
+					if lseq := mset.lastSeq(); lseq != pa.Sequence {
+						return fmt.Errorf("the leader is at %d, want %d", lseq, pa.Sequence)
+					}
+					return nil
+				})
+				require_Equal(t, c.streamLeader(globalAccountName, "TEST"), sl)
+
+				// Once the block can be read again, the write is stored.
+				require_NoError(t, os.Remove(mb.mfn))
+				require_NoError(t, os.WriteFile(mb.mfn, buf, defaultFilePerms))
+				if test.refused {
+					_, err = write()
+					require_NoError(t, err)
+				}
+			})
+		}
+	}
+}
+
 func TestJetStreamClusterExpectedPerSubjectBlockLoadError(t *testing.T) {
 	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
 		t.Skip("Requires POSIX file permission checks")
