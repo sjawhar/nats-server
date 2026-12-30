@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"iter"
 	"maps"
 	"math"
@@ -10395,6 +10396,15 @@ type consumerAssignmentCreate struct {
 	Created  time.Time       `json:"created"`         // Creation time of the local consumer.
 	Config   json.RawMessage `json:"config"`          // Consumer config, kept raw so unknown fields can be rejected.
 	State    *ConsumerState  `json:"state,omitempty"` // Initial state to distribute with the assignment, if any.
+
+	stream consumerAssignmentStream // Sent after the request, see there.
+}
+
+// consumerAssignmentStream identifies the stream of a consumerAssignmentCreate, so that a stream which was
+// created again by the same name doesn't get the consumer. It follows the request as a second JSON value: a
+// leader of an older version drops a request with an unknown field, but doesn't read past the first value.
+type consumerAssignmentStream struct {
+	Created time.Time `json:"created"` // Creation time of the stream's assignment.
 }
 
 // consumerAssignmentDelete is a request for the meta leader to delete a consumer
@@ -10414,21 +10424,30 @@ const consumerAssignmentCompressedMsg byte = 1
 
 // sendConsumerAssignmentCreate asks the meta leader to create a consumer assignment.
 func (s *Server) sendConsumerAssignmentCreate(create *consumerAssignmentCreate) {
+	encode := func(w io.Writer) error {
+		enc := json.NewEncoder(w)
+		if err := enc.Encode(create); err != nil || create.stream.Created.IsZero() {
+			return err
+		}
+		return enc.Encode(create.stream)
+	}
+	var bb bytes.Buffer
 	// Only state can be complex, so only compress when we're distributing it.
 	// Keeps the common request plain JSON, and readable when observing the subject.
 	if create.State == nil {
-		s.sendInternalMsgLocked(consumerAssignmentCreateSubj, _EMPTY_, nil, create)
-		return
-	}
-	var bb bytes.Buffer
-	bb.WriteByte(consumerAssignmentCompressedMsg)
-	s2e := s2.NewWriter(&bb)
-	if err := json.NewEncoder(s2e).Encode(create); err != nil {
-		s2e.Close()
-		return
-	}
-	if err := s2e.Close(); err != nil {
-		return
+		if err := encode(&bb); err != nil {
+			return
+		}
+	} else {
+		bb.WriteByte(consumerAssignmentCompressedMsg)
+		s2e := s2.NewWriter(&bb)
+		if err := encode(s2e); err != nil {
+			s2e.Close()
+			return
+		}
+		if err := s2e.Close(); err != nil {
+			return
+		}
 	}
 	// Pass the bytes along, so they're sent as-is instead of being marshaled again.
 	s.sendInternalMsgLocked(consumerAssignmentCreateSubj, _EMPTY_, nil, bb.Bytes())
@@ -10454,6 +10473,7 @@ func (js *jetStream) requestConsumerAssignment(sa *streamAssignment, o *consumer
 		Consumer: name,
 		Created:  o.createdTime(),
 		Config:   cfgJSON,
+		stream:   consumerAssignmentStream{Created: sa.Created},
 	}
 	if withState {
 		create.State, _ = o.store.State()
@@ -10472,13 +10492,15 @@ func (js *jetStream) requestConsumerAssignment(sa *streamAssignment, o *consumer
 				return
 			}
 			js.mu.RLock()
-			// Give up if we're shutting down, if the stream is gone, or once we
-			// observe the consumer assignment we asked for.
+			// Give up if we're shutting down, if the stream is gone or was created again,
+			// or once we observe the consumer assignment we asked for.
+			csa := js.streamAssignment(accName, streamName)
 			done := js.shuttingDown || js.cluster == nil ||
-				js.streamAssignment(accName, streamName) == nil ||
+				csa == nil || !csa.Created.Equal(sa.Created) ||
 				js.consumerAssignment(accName, streamName, name) != nil
 			js.mu.RUnlock()
-			if done {
+			// A consumer that was assigned and deleted since the last check is closed.
+			if done || o.isClosed() {
 				return
 			}
 			s.Warnf("Consumer assignment for '%s > %s > %q' has not been assigned, retrying", accName, streamName, clientLogText(name))
@@ -10516,6 +10538,10 @@ func (js *jetStream) processConsumerAssignmentCreate(_ *subscription, _ *client,
 	if err := decoder.Decode(&create); err != nil {
 		return
 	}
+	// A server of an older version doesn't name the stream's creation time.
+	if err := decoder.Decode(&create.stream); err != nil && err != io.EOF {
+		return
+	}
 	if create.Consumer == _EMPTY_ || len(create.Config) == 0 {
 		return
 	}
@@ -10529,6 +10555,9 @@ func (js *jetStream) processConsumerAssignmentCreate(_ *subscription, _ *client,
 	}
 	sa := js.streamAssignmentOrInflight(create.Account, create.Stream)
 	if sa == nil || sa.Group == nil || sa.Config == nil {
+		return
+	}
+	if created := create.stream.Created; !created.IsZero() && !created.Equal(sa.Created) {
 		return
 	}
 	// Nothing to do if we know about this consumer already.
@@ -10546,6 +10575,13 @@ func (js *jetStream) processConsumerAssignmentCreate(_ *subscription, _ *client,
 	}
 	// Populate ca.Config, we only got the raw config from the requester.
 	if err := decodeConsumerAssignmentConfig(ca); err != nil || ca.Config == nil || ca.unsupported != nil {
+		return
+	}
+
+	// The restore checked this consumer before its messages arrived. A stream created since can store the deliver subject.
+	if deliver := ca.Config.DeliverSubject; deliver != _EMPTY_ && js.subjectsOverlap(create.Account, []string{deliver}, nil) {
+		s.Warnf("Consumer '%s > %s > %q' is not assigned while a stream stores its deliver subject %q",
+			create.Account, create.Stream, clientLogText(create.Consumer), clientLogText(deliver))
 		return
 	}
 
