@@ -1190,6 +1190,8 @@ func (mset *stream) addConsumerWithAssignmentAndMode(config *ConsumerConfig, ona
 			mset.mu.Unlock()
 			err := eo.updateConfig(config)
 			if err == nil {
+				// The kept info is from the start of the lead. A server that isn't clustered still has it after a restart.
+				eo.clearInitialInfo()
 				return eo, nil
 			}
 			return nil, NewJSConsumerCreateError(err, Unless(err))

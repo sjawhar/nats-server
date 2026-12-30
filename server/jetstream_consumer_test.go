@@ -17084,3 +17084,42 @@ func TestJetStreamConsumerInfoOfBusyConsumerLimitAfterQueue(t *testing.T) {
 	release()
 	requireInfoWaiters(t, s, 0, 0)
 }
+
+// The server keeps the info from the start for the answer to a create. An update must be answered with the current one.
+func TestJetStreamConsumerUpdateAfterRestartReturnsCurrentInfo(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer func() { s.Shutdown() }()
+	nc, js := jsClientConnect(t, s)
+	defer nc.Close()
+
+	_, err := js.AddStream(&nats.StreamConfig{Name: "TEST", Subjects: []string{"foo.*"}})
+	require_NoError(t, err)
+	cfg := &nats.ConsumerConfig{Durable: "C", AckPolicy: nats.AckExplicitPolicy, FilterSubject: "foo.a"}
+	_, err = js.AddConsumer("TEST", cfg)
+	require_NoError(t, err)
+	for _, subject := range []string{"foo.a", "foo.b", "foo.b"} {
+		_, err = js.Publish(subject, nil)
+		require_NoError(t, err)
+	}
+
+	nc.Close()
+	port, sd := s.getOpts().Port, s.JetStreamConfig().StoreDir
+	s.Shutdown()
+	s.WaitForShutdown()
+	s = RunJetStreamServerOnPort(port, sd)
+	nc, js = jsClientConnect(t, s)
+	defer nc.Close()
+
+	sub, err := js.PullSubscribe("foo.a", "C", nats.Bind("TEST", "C"))
+	require_NoError(t, err)
+	msgs, err := sub.Fetch(1, nats.MaxWait(5*time.Second))
+	require_NoError(t, err)
+	require_NoError(t, msgs[0].AckSync())
+	cfg.FilterSubject = "foo.b"
+	info, err := js.UpdateConsumer("TEST", cfg)
+	require_NoError(t, err)
+	if info.Config.FilterSubject != "foo.b" || info.Delivered.Stream != 1 || info.NumPending != 2 {
+		t.Fatalf("KEPT_INFO: the update's answer has filter %q, delivered %d, pending %d",
+			info.Config.FilterSubject, info.Delivered.Stream, info.NumPending)
+	}
+}
