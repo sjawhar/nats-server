@@ -15521,7 +15521,9 @@ func TestJetStreamClusterLocalPeerReportedInClusterInfoWithoutNode(t *testing.T)
 	require_Len(t, len(ci.Desired.Replicas), 0)
 
 	// With a node we keep suppressing ourselves, the leader is reported separately.
-	rg.node = &raft{peers: map[string]*lps{"a": {}, "b": {}, "c": {}}, leader: "a"}
+	node := &raft{peers: map[string]*lps{"a": {}, "b": {}, "c": {}}}
+	node.updateLeader("a")
+	rg.node = node
 	s.nodeToInfo.Store("a", nodeInfo{name: "S-1"})
 	ci = js.clusterInfo(rg)
 	require_Equal(t, ci.Leader, "S-1")

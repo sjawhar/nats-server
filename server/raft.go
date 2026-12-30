@@ -225,9 +225,10 @@ type raft struct {
 	s  *Server    // Reference to top-level server
 	js *jetStream // JetStream, if running, to see if we are out of resources
 
-	hasleader atomic.Bool // Is there a group leader right now?
-	pleader   atomic.Bool // Has the group ever had a leader?
-	isSysAcc  atomic.Bool // Are we utilizing the system account?
+	hasleader atomic.Bool            // Is there a group leader right now?
+	leaderID  atomic.Pointer[string] // Same as leader, to read without the lock.
+	pleader   atomic.Bool            // Has the group ever had a leader?
+	isSysAcc  atomic.Bool            // Are we utilizing the system account?
 
 	extSt extensionState // Extension state
 
@@ -2464,9 +2465,11 @@ func (n *raft) GroupLeader() string {
 	if n == nil {
 		return noLeader
 	}
-	n.RLock()
-	defer n.RUnlock()
-	return n.leader
+	// The lock can be held for long, e.g. during a slow write, and requests for info must not wait for that.
+	if leader := n.leaderID.Load(); leader != nil {
+		return *leader
+	}
+	return noLeader
 }
 
 // Leaderless is a lockless way of finding out if the group has a
@@ -4894,6 +4897,7 @@ func (n *raft) updateLeader(newLeader string) {
 		n.nlt = time.Now()
 	}
 	n.leader = newLeader
+	n.leaderID.Store(&newLeader)
 	n.hasleader.Store(newLeader != _EMPTY_)
 	if !n.pleader.Load() && newLeader != noLeader {
 		n.pleader.Store(true)

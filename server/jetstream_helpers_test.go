@@ -2765,3 +2765,43 @@ func infoLimitAdvisories(t *testing.T, s *Server, limit int64) chan int64 {
 	require_NoError(t, err)
 	return dropped
 }
+
+// waitsForLock returns whether a goroutine waits for a lock in the given function or method of the server.
+func waitsForLock(in string) bool {
+	buf := make([]byte, 8<<20)
+	for _, stack := range strings.Split(string(buf[:runtime.Stack(buf, true)]), "\n\n") {
+		// The first function of the server is the one that waits for the lock.
+		state, _, _ := strings.Cut(stack, "\n")
+		if _, first, _ := strings.Cut(stack, "/server."); strings.Contains(state, "[sync.") && strings.HasPrefix(first, in+"(") {
+			return true
+		}
+	}
+	return false
+}
+
+// requireWaitsForLock waits until a goroutine waits for a lock in the given function or method of the server.
+func requireWaitsForLock(t *testing.T, in string) {
+	t.Helper()
+	checkFor(t, 10*time.Second, 10*time.Millisecond, func() error {
+		if !waitsForLock(in) {
+			return fmt.Errorf("no goroutine waits for a lock in %s", in)
+		}
+		return nil
+	})
+}
+
+// requireJSLockFree shows that the JetStream lock of a server can be taken for writing.
+func requireJSLockFree(t *testing.T, s *Server) {
+	t.Helper()
+	js, taken := s.getJetStream(), make(chan struct{})
+	go func() {
+		js.mu.Lock()
+		defer js.mu.Unlock()
+		close(taken)
+	}()
+	select {
+	case <-taken:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("The JetStream lock can't be taken while a Raft group's lock is held")
+	}
+}

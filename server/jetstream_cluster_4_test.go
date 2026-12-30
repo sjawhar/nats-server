@@ -14312,3 +14312,63 @@ func TestJetStreamClusterExpectedPerSubjectAfterRestartReadsNoBlock(t *testing.T
 	require_Equal(t, c.streamLeader(globalAccountName, "TEST"), s)
 	require_Equal(t, fs.cacheLoads()-before, 0)
 }
+
+// A request for a consumer's info reaches each server. The lock of the consumer's Raft group is held during a slow write,
+// and a server that doesn't lead the consumer must wait for it neither with the JetStream lock nor in an API worker.
+func TestJetStreamClusterConsumerInfoDoesNotWaitForRaftGroup(t *testing.T) {
+	c := createJetStreamClusterExplicit(t, "R3S", 3)
+	defer c.shutdown()
+
+	nc, js := jsClientConnect(t, c.randomServer())
+	defer nc.Close()
+	_, err := js.AddStream(&nats.StreamConfig{Name: "TEST", Subjects: []string{"foo"}, Replicas: 3})
+	require_NoError(t, err)
+	for _, name := range []string{"BLOCKED", "FREE"} {
+		_, err = js.AddConsumer("TEST", &nats.ConsumerConfig{Durable: name, AckPolicy: nats.AckExplicitPolicy})
+		require_NoError(t, err)
+		c.waitOnConsumerLeader(globalAccountName, "TEST", name)
+	}
+
+	// This server leads FREE and follows in the group of BLOCKED.
+	s := c.consumerLeader(globalAccountName, "TEST", "FREE")
+	require_NotNil(t, s)
+	mset, err := s.globalAccount().lookupStream("TEST")
+	require_NoError(t, err)
+	node := mset.lookupConsumer("BLOCKED").raftNode().(*raft)
+	checkFor(t, 20*time.Second, 100*time.Millisecond, func() error {
+		leader := c.consumerLeader(globalAccountName, "TEST", "BLOCKED")
+		if leader == s {
+			require_NoError(t, node.StepDown())
+		}
+		if leader == nil || leader == s || node.GroupLeader() != leader.Node() {
+			return errors.New("the server doesn't follow another leader yet")
+		}
+		return nil
+	})
+
+	snc, _ := jsClientConnect(t, s)
+	defer snc.Close()
+	node.Lock()
+	release := sync.OnceFunc(node.Unlock)
+	defer release()
+	blocked := sendInfoRequests(t, snc, "BLOCKED", numAPIWorkers())
+	inflight := &s.getJetStream().apiInflight
+	checkFor(t, 10*time.Second, 10*time.Millisecond, func() error {
+		if n := atomic.LoadInt64(inflight); n != 0 && !waitsForLock("(*raft).GroupLeader") {
+			return fmt.Errorf("%d requests are inflight", n)
+		}
+		return nil
+	})
+	requireJSLockFree(t, s)
+	if n := atomic.LoadInt64(inflight); n != 0 {
+		t.Fatalf("%d info requests hold an API worker each until the Raft group's lock is free", n)
+	}
+	free := sendInfoRequests(t, snc, "FREE", 1)()
+	require_True(t, free[0].Error == nil)
+	require_Equal(t, free[0].Name, "FREE")
+	// The leader answers meanwhile.
+	for _, resp := range blocked() {
+		require_True(t, resp.Error == nil)
+		require_Equal(t, resp.Name, "BLOCKED")
+	}
+}
