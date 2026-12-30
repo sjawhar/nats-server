@@ -2719,25 +2719,49 @@ func sendInfoRequests(t *testing.T, nc *nats.Conn, consumer string, n int) (answ
 	}
 }
 
-// requireInfoWaiters waits until n API requests are inflight, while no more than one goroutine waits for the lock of a
-// consumer to get its info.
-func requireInfoWaiters(t *testing.T, s *Server, n int64) {
+// requireInfoWaiters waits until n API requests are inflight and all of them wait for busy consumers, with one goroutine
+// for each of these consumers. The server must have read the requests already.
+func requireInfoWaiters(t *testing.T, s *Server, n int64, consumers int) {
 	t.Helper()
 	buf := make([]byte, 8<<20)
 	checkFor(t, 5*time.Second, 10*time.Millisecond, func() error {
-		var waiters int
+		if queued := s.jsAPIRoutedInfoReqs.len(); queued != 0 {
+			return fmt.Errorf("%d requests are still in the queue", queued)
+		}
+		var waiters, workers int
 		for _, stack := range strings.Split(string(buf[:runtime.Stack(buf, true)]), "\n\n") {
 			// The first function of the server is the one that waits for the lock.
-			if _, in, _ := strings.Cut(stack, "/server."); strings.HasPrefix(in, "(*consumer).info") {
+			state, _, _ := strings.Cut(stack, "\n")
+			if _, in, _ := strings.Cut(stack, "/server."); strings.Contains(state, "[sync.") && strings.HasPrefix(in, "(*consumer).info") {
 				waiters++
 			}
+			if strings.Contains(stack, "processJSAPIRoutedRequests.func") {
+				workers++
+			}
 		}
-		if waiters > 1 {
-			t.Fatalf("%d goroutines wait for a busy consumer", waiters)
+		if waiters > consumers {
+			t.Fatalf("%d goroutines wait for %d busy consumers", waiters, consumers)
 		}
-		if inflight := atomic.LoadInt64(&s.getJetStream().apiInflight); inflight != n || waiters != 1 {
-			return fmt.Errorf("%d requests are inflight, want %d, and %d goroutines wait", inflight, n, waiters)
+		inflight := atomic.LoadInt64(&s.getJetStream().apiInflight)
+		if inflight != n || waiters != consumers || workers != 0 {
+			return fmt.Errorf("%d requests are inflight, want %d, %d goroutines wait, want %d, and %d workers are busy",
+				inflight, n, waiters, consumers, workers)
 		}
 		return nil
 	})
+}
+
+// infoLimitAdvisories sets the limit for info requests, and returns how many each advisory about it says were dropped.
+func infoLimitAdvisories(t *testing.T, s *Server, limit int64) chan int64 {
+	t.Helper()
+	atomic.StoreInt64(&s.getJetStream().infoQueueLimit, limit)
+	dropped := make(chan int64, 16)
+	_, err := s.sysSubscribe(JSAdvisoryAPILimitReached, func(_ *subscription, _ *client, _ *Account, _, _ string, msg []byte) {
+		var adv JSAPILimitReachedAdvisory
+		if json.Unmarshal(msg, &adv) == nil {
+			dropped <- adv.Dropped
+		}
+	})
+	require_NoError(t, err)
+	return dropped
 }

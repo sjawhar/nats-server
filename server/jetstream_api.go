@@ -1021,36 +1021,107 @@ func (js *jetStream) apiDispatch(sub *subscription, c *client, acc *Account, sub
 
 	// Copy the state. Note the JSAPI only uses the hdr index to piece apart the
 	// header from the msg body. No other references are needed.
+	req := &jsAPIRoutedReq{jsub, sub, acc, subject, reply, copyBytes(rmsg), c.pa}
 	// Check pending and warn if getting backed up.
-	var queue *ipQueue[*jsAPIRoutedReq]
-	var limit int64
 	if js.infoSubs.HasInterest(subject) {
-		queue = s.jsAPIRoutedInfoReqs
-		limit = atomic.LoadInt64(&js.infoQueueLimit)
-	} else {
-		queue = s.jsAPIRoutedReqs
-		limit = atomic.LoadInt64(&js.queueLimit)
+		queue := s.jsAPIRoutedInfoReqs
+		js.infoMu.Lock()
+		dropped := js.dropInfosAtLimit()
+		if dropped == 0 {
+			queue.push(req)
+		}
+		js.infoMu.Unlock()
+		if dropped > 0 {
+			js.apiRequestsDropped(queue.name, dropped)
+		}
+		return
 	}
-	pending, _ := queue.push(&jsAPIRoutedReq{jsub, sub, acc, subject, reply, copyBytes(rmsg), c.pa})
-	if pending >= int(limit) {
-		s.rateLimitFormatWarnf("%s limit reached, dropping %d requests", queue.name, pending)
-		js.apiRequestsDropped(int64(queue.drain()))
+	queue := s.jsAPIRoutedReqs
+	if pending, _ := queue.push(req); pending >= int(atomic.LoadInt64(&js.queueLimit)) {
+		js.apiRequestsDropped(queue.name, int64(queue.drain()))
 	}
 }
 
-func (js *jetStream) apiRequestsDropped(dropped int64) {
+func (js *jetStream) apiRequestsDropped(queue string, dropped int64) {
+	s := js.srv
+	s.rateLimitFormatWarnf("%s limit reached, dropping %d requests", queue, dropped)
 	atomic.AddInt64(&js.apiInflight, -dropped)
 
-	js.srv.publishAdvisory(nil, JSAdvisoryAPILimitReached, JSAPILimitReachedAdvisory{
+	s.publishAdvisory(nil, JSAdvisoryAPILimitReached, JSAPILimitReachedAdvisory{
 		TypedEvent: TypedEvent{
 			Type: JSAPILimitReachedAdvisoryType,
 			ID:   nuid.Next(),
 			Time: time.Now().UTC(),
 		},
-		Server:  js.srv.Name(),
+		Server:  s.Name(),
 		Domain:  js.config.Domain,
 		Dropped: dropped,
 	})
+}
+
+// dropInfosAtLimit returns 0 if one more info request may wait, in the queue or for a busy consumer. Otherwise it drops all
+// that wait, and returns how many these are together with the new one.
+// infoMu should be held.
+func (js *jetStream) dropInfosAtLimit() int64 {
+	queue := js.srv.jsAPIRoutedInfoReqs
+	if int64(queue.len())+js.infosWaiting.Load()+1 < atomic.LoadInt64(&js.infoQueueLimit) {
+		return 0
+	}
+	for _, w := range js.infoWaiters {
+		w.next, w.batch = nil, nil
+	}
+	return 1 + int64(queue.drain()) + js.infosWaiting.Swap(0)
+}
+
+// addInfoWaiter has answer called with the info of a busy consumer. If it returns true, no goroutine does that for this
+// consumer yet, and the caller has to start one with infoForWaiters.
+func (js *jetStream) addInfoWaiter(o *consumer, answer func(*ConsumerInfo)) bool {
+	js.infoMu.Lock()
+	if dropped := js.dropInfosAtLimit(); dropped > 0 {
+		js.infoMu.Unlock()
+		js.apiRequestsDropped(js.srv.jsAPIRoutedInfoReqs.name, dropped)
+		return false
+	}
+	defer js.infoMu.Unlock()
+	w, ok := js.infoWaiters[o]
+	if !ok {
+		w = &infoWaiters{}
+		js.infoWaiters[o] = w
+	}
+	w.next = append(w.next, answer)
+	js.infosWaiting.Add(1)
+	return !ok
+}
+
+// moreInfoWaiters returns whether requests wait for this consumer. If not, the next one needs a new goroutine.
+func (js *jetStream) moreInfoWaiters(o *consumer) bool {
+	js.infoMu.Lock()
+	defer js.infoMu.Unlock()
+	if len(js.infoWaiters[o].next) > 0 {
+		return true
+	}
+	delete(js.infoWaiters, o)
+	return false
+}
+
+// nextInfoBatch makes all requests that wait for this consumer the ones that get the info which is gathered next.
+func (js *jetStream) nextInfoBatch(o *consumer) {
+	js.infoMu.Lock()
+	defer js.infoMu.Unlock()
+	w := js.infoWaiters[o]
+	w.batch, w.next = w.next, nil
+}
+
+// takeInfoBatch returns the requests to answer now. While their info was gathered, which can take long, the limit could
+// still drop them. Otherwise they could use it up for all other requests.
+func (js *jetStream) takeInfoBatch(o *consumer) []func(*ConsumerInfo) {
+	js.infoMu.Lock()
+	defer js.infoMu.Unlock()
+	w := js.infoWaiters[o]
+	batch := w.batch
+	w.batch = nil
+	js.infosWaiting.Add(-int64(len(batch)))
+	return batch
 }
 
 func (s *Server) processJSAPIRoutedRequests() {
@@ -1068,13 +1139,15 @@ func (s *Server) processJSAPIRoutedRequests() {
 		// from queue buildup, then one worker will pull off all the tasks and the
 		// others will be starved of work.
 		if r, ok := ipq.popOne(); ok && r != nil {
-			client.pa = r.pa
+			client.pa, client.later = r.pa, false
 			start := time.Now()
 			r.jsub.icb(r.sub, client, r.acc, r.subject, r.reply, r.msg)
 			if dur := time.Since(start); dur >= readLoopReportThreshold {
 				s.Warnf("Internal subscription on %q took too long: %v", r.subject, dur)
 			}
-			atomic.AddInt64(&js.apiInflight, -1)
+			if !client.later {
+				atomic.AddInt64(&js.apiInflight, -1)
+			}
 		}
 	}
 
@@ -5788,26 +5861,17 @@ func (s *Server) jsConsumerInfoRequest(sub *subscription, c *client, _ *Account,
 	}
 
 	// The consumer can be busy for many seconds, and all other requests need this worker.
-	js := s.getJetStream()
-	if js == nil {
-		return
-	}
-	// Stays inflight until it is answered, the worker only takes off its own count.
-	atomic.AddInt64(&js.apiInflight, 1)
-	start, dropped := obs.addInfoWaiter(func(info *ConsumerInfo) {
-		answer(info)
-		atomic.AddInt64(&js.apiInflight, -1)
-	}, int(atomic.LoadInt64(&js.infoQueueLimit)))
-	if start {
-		s.startGoRoutine(func() {
-			defer s.grWG.Done()
-			obs.infoForWaiters()
-		})
-	}
-	if dropped > 0 {
-		s.rateLimitFormatWarnf("JetStream API info limit reached for consumer '%s > %s > %q', dropping %d requests",
-			acc, streamName, clientLogText(consumerName), dropped)
-		js.apiRequestsDropped(int64(dropped))
+	c.later = true
+	js := obs.js
+	if js.addInfoWaiter(obs, answer) && !s.startGoRoutine(func() {
+		defer s.grWG.Done()
+		obs.infoForWaiters(js)
+	}) {
+		// The server shuts down.
+		for js.moreInfoWaiters(obs) {
+			js.nextInfoBatch(obs)
+			atomic.AddInt64(&js.apiInflight, -int64(len(js.takeInfoBatch(obs))))
+		}
 	}
 }
 

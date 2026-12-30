@@ -337,6 +337,7 @@ type client struct {
 	echo  bool
 	noIcb bool
 	iproc bool // In-Process connection, set at creation and immutable.
+	later bool // The JetStream API request that this client runs is answered later, and stays inflight until then.
 
 	tags    jwt.TagList
 	nameTag string

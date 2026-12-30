@@ -1632,7 +1632,7 @@ func (s *Server) updateJszVarz(js *jetStream, v *JetStreamVarz, doConfig bool) {
 				v.Meta.PendingRequests = ipq.len()
 			}
 			if ipq := s.jsAPIRoutedInfoReqs; ipq != nil {
-				v.Meta.PendingInfos = ipq.len()
+				v.Meta.PendingInfos = ipq.len() + int(js.infosWaiting.Load())
 			}
 			v.Meta.Pending = v.Meta.PendingRequests + v.Meta.PendingInfos
 			v.Meta.Snapshot = s.metaClusterSnapshotStats(js, mg)
@@ -3162,7 +3162,7 @@ type MetaClusterInfo struct {
 	Rescue          bool               `json:"rescue,omitempty"`   // Rescue indicates the quorum is unsafely lowered by an active rescue
 	Pending         int                `json:"pending"`            // Pending is how many RAFT messages are not yet processed
 	PendingRequests int                `json:"pending_requests"`   // PendingRequests is how many CRUD operations are queued for processing
-	PendingInfos    int                `json:"pending_infos"`      // PendingInfos is how many info operations are queued for processing
+	PendingInfos    int                `json:"pending_infos"`      // PendingInfos is how many info operations are queued for processing or wait for a busy consumer
 	Snapshot        *MetaSnapshotStats `json:"snapshot"`           // Snapshot contains meta snapshot statistics
 }
 
@@ -3397,7 +3397,7 @@ func (s *Server) Jsz(opts *JSzOptions) (*JSInfo, error) {
 				jsi.Meta.PendingRequests = ipq.len()
 			}
 			if ipq := s.jsAPIRoutedInfoReqs; ipq != nil {
-				jsi.Meta.PendingInfos = ipq.len()
+				jsi.Meta.PendingInfos = ipq.len() + int(js.infosWaiting.Load())
 			}
 			jsi.Meta.Pending = jsi.Meta.PendingRequests + jsi.Meta.PendingInfos
 			jsi.Meta.Snapshot = s.metaClusterSnapshotStats(js, mg)

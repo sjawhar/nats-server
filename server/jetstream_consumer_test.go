@@ -16698,7 +16698,7 @@ func TestJetStreamConsumerInfoOfConsumerDeletedMeanwhile(t *testing.T) {
 
 	requests := 2 * numAPIWorkers()
 	answers := sendInfoRequests(t, nc, "C", requests)
-	requireInfoWaiters(t, s, int64(requests))
+	requireInfoWaiters(t, s, int64(requests), 1)
 	release()
 	require_NoError(t, require_ChanRead(t, deleted, 5*time.Second))
 	for _, resp := range answers() {
@@ -16718,15 +16718,7 @@ func TestJetStreamConsumerInfoOfBusyConsumerLimit(t *testing.T) {
 	o := addConsumerForInfo(t, s, nc, js)
 
 	const limit = 20
-	atomic.StoreInt64(&s.getJetStream().infoQueueLimit, limit)
-	dropped := make(chan int64, limit)
-	_, err := s.sysSubscribe(JSAdvisoryAPILimitReached, func(_ *subscription, _ *client, _ *Account, _, _ string, msg []byte) {
-		var adv JSAPILimitReachedAdvisory
-		if json.Unmarshal(msg, &adv) == nil {
-			dropped <- adv.Dropped
-		}
-	})
-	require_NoError(t, err)
+	dropped := infoLimitAdvisories(t, s, limit)
 
 	o.mu.Lock()
 	release := sync.OnceFunc(o.mu.Unlock)
@@ -16737,15 +16729,16 @@ func TestJetStreamConsumerInfoOfBusyConsumerLimit(t *testing.T) {
 	require_NoError(t, err)
 	for i := range int64(limit - 1) {
 		require_NoError(t, nc.PublishRequest(fmt.Sprintf(JSApiConsumerInfoT, "TEST", "C"), inbox, nil))
-		requireInfoWaiters(t, s, i+1)
+		require_NoError(t, nc.Flush())
+		requireInfoWaiters(t, s, i+1, 1)
 	}
 	require_NoError(t, nc.PublishRequest(fmt.Sprintf(JSApiConsumerInfoT, "TEST", "C"), inbox, nil))
 	require_Equal(t, require_ChanRead(t, dropped, 5*time.Second), limit)
-	requireInfoWaiters(t, s, 0)
+	requireInfoWaiters(t, s, 0, 1)
 
 	// Those that come later still get their answers, and the goroutine that waited already gives them.
 	answers := sendInfoRequests(t, nc, "C", 2)
-	requireInfoWaiters(t, s, 2)
+	requireInfoWaiters(t, s, 2, 1)
 	release()
 	for _, resp := range answers() {
 		require_True(t, resp.Error == nil)
@@ -16755,6 +16748,145 @@ func TestJetStreamConsumerInfoOfBusyConsumerLimit(t *testing.T) {
 	require_NoError(t, err)
 	require_Equal(t, n, 0)
 	require_Len(t, len(dropped), 0)
+}
+
+// All busy consumers of a server share one limit. Each request counts once, so it is the same in each round.
+func TestJetStreamConsumerInfoOfBusyConsumersShareLimit(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+	nc, js := jsClientConnect(t, s)
+	defer nc.Close()
+	c := addConsumerForInfo(t, s, nc, js)
+	_, err := js.AddConsumer("TEST", &nats.ConsumerConfig{Durable: "D", AckPolicy: nats.AckExplicitPolicy})
+	require_NoError(t, err)
+	mset, err := s.globalAccount().lookupStream("TEST")
+	require_NoError(t, err)
+	d := mset.lookupConsumer("D")
+	require_NotNil(t, d)
+
+	const limit = 4
+	dropped := infoLimitAdvisories(t, s, limit)
+	round := func() {
+		c.mu.Lock()
+		d.mu.Lock()
+		release := sync.OnceFunc(func() {
+			c.mu.Unlock()
+			d.mu.Unlock()
+		})
+		defer release()
+		sub := natsSubSync(t, nc, nats.NewInbox())
+		request := func(o *consumer) {
+			t.Helper()
+			require_NoError(t, nc.PublishRequest(fmt.Sprintf(JSApiConsumerInfoT, "TEST", o.name), sub.Subject, nil))
+			require_NoError(t, nc.Flush())
+		}
+		for i := range int64(limit - 1) {
+			request(c)
+			requireInfoWaiters(t, s, i+1, 1)
+		}
+		request(d)
+		select {
+		case n := <-dropped:
+			require_Equal(t, n, limit)
+		case <-time.After(2 * time.Second):
+			t.Fatalf("%d requests wait for two consumers, and the limit is %d", atomic.LoadInt64(&s.getJetStream().apiInflight), limit)
+		}
+		// There is room again for as many.
+		request(d)
+		request(d)
+		requireInfoWaiters(t, s, 2, 2)
+		release()
+		for range 2 {
+			msg, err := sub.NextMsg(5 * time.Second)
+			require_NoError(t, err)
+			var resp JSApiConsumerInfoResponse
+			require_NoError(t, json.Unmarshal(msg.Data, &resp))
+			require_True(t, resp.Error == nil)
+			require_Equal(t, resp.Name, "D")
+		}
+		if msg, err := sub.NextMsg(100 * time.Millisecond); err != nats.ErrTimeout {
+			t.Fatalf("got %+v and %v for a dropped request", msg, err)
+		}
+		requireInfoWaiters(t, s, 0, 0)
+		require_Len(t, len(dropped), 0)
+	}
+	round()
+	round()
+}
+
+// While a goroutine answers for a consumer, no second one starts. It gets a new info for the requests that came meanwhile.
+func TestJetStreamConsumerInfoHasOneGoroutineWhileItAnswers(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+	nc, js := jsClientConnect(t, s)
+	defer nc.Close()
+	o := addConsumerForInfo(t, s, nc, js)
+
+	sjs := s.getJetStream()
+	atomic.AddInt64(&sjs.apiInflight, 2)
+	first, second := make(chan *ConsumerInfo), make(chan *ConsumerInfo, 1)
+	require_True(t, sjs.addInfoWaiter(o, func(info *ConsumerInfo) { first <- info }))
+	ended := make(chan struct{})
+	go func() {
+		defer close(ended)
+		o.infoForWaiters(sjs)
+	}()
+	// It has the info for the first request once that no longer waits, and can't go on before the info is read.
+	checkFor(t, 5*time.Second, time.Millisecond, func() error {
+		sjs.infoMu.Lock()
+		defer sjs.infoMu.Unlock()
+		if w := sjs.infoWaiters[o]; len(w.next)+len(w.batch) > 0 {
+			return errors.New("the request still waits")
+		}
+		return nil
+	})
+	_, err := js.Publish("foo", nil)
+	require_NoError(t, err)
+	require_False(t, sjs.addInfoWaiter(o, func(info *ConsumerInfo) { second <- info }))
+
+	require_Equal(t, require_ChanRead(t, first, 5*time.Second).NumPending, 2)
+	require_Equal(t, require_ChanRead(t, second, 5*time.Second).NumPending, 3)
+	require_ChanRead(t, ended, 5*time.Second)
+	require_Equal(t, sjs.infosWaiting.Load(), 0)
+	require_Equal(t, atomic.LoadInt64(&sjs.apiInflight), 0)
+	require_Len(t, len(sjs.infoWaiters), 0)
+}
+
+// A server that shuts down starts no goroutine any more. The requests that would wait for it are given up.
+func TestJetStreamConsumerInfoOfBusyConsumerWhenNoGoroutineStarts(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+	nc, js := jsClientConnect(t, s)
+	defer nc.Close()
+	o := addConsumerForInfo(t, s, nc, js)
+
+	setRunning := func(running bool) {
+		s.grMu.Lock()
+		defer s.grMu.Unlock()
+		s.grRunning = running
+	}
+	o.mu.Lock()
+	release := sync.OnceFunc(o.mu.Unlock)
+	defer release()
+	setRunning(false)
+	defer setRunning(true)
+	sub := natsSubSync(t, nc, nats.NewInbox())
+	for range 3 {
+		require_NoError(t, nc.PublishRequest(fmt.Sprintf(JSApiConsumerInfoT, "TEST", "C"), sub.Subject, nil))
+	}
+	require_NoError(t, nc.Flush())
+	requireInfoWaiters(t, s, 0, 0)
+
+	// Nothing is left that a later request would rely on.
+	setRunning(true)
+	answers := sendInfoRequests(t, nc, "C", 1)
+	requireInfoWaiters(t, s, 1, 1)
+	release()
+	require_Equal(t, answers()[0].NumPending, 2)
+	requireInfoWaiters(t, s, 0, 0)
+	n, _, err := sub.Pending()
+	require_NoError(t, err)
+	require_Equal(t, n, 0)
 }
 
 func TestJetStreamConsumerInfoOfBusyConsumerEndsWithServer(t *testing.T) {
@@ -16769,7 +16901,7 @@ func TestJetStreamConsumerInfoOfBusyConsumerEndsWithServer(t *testing.T) {
 	defer release()
 	requests := 2 * numAPIWorkers()
 	sendInfoRequests(t, nc, "C", requests)
-	requireInfoWaiters(t, s, int64(requests))
+	requireInfoWaiters(t, s, int64(requests), 1)
 
 	stopped := make(chan struct{})
 	go func() {
@@ -16833,4 +16965,122 @@ func TestJetStreamConsumerInfoThatCountsDoesNotDelayAPI(t *testing.T) {
 		require_True(t, resp.Error == nil)
 		require_Equal(t, resp.NumPending, 6)
 	}
+}
+
+// The info for requests that wait can take long to gather. Until it is there they count for the limit and can be dropped,
+// so they don't use up the limit for the requests that have nothing to do with this consumer.
+func TestJetStreamConsumerInfoThatCountsIsDroppedAtLimit(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+	nc, _ := jsClientConnect(t, s)
+	defer nc.Close()
+	mset, blks := addStreamInBlocks(t, s)
+	o, err := mset.addConsumer(&ConsumerConfig{
+		Durable:        "C",
+		FilterSubjects: []string{"foo"},
+		DeliverPolicy:  DeliverByStartSequence,
+		OptStartSeq:    16,
+		AckPolicy:      AckExplicit,
+	})
+	require_NoError(t, err)
+
+	const limit = 4
+	dropped := infoLimitAdvisories(t, s, limit)
+	held := blks[6]
+	held.mu.RLock()
+	release := sync.OnceFunc(held.mu.RUnlock)
+	defer release()
+	lost := natsSubSync(t, nc, nats.NewInbox())
+	o.mu.Lock()
+	unlock := sync.OnceFunc(o.mu.Unlock)
+	defer unlock()
+	for range limit - 1 {
+		require_NoError(t, nc.PublishRequest(fmt.Sprintf(JSApiConsumerInfoT, "TEST", "C"), lost.Subject, nil))
+	}
+	require_NoError(t, nc.Flush())
+	requireInfoWaiters(t, s, limit-1, 1)
+	// What processStreamBulkRemoval leaves, without waking the delivery loop.
+	o.notes.mu.Lock()
+	o.notes.recount = true
+	o.notes.mu.Unlock()
+	unlock()
+	waitForBlockWaiter(t, held)
+
+	// The first one reaches the limit, and makes room for the second one.
+	streamInfo := fmt.Sprintf(JSApiStreamInfoT, "TEST")
+	require_NoError(t, nc.PublishRequest(streamInfo, lost.Subject, nil))
+	if _, err := nc.Request(streamInfo, nil, time.Second); err != nil {
+		t.Fatalf("no STREAM.INFO passes while a consumer counts for %d others: %v", limit-1, err)
+	}
+	require_Equal(t, require_ChanRead(t, dropped, 5*time.Second), limit)
+	release()
+	resp := sendInfoRequests(t, nc, "C", 1)()[0]
+	require_True(t, resp.Error == nil)
+	require_Equal(t, resp.NumPending, 6)
+	requireInfoWaiters(t, s, 0, 0)
+	require_Equal(t, s.getJetStream().infosWaiting.Load(), 0)
+	n, _, err := lost.Pending()
+	require_NoError(t, err)
+	require_Equal(t, n, 0)
+	require_Len(t, len(dropped), 0)
+}
+
+// Requests that the workers have taken from the queue don't count until they find the consumer busy. They have the limit too.
+func TestJetStreamConsumerInfoOfBusyConsumerLimitAfterQueue(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+	nc, js := jsClientConnect(t, s)
+	defer nc.Close()
+	o := addConsumerForInfo(t, s, nc, js)
+
+	const limit = 4
+	dropped := infoLimitAdvisories(t, s, limit)
+	o.mu.Lock()
+	release := sync.OnceFunc(o.mu.Unlock)
+	defer release()
+	// The workers need this lock to find the consumer.
+	jsa := s.globalAccount().js
+	jsa.mu.Lock()
+	unlock := sync.OnceFunc(jsa.mu.Unlock)
+	defer unlock()
+	request := func(n int) {
+		t.Helper()
+		for range n {
+			require_NoError(t, nc.PublishRequest(fmt.Sprintf(JSApiConsumerInfoT, "TEST", "C"), "lost", nil))
+		}
+		require_NoError(t, nc.Flush())
+	}
+	sjs := s.getJetStream()
+	pending := func() int64 { return int64(s.jsAPIRoutedInfoReqs.len()) + sjs.infosWaiting.Load() }
+	workers := numAPIWorkers()
+	for i := range workers {
+		request(1)
+		checkFor(t, 5*time.Second, time.Millisecond, func() error {
+			inflight, waiting := atomic.LoadInt64(&sjs.apiInflight), pending()
+			if inflight != int64(i+1) || waiting != 0 {
+				return fmt.Errorf("%d requests are inflight and %d wait, want %d and none", inflight, waiting, i+1)
+			}
+			return nil
+		})
+	}
+	request(limit - 1)
+	require_Equal(t, pending(), limit-1)
+	unlock()
+
+	var waiting int64
+	checkFor(t, 5*time.Second, 10*time.Millisecond, func() error {
+		inflight := atomic.LoadInt64(&sjs.apiInflight)
+		if waiting = sjs.infosWaiting.Load(); waiting != inflight {
+			return fmt.Errorf("%d of %d requests wait", waiting, inflight)
+		}
+		return nil
+	})
+	if waiting >= limit {
+		t.Fatalf("%d requests wait for a busy consumer, and the limit is %d", waiting, limit)
+	}
+	for left := int64(workers+limit-1) - waiting; left != 0; {
+		left -= require_ChanRead(t, dropped, 5*time.Second)
+	}
+	release()
+	requireInfoWaiters(t, s, 0, 0)
 }

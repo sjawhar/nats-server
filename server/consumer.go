@@ -560,10 +560,6 @@ type consumer struct {
 	// What the stream stored and removed while the lock was taken.
 	notes streamNotes
 
-	// Info requests that wait for the lock, nil if no goroutine waits to answer them.
-	infoMu      sync.Mutex
-	infoWaiters []func(*ConsumerInfo)
-
 	// for stream signaling when multiple filters are set, guarded by mset.clsMu.
 	sigSubs []string
 
@@ -3739,31 +3735,17 @@ func (o *consumer) infoIfFree() (*ConsumerInfo, bool) {
 	return o.infoLocked(false, _EMPTY_, false), true
 }
 
-// addInfoWaiter has answer called with the info once the lock is free. If start is true, the caller has to run
-// infoForWaiters for that. At the limit all that wait are dropped, like the requests in a queue of the API.
-func (o *consumer) addInfoWaiter(answer func(*ConsumerInfo), limit int) (start bool, dropped int) {
-	o.infoMu.Lock()
-	defer o.infoMu.Unlock()
-	start = o.infoWaiters == nil
-	o.infoWaiters = append(o.infoWaiters, answer)
-	if n := len(o.infoWaiters); n >= limit {
-		clear(o.infoWaiters)
-		// Not nil, the goroutine still waits.
-		o.infoWaiters, dropped = o.infoWaiters[:0], n
-	}
-	return start, dropped
-}
-
-func (o *consumer) infoForWaiters() {
-	o.mu.Lock()
-	// Take them before the info is gathered, so that none gets an info that is older than its request.
-	o.infoMu.Lock()
-	waiters := o.infoWaiters
-	o.infoWaiters = nil
-	o.infoMu.Unlock()
-	info := o.infoLocked(false, _EMPTY_, true)
-	for _, answer := range waiters {
-		answer(info)
+// infoForWaiters answers the requests that js.addInfoWaiter has added for this consumer, until there are none.
+func (o *consumer) infoForWaiters(js *jetStream) {
+	for js.moreInfoWaiters(o) {
+		o.mu.Lock()
+		// The requests that come from now on get another info, since this one can be older.
+		js.nextInfoBatch(o)
+		info := o.infoLocked(false, _EMPTY_, true)
+		for _, answer := range js.takeInfoBatch(o) {
+			answer(info)
+			atomic.AddInt64(&js.apiInflight, -1)
+		}
 	}
 }
 

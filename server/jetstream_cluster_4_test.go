@@ -14072,7 +14072,26 @@ func TestJetStreamClusterConsumerInfoOfBusyConsumerDoesNotDelayAPI(t *testing.T)
 		require_NoError(t, json.Unmarshal(msg.Data, &resp))
 		require_True(t, resp.Error == nil)
 	}
-	requireInfoWaiters(t, leader, int64(requests))
+	requireInfoWaiters(t, leader, int64(requests), 1)
+	jsz, err := leader.Jsz(nil)
+	require_NoError(t, err)
+	varz, err := leader.Varz(nil)
+	require_NoError(t, err)
+	snc, _ := jsClientConnect(t, leader, nats.UserInfo("admin", "s3cr3t!"))
+	defer snc.Close()
+	msg, err := snc.Request(fmt.Sprintf(serverDirectReqSubj, leader.ID(), "STATSZ"), nil, 5*time.Second)
+	require_NoError(t, err)
+	var statsz ServerStatsMsg
+	require_NoError(t, json.Unmarshal(msg.Data, &statsz))
+	require_NotNil(t, statsz.Stats.JetStream)
+	for name, meta := range map[string]*MetaClusterInfo{
+		"jsz": jsz.Meta, "varz": varz.JetStream.Meta, "statsz": statsz.Stats.JetStream.Meta,
+	} {
+		require_NotNil(t, meta)
+		if meta.PendingInfos != requests || meta.Pending != requests {
+			t.Fatalf("%s shows %d pending infos and %d pending in all, want %d", name, meta.PendingInfos, meta.Pending, requests)
+		}
+	}
 	require_Equal(t, c.leader(), leader)
 	require_NotNil(t, mset.lookupConsumer("NEW"))
 

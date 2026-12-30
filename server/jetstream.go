@@ -102,6 +102,12 @@ type JetStreamAPIStats struct {
 	Inflight uint64 `json:"inflight,omitempty"` // Inflight are the number of API requests currently being served
 }
 
+// The info requests that wait for one busy consumer.
+type infoWaiters struct {
+	next  []func(*ConsumerInfo) // Get the next info.
+	batch []func(*ConsumerInfo) // Get the info that is being gathered.
+}
+
 // This is for internal accounting for JetStream for this server.
 type jetStream struct {
 	// These are here first because of atomics on 32bit systems.
@@ -125,6 +131,11 @@ type jetStream struct {
 	apiSubs        *Sublist
 	infoSubs       *gsl.SimpleSublist // Subjects for info-specific queue.
 	started        time.Time
+
+	// Info requests that wait for the lock of a busy consumer. A consumer is in here as long as a goroutine answers them.
+	infoMu       sync.Mutex
+	infoWaiters  map[*consumer]*infoWaiters
+	infosWaiting atomic.Int64 // How many requests are in infoWaiters. Only changes with infoMu held.
 
 	// System level request to purge a stream move
 	accountPurge *subscription
@@ -437,7 +448,7 @@ func (s *Server) initJetStreamEncryption() (err error) {
 
 // enableJetStream will start up the JetStream subsystem.
 func (s *Server) enableJetStream(cfg JetStreamConfig) error {
-	js := &jetStream{srv: s, config: cfg, accounts: make(map[string]*jsAccount), apiSubs: NewSublistNoCache(), infoSubs: gsl.NewSimpleSublist()}
+	js := &jetStream{srv: s, config: cfg, accounts: make(map[string]*jsAccount), apiSubs: NewSublistNoCache(), infoSubs: gsl.NewSimpleSublist(), infoWaiters: make(map[*consumer]*infoWaiters)}
 	s.gcbMu.Lock()
 	if s.gcbOutMax = s.getOpts().JetStreamMaxCatchup; s.gcbOutMax == 0 {
 		s.gcbOutMax = defaultMaxTotalCatchupOutBytes
