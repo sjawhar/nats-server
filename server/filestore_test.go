@@ -20618,7 +20618,7 @@ func TestFileStoreSyncDeletedDmapAliasRace(t *testing.T) {
 
 	// Snapshot the delete blocks to feed back into SyncDeleted.
 	fs.mu.Lock()
-	fs.readLockAllMsgBlocks()
+	fs.readLockAllBlockStates()
 	live, _ := fs.deleteBlocks()
 	dbs := make(DeleteBlocks, len(live))
 	for i, db := range live {
@@ -20632,7 +20632,7 @@ func TestFileStoreSyncDeletedDmapAliasRace(t *testing.T) {
 			dbs[i] = db
 		}
 	}
-	fs.readUnlockAllMsgBlocks()
+	fs.readUnlockAllBlockStates()
 	fs.mu.Unlock()
 	require_True(t, len(dbs) > 0)
 
@@ -20744,6 +20744,11 @@ func TestFileStoreStateDoesNotWaitForBlockLoad(t *testing.T) {
 			}
 			_, err := os.Stat(filepath.Join(fs.fcfg.StoreDir, msgDir, streamStreamStateFile))
 			return err
+		}},
+		{"SyncDeleted", func() error {
+			var set avl.SequenceSet
+			set.Insert(deleted[0])
+			return fs.SyncDeleted(DeleteBlocks{&set})
 		}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
