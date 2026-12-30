@@ -23,10 +23,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -36,6 +38,27 @@ import (
 	"github.com/minio/highwayhash"
 	"github.com/nats-io/nats.go"
 )
+
+// withoutTempFiles leaves out the files that a store writes before it renames them. A start ignores them.
+type withoutTempFiles struct{ fs.FS }
+
+func (f withoutTempFiles) ReadDir(name string) ([]fs.DirEntry, error) {
+	entries, err := fs.ReadDir(f.FS, name)
+	return slices.DeleteFunc(entries, func(e fs.DirEntry) bool { return strings.HasSuffix(e.Name(), blkTmpSuffix) }), err
+}
+
+// copyRunningStore copies what the files of a running store hold now, as after a kill, and returns the new directory.
+// The store may replace a block by its compressed form meanwhile. Either form has the same messages and checksum.
+func copyRunningStore(t *testing.T, dir string) string {
+	t.Helper()
+	var left string
+	// A purge deletes the old blocks after it has ended, so one can go while we copy.
+	checkFor(t, 5*time.Second, 10*time.Millisecond, func() error {
+		left = filepath.Join(t.TempDir(), JetStreamStoreDir)
+		return os.CopyFS(left, withoutTempFiles{os.DirFS(dir)})
+	})
+	return left
+}
 
 // lastSeqStream is a stream whose writes name the last sequence of their subject.
 type lastSeqStream struct {
@@ -114,12 +137,7 @@ func (c *lastSeqStream) start(sd string) {
 // kill starts the server again on what its files hold now, before it has stopped.
 func (c *lastSeqStream) kill() {
 	c.t.Helper()
-	var left string
-	// A purge deletes the old blocks after it has ended, so one can go while we copy.
-	checkFor(c.t, 5*time.Second, 10*time.Millisecond, func() error {
-		left = filepath.Join(c.t.TempDir(), JetStreamStoreDir)
-		return os.CopyFS(left, os.DirFS(c.s.JetStreamConfig().StoreDir))
-	})
+	left := copyRunningStore(c.t, c.s.JetStreamConfig().StoreDir)
 	c.stop()
 	c.start(left)
 }
@@ -796,6 +814,43 @@ func TestJetStreamExpectedLastSeqPerSubjectAfter(t *testing.T) {
 	}
 }
 
+// If a block loses its subject's last message and the server is killed before index.db is written again, the start brings
+// back the old number. The first read of the subject finds the loss, and no write can name that number after it.
+func TestJetStreamExpectedLastSeqPerSubjectReadAfterLossAndKill(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		lose func(c *lastSeqStream)
+	}{
+		{"BlockLostMessage", func(c *lastSeqStream) { c.eraseOnDisk(4) }},
+		{"BlockWithoutRecord", func(c *lastSeqStream) {
+			c.change(4, func(_ *msgBlock, buf []byte, start, end int) []byte { return slices.Delete(buf, start, end) })
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			c := newLastSeqStream(t, StreamConfig{MaxMsgsPer: 5})
+			c.end = isKilled
+			c.store([]string{"b", "a"}, []string{"b", "a", "b"}, []string{"b"})
+			c.saveIndex("a", 4)
+			test.lose(c)
+			_, err := c.fs.LoadMsg(3, nil)
+			require_NoError(t, err)
+			seq, err := c.fs.LoadLastSeq("kv.a")
+			require_NoError(t, err)
+			require_Equal(t, seq, 2)
+
+			time.Sleep(2 * lastSeqDuplicates)
+			c.kill()
+			seq, err = c.fs.LoadLastSeq("kv.a")
+			require_NoError(t, err)
+			require_Equal(t, seq, 4)
+			m, err := c.js.GetLastMsg("KV", "kv.a")
+			require_NoError(t, err)
+			require_Equal(t, m.Sequence, 2)
+			c.requireMoved("a", 4, 2)
+		})
+	}
+}
+
 // testLastSeqExpiredOnStart lets the messages before next expire as they do when the store starts.
 func testLastSeqExpiredOnStart(t *testing.T, end lastSeqEnd, next int) {
 	c := newLastSeqStreamAfterLoss(t, next)
@@ -1012,8 +1067,7 @@ func (c *lastSeqStore) restart() {
 func (c *lastSeqStore) openLeft() *lastSeqStore {
 	c.t.Helper()
 	left := &lastSeqStore{t: c.t, cfg: c.cfg, fcfg: c.fcfg, created: c.created}
-	left.fcfg.StoreDir = c.t.TempDir()
-	require_NoError(c.t, os.CopyFS(left.fcfg.StoreDir, os.DirFS(c.fcfg.StoreDir)))
+	left.fcfg.StoreDir = copyRunningStore(c.t, c.fcfg.StoreDir)
 	left.open()
 	c.t.Cleanup(func() { left.fs.Stop() })
 	return left
