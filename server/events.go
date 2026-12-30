@@ -1097,9 +1097,7 @@ func (s *Server) sendStatsz(subj string) {
 				if ipq := s.jsAPIRoutedReqs; ipq != nil {
 					jStat.Meta.PendingRequests = ipq.len()
 				}
-				if ipq := s.jsAPIRoutedInfoReqs; ipq != nil {
-					jStat.Meta.PendingInfos = ipq.len() + int(js.infosWaiting.Load())
-				}
+				jStat.Meta.PendingInfos = js.pendingInfos()
 				jStat.Meta.Pending = jStat.Meta.PendingRequests + jStat.Meta.PendingInfos
 				jStat.Meta.Snapshot = s.metaClusterSnapshotStats(js, mg)
 			}

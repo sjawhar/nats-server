@@ -1073,6 +1073,18 @@ func (js *jetStream) dropInfosAtLimit() int64 {
 	return 1 + int64(queue.drain()) + js.infosWaiting.Swap(0)
 }
 
+// pendingInfos returns how many info requests wait, in the queue or for a busy consumer. With the lock no request moves
+// from one to the other between the two reads.
+func (js *jetStream) pendingInfos() int {
+	js.infoMu.Lock()
+	defer js.infoMu.Unlock()
+	queue := js.srv.jsAPIRoutedInfoReqs
+	if queue == nil {
+		return 0
+	}
+	return queue.len() + int(js.infosWaiting.Load())
+}
+
 // addInfoWaiter has answer called with the info of a busy consumer. If it returns true, no goroutine does that for this
 // consumer yet, and the caller has to start one with infoForWaiters.
 func (js *jetStream) addInfoWaiter(o *consumer, answer func(*ConsumerInfo)) bool {

@@ -1631,9 +1631,7 @@ func (s *Server) updateJszVarz(js *jetStream, v *JetStreamVarz, doConfig bool) {
 			if ipq := s.jsAPIRoutedReqs; ipq != nil {
 				v.Meta.PendingRequests = ipq.len()
 			}
-			if ipq := s.jsAPIRoutedInfoReqs; ipq != nil {
-				v.Meta.PendingInfos = ipq.len() + int(js.infosWaiting.Load())
-			}
+			v.Meta.PendingInfos = js.pendingInfos()
 			v.Meta.Pending = v.Meta.PendingRequests + v.Meta.PendingInfos
 			v.Meta.Snapshot = s.metaClusterSnapshotStats(js, mg)
 		}
@@ -3396,9 +3394,7 @@ func (s *Server) Jsz(opts *JSzOptions) (*JSInfo, error) {
 			if ipq := s.jsAPIRoutedReqs; ipq != nil {
 				jsi.Meta.PendingRequests = ipq.len()
 			}
-			if ipq := s.jsAPIRoutedInfoReqs; ipq != nil {
-				jsi.Meta.PendingInfos = ipq.len() + int(js.infosWaiting.Load())
-			}
+			jsi.Meta.PendingInfos = js.pendingInfos()
 			jsi.Meta.Pending = jsi.Meta.PendingRequests + jsi.Meta.PendingInfos
 			jsi.Meta.Snapshot = s.metaClusterSnapshotStats(js, mg)
 		}
