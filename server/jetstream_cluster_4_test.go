@@ -14854,6 +14854,152 @@ func TestJetStreamClusterFailedReplicaStopsDirectReads(t *testing.T) {
 	}
 }
 
+// A replica stays out of its group after a write error, until its server restarts. Then it must catch up and answer again.
+func TestJetStreamClusterFailedReplicaServesAfterRestart(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		leader bool
+		log    bool // The write to the Raft log fails, not the one to the stream.
+	}{
+		{"Leader", true, false},
+		{"Follower", false, false},
+		{"LeaderLog", true, true},
+		{"FollowerLog", false, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			c := createJetStreamClusterExplicit(t, "R3S", 3)
+			defer c.shutdown()
+
+			nc, js := jsClientConnect(t, c.randomServer())
+			defer nc.Close()
+
+			_, err := js.AddStream(&nats.StreamConfig{Name: "TEST", Subjects: []string{"foo"}, Replicas: 3, AllowDirect: true})
+			require_NoError(t, err)
+			_, err = js.Publish("foo", []byte("old"))
+			require_NoError(t, err)
+			c.waitOnAllCurrent()
+
+			failed := c.streamLeader(globalAccountName, "TEST")
+			if !test.leader {
+				failed = c.randomNonStreamLeader(globalAccountName, "TEST")
+			}
+			mset, err := failed.globalAccount().lookupStream("TEST")
+			require_NoError(t, err)
+			node := mset.raftNode().(*raft)
+			fs := mset.store.(*fileStore)
+			if test.log {
+				fs = node.wal.(*fileStore)
+			}
+			fs.mu.RLock()
+			lmb := fs.lmb
+			fs.mu.RUnlock()
+			lmb.mu.Lock()
+			lmb.mockWriteErr = true
+			lmb.mu.Unlock()
+			checkFor(t, 20*time.Second, 50*time.Millisecond, func() error {
+				if node.State() != Closed || mset.isMonitorRunning() {
+					// The write in the background fails first, and then the next message.
+					js.Publish("foo", []byte("old"), nats.AckWait(250*time.Millisecond))
+					return errors.New("replica has not failed yet")
+				}
+				return nil
+			})
+			checkFor(t, 20*time.Second, 250*time.Millisecond, func() error {
+				_, err := js.Publish("foo", []byte("new"), nats.AckWait(time.Second))
+				return err
+			})
+
+			var smv StoreMsg
+			sm, err := mset.store.LoadLastMsg("foo", &smv)
+			require_NoError(t, err)
+			require_Equal(t, string(sm.msg), "old")
+
+			nc.Close()
+			failed.Shutdown()
+			failed.WaitForShutdown()
+			failed = c.restartServer(failed)
+			checkFor(t, 30*time.Second, 100*time.Millisecond, func() error {
+				if !failed.JetStreamIsStreamCurrent(globalAccountName, "TEST") {
+					return errors.New("replica is not current")
+				}
+				mset, err := failed.globalAccount().lookupStream("TEST")
+				if err != nil {
+					return err
+				}
+				var smv StoreMsg
+				if sm, err := mset.store.LoadLastMsg("foo", &smv); err != nil || string(sm.msg) != "new" {
+					return errors.New("replica doesn't have the new message")
+				}
+				mset.mu.RLock()
+				defer mset.mu.RUnlock()
+				if mset.directSub == nil || mset.lastBySub == nil {
+					return errors.New("replica doesn't answer direct reads")
+				}
+				return nil
+			})
+			c.waitOnStreamLeader(globalAccountName, "TEST")
+
+			// JetStream doesn't report a group without a leader shortly after it started.
+			for _, s := range c.servers {
+				sjs := s.getJetStream()
+				sjs.mu.Lock()
+				sjs.started = sjs.started.Add(-time.Minute)
+				sjs.mu.Unlock()
+			}
+
+			// A server prefers its own replica, so connect the client to the one that failed.
+			nc, _ = jsClientConnect(t, failed)
+			defer nc.Close()
+
+			// Exactly one server must answer each request.
+			requireOneAnswerEach := func(subj, body string, check func(msg *nats.Msg)) {
+				t.Helper()
+				const requests = 20
+				inbox := nats.NewInbox()
+				sub, err := nc.SubscribeSync(inbox)
+				require_NoError(t, err)
+				defer sub.Unsubscribe()
+				for range requests {
+					require_NoError(t, nc.PublishRequest(subj, inbox, []byte(body)))
+				}
+				for range requests {
+					msg, err := sub.NextMsg(5 * time.Second)
+					require_NoError(t, err)
+					check(msg)
+				}
+				// Some answers are delayed to let the leader answer first.
+				if msg, err := sub.NextMsg(errRespDelay + 250*time.Millisecond); err == nil {
+					t.Fatalf("Second answer to a request on %q: %s", subj, msg.Data)
+				}
+			}
+			const lastOfFoo = `{"last_by_subj":"foo"}`
+			requireOneAnswerEach(fmt.Sprintf(JSDirectMsgGetT, "TEST"), lastOfFoo, func(msg *nats.Msg) {
+				t.Helper()
+				require_Equal(t, string(msg.Data), "new")
+			})
+			requireOneAnswerEach(fmt.Sprintf(JSApiMsgGetT, "TEST"), lastOfFoo, func(msg *nats.Msg) {
+				t.Helper()
+				var resp JSApiMsgGetResponse
+				require_NoError(t, json.Unmarshal(msg.Data, &resp))
+				require_True(t, resp.Error == nil)
+				require_Equal(t, string(resp.Message.Data), "new")
+			})
+			leader := c.streamLeader(globalAccountName, "TEST")
+			require_NotNil(t, leader)
+			lmset, err := leader.globalAccount().lookupStream("TEST")
+			require_NoError(t, err)
+			requireOneAnswerEach(fmt.Sprintf(JSApiStreamInfoT, "TEST"), _EMPTY_, func(msg *nats.Msg) {
+				t.Helper()
+				var resp JSApiStreamInfoResponse
+				require_NoError(t, json.Unmarshal(msg.Data, &resp))
+				require_True(t, resp.Error == nil)
+				require_Equal(t, resp.Cluster.Leader, leader.Name())
+				require_Equal(t, resp.State.LastSeq, lmset.lastSeq())
+			})
+		})
+	}
+}
+
 // The monitor of a stream also ends when the stream keeps one replica. That one must go on answering direct reads.
 func TestJetStreamClusterDirectReadsAfterScaleDownToOne(t *testing.T) {
 	c := createJetStreamClusterExplicit(t, "R3S", 3)
