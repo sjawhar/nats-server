@@ -20693,6 +20693,347 @@ func TestFileStoreSyncDeletedDmapAliasRace(t *testing.T) {
 	_ = fs.State()
 }
 
+// requireNoBlockWait fails the test if do waits for what letGo lets go.
+func requireNoBlockWait(t *testing.T, letGo func(), do func() error) {
+	t.Helper()
+	errs := make(chan error, 1)
+	go func() { errs <- do() }()
+	select {
+	case err := <-errs:
+		letGo()
+		require_NoError(t, err)
+	case <-time.After(2 * time.Second):
+		letGo()
+		<-errs
+		t.Fatal("Waits for a block that is in use")
+	}
+}
+
+func TestFileStoreStateDoesNotWaitForBlockLoad(t *testing.T) {
+	fs := newBlocksOf(t, []string{"a", "b", "c"}, []string{"a", "b", "c"}, []string{"a", "b", "c"})
+	deleted := []uint64{2, 5, 8}
+	for _, seq := range deleted {
+		removed, err := fs.RemoveMsg(seq)
+		require_NoError(t, err)
+		require_True(t, removed)
+	}
+	for _, test := range []struct {
+		name string
+		do   func() error
+	}{
+		{"EncodedStreamState", func() error {
+			buf, err := fs.EncodedStreamState(0, false)
+			if err != nil {
+				return err
+			}
+			state, err := DecodeStreamState(buf)
+			if err == nil && state.Deleted.NumDeleted() != uint64(len(deleted)) {
+				err = fmt.Errorf("%d deleted, expected %d", state.Deleted.NumDeleted(), len(deleted))
+			}
+			return err
+		}},
+		{"State", func() error {
+			if state := fs.State(); !slices.Equal(state.Deleted, deleted) {
+				return fmt.Errorf("deleted %v, expected %v", state.Deleted, deleted)
+			}
+			return nil
+		}},
+		{"WriteFullState", func() error {
+			if err := fs.forceWriteFullState(); err != nil {
+				return err
+			}
+			_, err := os.Stat(filepath.Join(fs.fcfg.StoreDir, msgDir, streamStreamStateFile))
+			return err
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			// A load holds this lock until the block has come from disk. Not the last block, all writes need that one.
+			mb := fs.blks[1]
+			mb.mu.Lock()
+			requireNoBlockWait(t, mb.mu.Unlock, test.do)
+		})
+	}
+}
+
+func TestFileStoreStateSeesBlockLoadHolesTogether(t *testing.T) {
+	fs := newBlocksOf(t, []string{"a", "b", "c"})
+	_, err := fs.RemoveMsg(2)
+	require_NoError(t, err)
+	mb := fs.blks[0]
+	var buf []byte
+	func() {
+		mb.mu.Lock()
+		defer mb.mu.Unlock()
+		require_NoError(t, mb.loadMsgsWithLock())
+		require_NoError(t, mb.compact())
+		require_NoError(t, mb.loadMsgsWithLock())
+		buf = bytes.Clone(mb.cache.buf)
+		mb.clearCacheAndOffset()
+		mb.stmu.Lock()
+		mb.dmap.Empty()
+		mb.stmu.Unlock()
+	}()
+
+	mb.stmu.RLock()
+	release := sync.OnceFunc(mb.stmu.RUnlock)
+	defer release()
+	loaded := make(chan error, 1)
+	go func() {
+		mb.mu.Lock()
+		defer mb.mu.Unlock()
+		loaded <- mb.indexCacheBuf(buf)
+	}()
+	checkFor(t, 5*time.Second, time.Millisecond, func() error {
+		if mb.stmu.TryRLock() {
+			mb.stmu.RUnlock()
+			return errors.New("the load has not reached its state update")
+		}
+		return nil
+	})
+	require_False(t, mb.dmap.Exists(2))
+	release()
+	require_NoError(t, require_ChanRead(t, loaded, 5*time.Second))
+	_, err = fs.LoadMsg(2, nil)
+	require_Error(t, err, errDeletedMsg)
+}
+
+func TestFileStoreStateDoesNotWaitForBlockWrite(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		rewrite func(mb *msgBlock) error
+		same    bool
+	}{
+		{"Compact", (*msgBlock).compact, true},
+		{"Repair", func(mb *msgBlock) error {
+			buf := bytes.Clone(mb.cache.buf)
+			buf[len(buf)-1]++
+			ld, _, err := mb.rebuildStateFromBufLocked(buf, true)
+			if err == nil && (ld == nil || !slices.Equal(ld.Msgs, []uint64{6})) {
+				err = fmt.Errorf("lost %+v, expected 6", ld)
+			}
+			return err
+		}, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			fs := newBlocksOf(t, []string{"a", "b", "c"}, []string{"a", "b", "c"}, []string{"a", "b", "c"})
+			_, err := fs.RemoveMsg(5)
+			require_NoError(t, err)
+			before, err := fs.EncodedStreamState(0, false)
+			require_NoError(t, err)
+
+			mb := fs.blks[1]
+			mb.mu.Lock()
+			err = mb.loadMsgsWithLock()
+			if err == nil {
+				err = mb.closeFDsLocked()
+			}
+			mb.mu.Unlock()
+			require_NoError(t, err)
+
+			// The rewrite now waits for the disk with the block's lock held.
+			fs.dios = newDiskIOSemaphore(1)
+			for range fs.dios.cap() {
+				fs.dios.acquire()
+			}
+			rewritten := make(chan error, 1)
+			go func() {
+				mb.mu.Lock()
+				defer mb.mu.Unlock()
+				rewritten <- test.rewrite(mb)
+			}()
+			checkFor(t, 5*time.Second, time.Millisecond, func() error {
+				if fs.dios.waiters.Load() == 0 {
+					return errors.New("doesn't write yet")
+				}
+				return nil
+			})
+			requireNoBlockWait(t, fs.dios.release, func() error {
+				now, err := fs.EncodedStreamState(0, false)
+				if err == nil && test.same && !bytes.Equal(now, before) {
+					err = fmt.Errorf("state %x, before %x", now, before)
+				}
+				return err
+			})
+			require_NoError(t, <-rewritten)
+		})
+	}
+}
+
+func TestFileStoreStateBesideBlockChanges(t *testing.T) {
+	fcfg := FileStoreConfig{StoreDir: t.TempDir(), BlockSize: 1024}
+	cfg := StreamConfig{Name: "zzz", Subjects: []string{"foo"}, Storage: FileStorage}
+	fs, err := newFileStore(fcfg, cfg)
+	require_NoError(t, err)
+	defer func() { fs.Stop() }()
+
+	store := func() error {
+		_, _, err := fs.StoreMsg("foo", nil, make([]byte, 50), 0)
+		return err
+	}
+	for range 1000 {
+		require_NoError(t, store())
+	}
+
+	// The periodic sync holds the store's lock for reading while it compacts, and leaves the last block alone.
+	inBlock := func(do func(mb *msgBlock) error) func() error {
+		return func() error {
+			fs.mu.RLock()
+			defer fs.mu.RUnlock()
+			mb := fs.blks[rand.IntN(len(fs.blks)-1)]
+			mb.mu.Lock()
+			defer mb.mu.Unlock()
+			return do(mb)
+		}
+	}
+	whole := func(msgs, first, last, deleted uint64) error {
+		if last-first+1 != msgs+deleted {
+			return fmt.Errorf("%d messages and %d deleted from %d to %d", msgs, deleted, first, last)
+		}
+		return nil
+	}
+	work := []func() error{
+		func() error {
+			if err := store(); err != nil {
+				return err
+			}
+			var state StreamState
+			fs.FastState(&state)
+			_, err := fs.RemoveMsg(state.FirstSeq + rand.Uint64N(state.LastSeq-state.FirstSeq))
+			if errors.Is(err, ErrStoreMsgNotFound) {
+				return nil
+			}
+			return err
+		},
+		inBlock(func(mb *msgBlock) error {
+			mb.tryForceExpireCacheLocked()
+			return mb.loadMsgsWithLock()
+		}),
+		inBlock(func(mb *msgBlock) error {
+			ld, _, err := mb.rebuildStateLocked()
+			if err == nil && ld != nil {
+				err = fmt.Errorf("lost %+v", ld)
+			}
+			return err
+		}),
+		inBlock((*msgBlock).compact),
+		func() error {
+			buf, err := fs.EncodedStreamState(0, false)
+			if err != nil {
+				return err
+			}
+			state, err := DecodeStreamState(buf)
+			if err != nil {
+				return err
+			}
+			return whole(state.Msgs, state.FirstSeq, state.LastSeq, state.Deleted.NumDeleted())
+		},
+		func() error {
+			state := fs.State()
+			return whole(state.Msgs, state.FirstSeq, state.LastSeq, uint64(len(state.Deleted)))
+		},
+		fs.forceWriteFullState,
+	}
+	var wg sync.WaitGroup
+	stop, errs := make(chan struct{}), make(chan error, len(work))
+	for _, do := range work {
+		wg.Go(func() {
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				if err := do(); err != nil {
+					errs <- err
+					return
+				}
+			}
+		})
+	}
+	select {
+	case err = <-errs:
+	case <-time.After(2 * time.Second):
+	}
+	close(stop)
+	wg.Wait()
+	require_NoError(t, err)
+
+	want := fs.State()
+	for _, index := range []bool{true, false} {
+		require_NoError(t, fs.Stop())
+		if !index {
+			require_NoError(t, os.Remove(filepath.Join(fcfg.StoreDir, msgDir, streamStreamStateFile)))
+		}
+		fs, err = newFileStore(fcfg, cfg)
+		require_NoError(t, err)
+		state := fs.State()
+		require_Equal(t, state.Msgs, want.Msgs)
+		require_Equal(t, state.Bytes, want.Bytes)
+		require_Equal(t, state.FirstSeq, want.FirstSeq)
+		require_Equal(t, state.LastSeq, want.LastSeq)
+		require_True(t, slices.Equal(state.Deleted, want.Deleted))
+	}
+}
+
+func TestFileStoreStateBesideLostBlocks(t *testing.T) {
+	blocks := make([][]string, 100)
+	for i := range blocks {
+		blocks[i] = []string{"a", "b", "c", "d"}
+	}
+	fs := newBlocksOf(t, blocks...)
+	for i := range blocks {
+		_, err := fs.RemoveMsg(uint64(4*i + 2))
+		require_NoError(t, err)
+	}
+	lost := slices.Clone(fs.blks[1:len(blocks)])
+	for _, mb := range lost {
+		mb.mu.Lock()
+		mb.closeFDsLockedNoCheck()
+		err := os.Remove(mb.mfn)
+		mb.mu.Unlock()
+		require_NoError(t, err)
+	}
+
+	rebuilt := make(chan error, 1)
+	go func() {
+		for _, mb := range lost {
+			if ld, _, err := mb.rebuildState(); err != nil {
+				rebuilt <- err
+				return
+			} else if ld == nil || len(ld.Msgs) != 3 {
+				rebuilt <- fmt.Errorf("lost %+v, expected 3 messages", ld)
+				return
+			}
+		}
+		rebuilt <- nil
+	}()
+	// Each block counts with its deleted message, or once it's lost with all four.
+	var alreadyDeleted avl.SequenceSet
+	alreadyDeleted.Insert(2)
+	check := func() int {
+		t.Helper()
+		buf, err := fs.EncodedStreamState(0, false)
+		require_NoError(t, err)
+		state, err := DecodeStreamState(buf)
+		require_NoError(t, err)
+		require_Equal(t, (state.Deleted.NumDeleted()-uint64(len(blocks)))%3, 0)
+		num := len(fs.State().Deleted)
+		require_Equal(t, (num-len(blocks))%3, 0)
+		require_NoError(t, fs.SyncDeleted(DeleteBlocks{&alreadyDeleted}))
+		return num
+	}
+	for done := false; !done; {
+		select {
+		case err := <-rebuilt:
+			require_NoError(t, err)
+			done = true
+		default:
+		}
+		check()
+	}
+	require_Equal(t, check(), len(blocks)+3*len(lost))
+}
+
 // SyncDeleted collects the storage callbacks for removed blocks and only fires
 // a single aggregated callback at the end. Confirm that stream/account
 // accounting and consumer NumPending are unaffected by that, for single message
@@ -22689,8 +23030,8 @@ func TestFileStoreNumPendingAndBlockWalksEndWhenStoreCloses(t *testing.T) {
 func (c numPendingStall) requireSnapshotPasses(t *testing.T, reader string) (free func()) {
 	t.Helper()
 	// The snapshot comes to a block that the reader is done with, and stays there until the reader has moved on.
-	c.counted.mu.Lock()
-	resume := sync.OnceFunc(c.counted.mu.Unlock)
+	c.counted.stmu.Lock()
+	resume := sync.OnceFunc(c.counted.stmu.Unlock)
 	defer resume()
 	snapshot := make(chan error, 1)
 	go func() {
