@@ -52,7 +52,6 @@ import (
 	"github.com/nats-io/nats-server/v2/server/ats"
 	"github.com/nats-io/nats-server/v2/server/avl"
 	"github.com/nats-io/nats-server/v2/server/gsl"
-	"github.com/nats-io/nats-server/v2/server/stree"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nuid"
 )
@@ -8891,6 +8890,7 @@ func TestFileStoreGetSeqFromTimeDoesNotBlockWriters(t *testing.T) {
 type numPendingStall struct {
 	fs      *fileStore
 	sseq    uint64
+	first   *msgBlock // The block in which the count starts.
 	counted *msgBlock // A block before the held one.
 	held    *msgBlock // The block that the count waits for.
 	next    *msgBlock // The block after that one.
@@ -8933,8 +8933,8 @@ func forEachNumPendingStall(t *testing.T, sseqs []uint64, test func(t *testing.T
 						mb.clearCacheAndOffset()
 						mb.mu.Unlock()
 					}
-					// The count reads the blocks after the starting one, or the blocks below it.
-					counted, held, last := blks[2], blks[4], blks[seqStart-1]
+					// The count reads the blocks from the starting one on, or the blocks up to it.
+					counted, held, last := blks[2], blks[4], blks[seqStart]
 					if seqStart >= len(blks)/2 {
 						counted, held, last = blks[seqStart+1], blks[seqStart+3], blks[len(blks)-1]
 					}
@@ -8970,7 +8970,7 @@ func forEachNumPendingStall(t *testing.T, sseqs []uint64, test func(t *testing.T
 					counted.mu.RUnlock()
 					require_Equal(t, read, 1)
 					counting := func() bool { return len(done) > 0 }
-					test(t, numPendingStall{fs, sseq, counted, held, blks[held.index-blks[0].index+1], last, release, counting, func() (uint64, uint64) {
+					test(t, numPendingStall{fs, sseq, blks[seqStart], counted, held, blks[held.index-blks[0].index+1], last, release, counting, func() (uint64, uint64) {
 						r := require_ChanRead(t, done, 5*time.Second)
 						require_NoError(t, r.err)
 						return r.total, r.validThrough
@@ -9014,6 +9014,15 @@ func TestFileStoreNumPendingIsExactWhenBlocksChangeMeanwhile(t *testing.T) {
 			require_NoError(t, err)
 			require_True(t, removed)
 			c.release()
+		}},
+		{"removed in the block in which the count starts", func(t *testing.T, c numPendingStall) {
+			unlock := c.lockStoreWhenAllCounted(t)
+			defer unlock()
+			for _, seq := range []uint64{c.sseq - 1, c.sseq + 1} {
+				removed, err := c.fs.removeMsg(seq, false, false, false)
+				require_NoError(t, err)
+				require_True(t, removed)
+			}
 		}},
 		{"stored", func(t *testing.T, c numPendingStall) {
 			unlock := c.lockStoreWhenAllCounted(t)
@@ -9094,7 +9103,7 @@ func TestFileStoreNumPendingFromTheMiddleReadsOneHalf(t *testing.T) {
 			}
 			return nil
 		})
-		c.requireStoreLock(t, "a block of the other half")
+		requireStoreLock(t, c.fs, "a block of the other half")
 		releaseOther()
 		total, _ := c.result()
 		require_Equal(t, total, 50)
@@ -9280,11 +9289,11 @@ func TestFileStoreBlockCountsNoticeEveryChange(t *testing.T) {
 			require_NoError(t, store(60))
 			fs.FastState(&state)
 		}
-		counts := fs.countBlocks(slices.Clone(fs.blks), func(fss *stree.SubjectTree[SimpleState]) uint64 {
-			if ss, ok := fss.Find([]byte("foo")); ok {
-				return ss.Msgs
+		counts := fs.countBlocks(slices.Clone(fs.blks), func(mb *msgBlock) (uint64, error) {
+			if ss, ok := mb.fss.Find([]byte("foo")); ok {
+				return ss.Msgs, nil
 			}
-			return 0
+			return 0, nil
 		})
 		change := changes[rand.IntN(len(changes))]
 		if err := change.apply(); err != nil {
@@ -22814,7 +22823,12 @@ func (c numPendingStall) lockStoreWhenAllCounted(t *testing.T) (unlock func()) {
 	defer releaseLast()
 	c.release()
 	waitForBlockWaiter(t, c.last)
-	c.fs.mu.Lock()
+	checkFor(t, 5*time.Second, time.Millisecond, func() error {
+		if !c.fs.mu.TryLock() {
+			return errors.New("the count waits for its last block with the store's lock held")
+		}
+		return nil
+	})
 	unlock = sync.OnceFunc(c.fs.mu.Unlock)
 	t.Cleanup(unlock)
 	releaseLast()
@@ -22830,25 +22844,25 @@ func (c numPendingStall) lockStoreWhenAllCounted(t *testing.T) (unlock func()) {
 }
 
 // takeDisk lets the store read nothing from the disk until the test calls release.
-func (c numPendingStall) takeDisk() (release func()) {
-	n := c.fs.dios.cap()
+func takeDisk(fs *fileStore) (release func()) {
+	n := fs.dios.cap()
 	for range n {
-		c.fs.dios.acquire()
+		fs.dios.acquire()
 	}
 	return sync.OnceFunc(func() {
 		for range n {
-			c.fs.dios.release()
+			fs.dios.release()
 		}
 	})
 }
 
 // requireStoreLock fails when the count is not done, and a writer of the store waits for the lock that it holds.
-func (c numPendingStall) requireStoreLock(t *testing.T, held string) {
+func requireStoreLock(t *testing.T, fs *fileStore, held string) {
 	t.Helper()
 	locked := make(chan struct{})
 	go func() {
-		c.fs.mu.Lock()
-		c.fs.mu.Unlock() //nolint:staticcheck // Only the wait counts.
+		fs.mu.Lock()
+		fs.mu.Unlock() //nolint:staticcheck // Only the wait counts.
 		close(locked)
 	}()
 	select {
@@ -22858,18 +22872,225 @@ func (c numPendingStall) requireStoreLock(t *testing.T, held string) {
 	}
 }
 
+// A count reads the block in which it starts like the others, without the store's lock, so at none of its reads does a
+// writer of the store wait for the disk. A count of every message needs no read.
+func TestFileStoreNumPendingReadsItsStartingBlockWithoutTheStoreLock(t *testing.T) {
+	for _, sseq := range []uint64{60, 150} {
+		for _, filter := range []string{_EMPTY_, "foo.x", "foo.*"} {
+			for _, multi := range []bool{false, true} {
+				t.Run(fmt.Sprintf("from=%d/filter=%s/multi=%v", sseq, filter, multi), func(t *testing.T) {
+					fs, err := newFileStore(
+						FileStoreConfig{StoreDir: t.TempDir(), BlockSize: 1024},
+						StreamConfig{Name: "TEST", Subjects: []string{"foo.x", "bar.x"}, Storage: FileStorage})
+					require_NoError(t, err)
+					defer fs.Stop()
+					want := 200 - sseq + 1
+					var sl *gsl.SimpleSublist
+					if filter != _EMPTY_ {
+						want /= 2
+						sl = gsl.NewSimpleSublist()
+						require_NoError(t, sl.Insert(filter, struct{}{}))
+					}
+					msg := bytes.Repeat([]byte("A"), 100)
+					for i := range 200 {
+						_, _, err := fs.StoreMsg([]string{"foo.x", "bar.x"}[i%2], nil, msg, 0)
+						require_NoError(t, err)
+					}
+					// With a message missing, the number of all is not the distance between two sequences.
+					_, err = fs.RemoveMsg(20)
+					require_NoError(t, err)
+					forgetBlocks(t, fs)
+
+					free := takeDisk(fs)
+					defer free()
+					type result struct {
+						total uint64
+						err   error
+					}
+					done := make(chan result, 1)
+					go func() {
+						var r result
+						if multi {
+							r.total, _, r.err = fs.NumPendingMulti(sseq, sl, false)
+						} else {
+							r.total, _, r.err = fs.NumPending(sseq, filter, false)
+						}
+						done <- r
+					}()
+					var reads int
+					for {
+						checkFor(t, 5*time.Second, 100*time.Microsecond, func() error {
+							if len(done) == 0 && fs.dios.waiters.Load() == 0 {
+								return errors.New("the count is not done, and does not wait for the disk")
+							}
+							return nil
+						})
+						if len(done) > 0 {
+							break
+						}
+						requireStoreLock(t, fs, "the disk")
+						reads++
+						fs.dios.release()
+						fs.dios.acquire()
+					}
+					r := <-done
+					require_NoError(t, r.err)
+					require_Equal(t, r.total, want)
+					require_Equal(t, reads > 0, filter != _EMPTY_)
+				})
+			}
+		}
+	}
+}
+
+// Wherever in a block a count starts, it finds the messages from there on that are left.
+func TestFileStoreNumPendingFromEverySequence(t *testing.T) {
+	for _, subjects := range [][]string{{"foo.x"}, {"foo.x", "foo.y", "bar.x"}} {
+		t.Run(fmt.Sprintf("subjects=%d", len(subjects)), func(t *testing.T) {
+			fs, err := newFileStore(
+				FileStoreConfig{StoreDir: t.TempDir(), BlockSize: 1024},
+				StreamConfig{Name: "TEST", Subjects: []string{"foo.*", "bar.*"}, Storage: FileStorage})
+			require_NoError(t, err)
+			defer fs.Stop()
+			msg := bytes.Repeat([]byte("A"), 100)
+			left := make(map[uint64]string)
+			for range 120 {
+				subj := subjects[rand.IntN(len(subjects))]
+				seq, _, err := fs.StoreMsg(subj, nil, msg, 0)
+				require_NoError(t, err)
+				left[seq] = subj
+			}
+			for range 50 {
+				seq := 1 + rand.Uint64N(120)
+				_, err := fs.RemoveMsg(seq)
+				require_True(t, err == nil || err == ErrStoreMsgNotFound || err == ErrStoreEOF)
+				delete(left, seq)
+			}
+			for _, filter := range []string{_EMPTY_, "foo.x", "foo.*", "bar.*"} {
+				var sl *gsl.SimpleSublist
+				if filter != _EMPTY_ {
+					sl = gsl.NewSimpleSublist()
+					require_NoError(t, sl.Insert(filter, struct{}{}))
+				}
+				for sseq := uint64(1); sseq <= 121; sseq++ {
+					var want uint64
+					for seq, subj := range left {
+						if seq >= sseq && (filter == _EMPTY_ || subjectIsSubsetMatch(subj, filter)) {
+							want++
+						}
+					}
+					if sseq%2 == 0 {
+						forgetBlocks(t, fs)
+					}
+					total, _, err := fs.NumPending(sseq, filter, false)
+					require_NoError(t, err)
+					multi, _, err := fs.NumPendingMulti(sseq, sl, false)
+					require_NoError(t, err)
+					if total != want || multi != want {
+						t.Fatalf("from %d with filter %q there are %d, NumPending says %d and NumPendingMulti %d", sseq, filter, want, total, multi)
+					}
+				}
+			}
+		})
+	}
+}
+
+// After a kill a block can list deleted messages after its last one. A count must not take them off. There can be more of
+// them than messages left, and then it would go below zero.
+func TestFileStoreNumPendingWithDeletedAfterLastOfBlock(t *testing.T) {
+	for _, test := range []struct {
+		name           string
+		ahead, deleted int
+	}{
+		// In the first half of the blocks a count takes the messages before its start from the total.
+		{"Down", 0, 2},
+		{"DownToZero", 0, 6},
+		// In the second half it adds up those from its start on.
+		{"Up", 1, 2},
+		{"UpBelowZero", 1, 6},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			fcfg := FileStoreConfig{StoreDir: t.TempDir()}
+			cfg := StreamConfig{Name: "TEST", Subjects: []string{"foo"}, Storage: FileStorage}
+			fs, err := newFileStore(fcfg, cfg)
+			require_NoError(t, err)
+			defer fs.Stop()
+			store := func(msgs, size int) {
+				for range msgs {
+					_, _, err := fs.StoreMsg("foo", nil, make([]byte, size), 0)
+					require_NoError(t, err)
+				}
+			}
+			newBlock := func() {
+				fs.mu.Lock()
+				defer fs.mu.Unlock()
+				_, err := fs.newMsgBlockForWrite()
+				require_NoError(t, err)
+			}
+			for range test.ahead {
+				store(1, 10)
+				newBlock()
+			}
+			// Without its large messages the block is worth a rewrite.
+			store(4, 10)
+			store(test.deleted, 1000)
+			newBlock()
+			store(1, 10)
+			lastOfBlock := uint64(test.ahead + 4)
+			last := lastOfBlock + uint64(test.deleted) + 1
+			for seq := lastOfBlock + 1; seq < last; seq++ {
+				_, err := fs.RemoveMsg(seq)
+				require_NoError(t, err)
+			}
+			// A kill can leave an index.db from before the rewrite.
+			require_NoError(t, fs.forceWriteFullState())
+			index := filepath.Join(fcfg.StoreDir, msgDir, streamStreamStateFile)
+			buf, err := os.ReadFile(index)
+			require_NoError(t, err)
+			fs.syncBlocks()
+			require_NoError(t, fs.Stop())
+			require_NoError(t, os.WriteFile(index, buf, defaultFilePerms))
+			fs, err = newFileStore(fcfg, cfg)
+			require_NoError(t, err)
+			defer fs.Stop()
+			fs.mu.RLock()
+			dirty := fs.dirty
+			fs.mu.RUnlock()
+			require_Equal(t, dirty, 0) // It took index.db.
+			// A read corrects where the block ends, but not which messages it lists as deleted.
+			_, err = fs.LoadMsg(lastOfBlock, nil)
+			require_NoError(t, err)
+			for sseq := uint64(1); sseq <= last; sseq++ {
+				want := uint64(1)
+				if sseq <= lastOfBlock {
+					want += lastOfBlock - sseq + 1
+				}
+				total, _, err := fs.NumPending(sseq, _EMPTY_, false)
+				require_NoError(t, err)
+				multi, _, err := fs.NumPendingMulti(sseq, nil, false)
+				require_NoError(t, err)
+				if total != want || multi != want {
+					t.Fatalf("from %d there are %d, NumPending says %d and NumPendingMulti %d", sseq, want, total, multi)
+				}
+			}
+		})
+	}
+}
+
 // A block's per-subject state can expire once it is counted. The count that holds the store's lock does not read it in
-// again, so no writer of the store waits for the disk.
+// again, so no writer of the store waits for the disk. That goes for the block in which it starts too, whether it starts
+// at the block's first message or further in.
 func TestFileStoreNumPendingWaitsForNoDiskWithStoreLock(t *testing.T) {
-	// The first message of a block, since the count reads the messages of a block that it starts inside.
-	forEachNumPendingStall(t, []uint64{148}, func(t *testing.T, c numPendingStall) {
+	forEachNumPendingStall(t, []uint64{60, 148, 150}, func(t *testing.T, c numPendingStall) {
 		unlock := c.lockStoreWhenAllCounted(t)
 		defer unlock()
-		c.counted.mu.Lock()
-		c.counted.fss = nil
-		c.counted.clearCacheAndOffset()
-		c.counted.mu.Unlock()
-		free := c.takeDisk()
+		for _, mb := range []*msgBlock{c.first, c.counted} {
+			mb.mu.Lock()
+			mb.fss = nil
+			mb.clearCacheAndOffset()
+			mb.mu.Unlock()
+		}
+		free := takeDisk(c.fs)
 		defer free()
 		unlock()
 		checkFor(t, 5*time.Second, time.Millisecond, func() error {
@@ -22878,9 +23099,9 @@ func TestFileStoreNumPendingWaitsForNoDiskWithStoreLock(t *testing.T) {
 			}
 			return nil
 		})
-		c.requireStoreLock(t, "the disk")
+		requireStoreLock(t, c.fs, "the disk")
 		total, _ := c.result()
-		require_Equal(t, total, 26)
+		require_Equal(t, total, (200-c.sseq+1)/2)
 	})
 }
 
@@ -22900,7 +23121,7 @@ func (c numPendingStall) goOnWithoutDisk(t *testing.T) (free func()) {
 		}
 		return nil
 	})
-	free = c.takeDisk()
+	free = takeDisk(c.fs)
 	t.Cleanup(free)
 	releaseNext()
 	// Give the count time to read the next block, if it does.
