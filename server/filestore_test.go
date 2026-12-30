@@ -18151,6 +18151,67 @@ func TestFileStoreLoadNextMsgBlockRemovedAfterItWasChosen(t *testing.T) {
 	})
 }
 
+// The searches of all consumers that have come to the end of a stream end at its last block. They don't queue for the
+// store's write lock there, since the next message would be stored only behind all of them.
+func TestFileStoreLoadNextMsgEndsWithoutStoreWriteLock(t *testing.T) {
+	forEachLoadNextMsg(t, func(t *testing.T, load func(fs *fileStore, start uint64) (*StoreMsg, uint64, error)) {
+		fs := newBlocksOf(t, []string{"bar"}, []string{"foo"})
+		for range 2 {
+			_, _, err := fs.StoreMsg("foo", nil, nil, 0)
+			require_NoError(t, err)
+		}
+
+		fs.mu.RLock()
+		unlock := sync.OnceFunc(fs.mu.RUnlock)
+		defer unlock()
+		type result struct {
+			skip uint64
+			err  error
+		}
+		loaded := make(chan result, 1)
+		go func() {
+			_, skip, err := load(fs, 3)
+			loaded <- result{skip, err}
+		}()
+		select {
+		case r := <-loaded:
+			require_Error(t, r.err, ErrStoreEOF)
+			require_Equal(t, r.skip, 4)
+		case <-time.After(2 * time.Second):
+			unlock()
+			<-loaded
+			t.Fatal("a search waited for the store's write lock after the last block")
+		}
+	})
+}
+
+// Before another block the search does stand behind whoever holds the store's lock, also if that one only reads.
+func TestFileStoreLoadNextMsgWaitsForStoreLockBetweenBlocks(t *testing.T) {
+	forEachLoadNextMsg(t, func(t *testing.T, load func(fs *fileStore, start uint64) (*StoreMsg, uint64, error)) {
+		fs := newBlocksOf(t, []string{"foo", "foo"}, []string{"foo"}, []string{"bar"})
+
+		fs.mu.RLock()
+		unlock := sync.OnceFunc(fs.mu.RUnlock)
+		defer unlock()
+		loaded := make(chan uint64, 1)
+		go func() {
+			_, seq, _ := load(fs, 2)
+			loaded <- seq
+		}()
+		// Nobody else asks for the write lock.
+		checkFor(t, 5*time.Second, time.Millisecond, func() error {
+			if fs.mu.TryRLock() {
+				fs.mu.RUnlock()
+				return errors.New("the search does not wait for the store's lock")
+			}
+			return nil
+		})
+		require_Len(t, len(loaded), 0)
+		unlock()
+		require_Equal(t, require_ChanRead(t, loaded, 5*time.Second), 4)
+	})
+}
+
 // Searches run while messages are stored, removed inside the stream and compacted away from its start. Each finds
 // the first match that was stored before it, and one that finds none names no sequence behind which one lies.
 func TestFileStoreLoadNextMsgWithConcurrentChanges(t *testing.T) {

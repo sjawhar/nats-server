@@ -10411,10 +10411,16 @@ func (w *blockWalk) blocks() iter.Seq2[*msgBlock, uint64] {
 				w.paused = true
 				return
 			}
-			// Stand behind whoever holds the store's lock before the next block, as countBlocks does.
-			fs.mu.Lock()
-			fs.mu.Unlock() //nolint:staticcheck // Only the wait counts.
+			// Stand behind whoever holds the store's lock before another block, as countBlocks does. Not at the end,
+			// where the searches of many consumers meet: a message would be stored only behind all of them. If mb itself
+			// comes next, a message was stored in it, so a writer has passed.
 			fs.mu.RLock()
+			if _, nmb := fs.selectMsgBlockWithIndex(max(w.next, fs.state.FirstSeq)); nmb != nil && nmb != mb {
+				fs.mu.RUnlock()
+				fs.mu.Lock()
+				fs.mu.Unlock() //nolint:staticcheck // Only the wait counts.
+				fs.mu.RLock()
+			}
 		}
 		w.last, w.stop = fs.state.LastSeq, fs.closing || fs.isClosed()
 		fs.mu.RUnlock()
