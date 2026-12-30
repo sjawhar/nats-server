@@ -214,6 +214,8 @@ func NewAuthTest(t *testing.T, config string, authHandler nats.MsgHandler, clien
 	a.authClient = a.ConnectCallout(clientOptions...)
 	_, err = a.authClient.Subscribe(AuthCalloutSubject, authHandler)
 	require_NoError(t, err)
+	// Another connection can overtake a subscription that is only buffered.
+	require_NoError(t, a.authClient.Flush())
 	return a
 }
 
