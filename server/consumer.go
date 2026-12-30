@@ -451,7 +451,7 @@ type consumer struct {
 	client            *client
 	sysc              *client
 	sid               int
-	name              string
+	name              string // Immutable, set before the stream has the consumer. Read without o.mu.
 	stream            string
 	sseq              uint64             // next stream sequence
 	subjf             subjectFilters     // subject filters and their sequences
@@ -6832,10 +6832,7 @@ func (o *consumer) isPullMode() bool {
 
 // Name returns the name of this consumer.
 func (o *consumer) String() string {
-	o.mu.RLock()
-	n := o.name
-	o.mu.RUnlock()
-	return n
+	return o.name
 }
 
 func createConsumerName() string {

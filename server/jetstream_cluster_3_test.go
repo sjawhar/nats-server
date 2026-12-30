@@ -9331,6 +9331,67 @@ func TestJetStreamClusterCheckForOrphansDoesntDeleteDirectConsumers(t *testing.T
 	require_Equal(t, mset.numDirectConsumers(), 1)
 }
 
+// The check for orphans keeps the JetStream lock, which deliveries and new consumers need too. So it waits for no consumer.
+func TestJetStreamClusterCheckForOrphansDoesNotWaitForBusyConsumer(t *testing.T) {
+	c := createJetStreamClusterExplicit(t, "R3S", 3)
+	defer c.shutdown()
+
+	// This server leads all, so it has to deliver and to create. With replicas, since only then a delivery needs that lock.
+	leader := c.leader()
+	nc, js := jsClientConnect(t, leader)
+	defer nc.Close()
+	_, err := js.AddStream(&nats.StreamConfig{Name: "TEST", Subjects: []string{"foo"}, Replicas: 3})
+	require_NoError(t, err)
+	c.stepDownStreamLeader(nc, globalAccountName, "TEST", leader)
+	for _, name := range []string{"BUSY", "OTHER"} {
+		_, err = js.AddConsumer("TEST", &nats.ConsumerConfig{Durable: name, AckPolicy: nats.AckExplicitPolicy})
+		require_NoError(t, err)
+		c.stepDownConsumerLeader(nc, globalAccountName, "TEST", name, leader)
+	}
+	require_Equal(t, c.leader(), leader)
+	sub, err := js.PullSubscribe("foo", "OTHER", nats.Bind("TEST", "OTHER"))
+	require_NoError(t, err)
+	create, err := json.Marshal(&CreateConsumerRequest{
+		Stream: "TEST",
+		Config: ConsumerConfig{Durable: "NEW", AckPolicy: AckExplicit},
+	})
+	require_NoError(t, err)
+
+	mset, err := leader.globalAccount().lookupStream("TEST")
+	require_NoError(t, err)
+	o := mset.lookupConsumer("BUSY")
+	require_NotNil(t, o)
+	// Otherwise there is no check.
+	sjs := leader.getJetStream()
+	require_True(t, sjs.getMetaGroup().Healthy())
+
+	o.mu.Lock()
+	release := sync.OnceFunc(o.mu.Unlock)
+	defer release()
+	checked := make(chan struct{})
+	go func() {
+		defer close(checked)
+		sjs.checkForOrphans()
+	}()
+	// Give it time to come to the consumers. Then it is through, or waits for the busy one.
+	select {
+	case <-checked:
+	case <-time.After(500 * time.Millisecond):
+	}
+
+	require_NoError(t, nc.Publish("foo", nil))
+	if _, err := sub.Fetch(1, nats.MaxWait(time.Second)); err != nil {
+		t.Errorf("a delivery to another consumer waited for the check: %v", err)
+	}
+	if _, err := nc.Request(fmt.Sprintf(JSApiDurableCreateT, "TEST", "NEW"), create, time.Second); err != nil {
+		t.Errorf("a new consumer waited for the check: %v", err)
+	}
+	release()
+	require_ChanRead(t, checked, 5*time.Second)
+	require_NotNil(t, mset.lookupConsumer("BUSY"))
+	require_Equal(t, c.leader(), leader)
+}
+
 func TestJetStreamClusterConsumerAssignmentsOrInflightSeqWithInflightStream(t *testing.T) {
 	const acc, stream, consumer = "A", "S", "C"
 	js := &jetStream{cluster: &jetStreamCluster{
