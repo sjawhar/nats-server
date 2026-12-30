@@ -2875,7 +2875,7 @@ func (a *Account) SetServiceExportAllowTrace(export string, allowTrace bool) err
 
 // This is for internal service import responses.
 func (a *Account) addRespServiceImport(dest *Account, to string, osi *serviceImport, tracking bool, header http.Header, mt *msgTrace) *serviceImport {
-	nrr := string(osi.acc.newServiceReply(tracking))
+	nrr := string(a.newServiceReply(tracking))
 
 	dest.mu.Lock()
 	osiSe, osiLat, osiRT, osiShare := osi.se, osi.latency, osi.rt, osi.share

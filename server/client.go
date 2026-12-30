@@ -4864,16 +4864,17 @@ func (c *client) handleGWReplyMap(msg []byte) bool {
 }
 
 // Used to setup the response map for a service import request that has a reply subject.
-func (c *client) setupResponseServiceImport(acc *Account, si *serviceImport, hasLatency, tracking bool, header http.Header) *serviceImport {
-	rsi := si.acc.addRespServiceImport(acc, string(c.pa.reply), si, tracking, header, nil)
+// The caller read `siAcc`, the account of `si`, under the lock of `acc`.
+func (c *client) setupResponseServiceImport(acc, siAcc *Account, si *serviceImport, hasLatency, tracking bool, header http.Header) *serviceImport {
+	rsi := siAcc.addRespServiceImport(acc, string(c.pa.reply), si, tracking, header, nil)
 	if hasLatency {
 		if c.rtt == 0 {
 			// We have a service import that we are tracking but have not established RTT.
 			c.sendRTTPing()
 		}
-		si.acc.mu.Lock()
+		siAcc.mu.Lock()
 		rsi.rc = c
-		si.acc.mu.Unlock()
+		siAcc.mu.Unlock()
 	}
 	return rsi
 }
@@ -5237,7 +5238,7 @@ func (c *client) processServiceImport(si *serviceImport, acc *Account, msg []byt
 		// TODO(dlc) - Formalize as a service import option for reply rewrite.
 		// For now we can't do $JS.ACK since that breaks pull consumers across accounts.
 		if !bytes.HasPrefix(c.pa.reply, []byte(jsAckPre)) {
-			if rsi = c.setupResponseServiceImport(acc, si, siLat != nil, tracking, headers); rsi != nil {
+			if rsi = c.setupResponseServiceImport(acc, siAcc, si, siLat != nil, tracking, headers); rsi != nil {
 				nrr = []byte(rsi.from)
 			}
 		} else {
@@ -5397,7 +5398,7 @@ func (c *client) processServiceImport(si *serviceImport, acc *Account, msg []byt
 			// here is safe.
 			dest := mt.dest
 			defer func() { mt.dest = dest }()
-			mtrsi, msg = mt.setupResponseServiceImport(c, acc, si, msg)
+			mtrsi, msg = mt.setupResponseServiceImport(c, acc, siAcc, si, msg)
 		}
 	}
 

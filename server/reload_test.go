@@ -10862,3 +10862,44 @@ func TestConfigReloadGlobalAccountWithoutJetStreamWarns(t *testing.T) {
 	reload(`jetstream: disabled`)
 	require_False(t, warned())
 }
+
+// The race detector finds a request that reads a service import while a reload updates it.
+func TestConfigReloadServiceImportDuringRequests(t *testing.T) {
+	storeDir := t.TempDir()
+	content := func(i int) string {
+		return fmt.Sprintf(`
+			listen: 127.0.0.1:-1
+			jetstream: { max_mem_store: 64MB, max_file_store: 64MB, store_dir: %q }
+			authorization { users = [ { user: a, password: pwd }, { user: b, password: "pwd%d" } ] }
+		`, storeDir, i)
+	}
+	conf := createConfFile(t, []byte(content(0)))
+	s, _ := RunServerWithConfig(conf)
+	defer s.Shutdown()
+
+	nc := natsConnect(t, s.ClientURL(), nats.UserInfo("a", "pwd"))
+	defer nc.Close()
+	js, err := nc.JetStream()
+	require_NoError(t, err)
+
+	done, failed := make(chan struct{}), make(chan error, 1)
+	go func() {
+		defer close(failed)
+		for {
+			select {
+			case <-done:
+				return
+			default:
+			}
+			if _, err := js.AccountInfo(); err != nil {
+				failed <- err
+				return
+			}
+		}
+	}()
+	for i := range 100 {
+		reloadUpdateConfig(t, s, conf, content(i+1))
+	}
+	close(done)
+	require_NoError(t, <-failed)
+}

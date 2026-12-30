@@ -823,11 +823,12 @@ func (t *msgTrace) sendEvent() {
 	t.srv.sendInternalAccountSysMsg(t.acc, t.dest, &t.event.Server, t.event, t.ct)
 }
 
-func (t *msgTrace) setupResponseServiceImport(c *client, acc *Account, si *serviceImport, msg []byte) (*serviceImport, []byte) {
-	rsi := si.acc.addRespServiceImport(acc, t.dest, si, false, nil, t)
+// The caller read `siAcc`, the account of `si`, under the lock of `acc`.
+func (t *msgTrace) setupResponseServiceImport(c *client, acc, siAcc *Account, si *serviceImport, msg []byte) (*serviceImport, []byte) {
+	rsi := siAcc.addRespServiceImport(acc, t.dest, si, false, nil, t)
 	t.dest = rsi.from
 	t.siMu.Lock()
-	t.si = append(t.si, &msgTraceServiceImport{rsi, si.acc})
+	t.si = append(t.si, &msgTraceServiceImport{rsi, siAcc})
 	t.siMu.Unlock()
 	return rsi, c.setHeader(MsgTraceDest, t.dest, msg)
 }
