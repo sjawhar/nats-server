@@ -2218,7 +2218,8 @@ func (s *Server) jsStreamInfoRequest(sub *subscription, c *client, a *Account, s
 				// We know we are a member here, if this group is new and we are preferred allow us to answer.
 				// Also, we have seen cases where rg.node is nil at this point,
 				// so check explicitly and bail if that is the case.
-				bail = rg.Preferred != ourID || (rg.node != nil && time.Since(rg.node.Created()) > lostQuorumInterval)
+				bail = rg.Preferred != ourID ||
+					(rg.node != nil && (rg.node.State() == Closed || time.Since(rg.node.Created()) > lostQuorumInterval))
 			}
 			js.mu.RUnlock()
 			if bail {

@@ -1613,6 +1613,10 @@ func (js *jetStream) isGroupLeaderless(rg *raftGroup) bool {
 	}
 	node := rg.node
 	js.mu.RUnlock()
+	// A closed node doesn't hear of a new leader, so it can't tell. A member closes it after a write error, for example.
+	if node.State() == Closed {
+		return false
+	}
 	// If we don't have a leader.
 	if node.Leaderless() {
 		// Threshold for jetstream startup.

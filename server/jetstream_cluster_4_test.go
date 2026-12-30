@@ -14536,3 +14536,171 @@ func TestJetStreamClusterJetStreamLockIsFreeBeforeFirstCampaign(t *testing.T) {
 	require_Equal(t, node.State(), Closed)
 	require_Equal(t, node.Term(), 0)
 }
+
+// A member closes the Raft node of a stream or consumer after a write error. It then hears of no new leader, so it can't
+// tell whether the group has one.
+func TestJetStreamClusterFailedMemberDoesNotAnswerForItsGroup(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		consumer bool
+	}{
+		{"Stream", false},
+		{"Consumer", true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			c := createJetStreamClusterExplicit(t, "R3S", 3)
+			defer c.shutdown()
+
+			nc, js := jsClientConnect(t, c.randomServer())
+			defer nc.Close()
+
+			_, err := js.AddStream(&nats.StreamConfig{Name: "TEST", Subjects: []string{"foo"}, Replicas: 3})
+			require_NoError(t, err)
+			_, err = js.AddConsumer("TEST", &nats.ConsumerConfig{Durable: "C", AckPolicy: nats.AckExplicitPolicy, Replicas: 3})
+			require_NoError(t, err)
+			for range 20 {
+				_, err = js.Publish("foo", nil)
+				require_NoError(t, err)
+			}
+			c.waitOnAllCurrent()
+
+			leader := func() *Server { return c.streamLeader(globalAccountName, "TEST") }
+			if test.consumer {
+				leader = func() *Server { return c.consumerLeader(globalAccountName, "TEST", "C") }
+			}
+			failed := leader()
+			require_NotNil(t, failed)
+			mset, err := failed.globalAccount().lookupStream("TEST")
+			require_NoError(t, err)
+
+			// The clients stay connected to the member that fails.
+			nc.Close()
+			nc, js = jsClientConnect(t, failed)
+			defer nc.Close()
+			snc, _ := jsClientConnect(t, failed, nats.UserInfo("admin", "s3cr3t!"))
+			defer snc.Close()
+
+			node := mset.raftNode().(*raft)
+			if test.consumer {
+				// An entry in the log would fail on all members.
+				node = mset.lookupConsumer("C").raftNode().(*raft)
+				_, _, applied := node.Progress()
+				node.apply.push(newCommittedEntry(applied+1, []*Entry{newEntry(EntryNormal, []byte{255})}))
+			} else {
+				fs := mset.store.(*fileStore)
+				fs.mu.RLock()
+				lmb := fs.lmb
+				fs.mu.RUnlock()
+				lmb.mu.Lock()
+				lmb.mockWriteErr = true
+				lmb.mu.Unlock()
+			}
+			checkFor(t, 20*time.Second, 50*time.Millisecond, func() error {
+				if state := node.State(); state != Closed {
+					if !test.consumer {
+						// The write in the background fails first, and then the next message.
+						js.PublishAsync("foo", nil)
+					}
+					return fmt.Errorf("node is not closed: %v", state)
+				}
+				if s := leader(); s == nil || s == failed {
+					return errors.New("no new leader")
+				}
+				return nil
+			})
+			require_True(t, node.Leaderless())
+
+			// JetStream doesn't report a group without a leader shortly after it started.
+			for _, s := range c.servers {
+				sjs := s.getJetStream()
+				sjs.mu.Lock()
+				sjs.started = sjs.started.Add(-time.Minute)
+				sjs.mu.Unlock()
+			}
+
+			type answer struct {
+				Error   *ApiError    `json:"error"`
+				Cluster *ClusterInfo `json:"cluster"`
+			}
+			// Exactly one member must answer each request.
+			requireOneAnswerEach := func(nc *nats.Conn, subj string, body func(i int) string, check func(a answer)) {
+				t.Helper()
+				const requests = 10
+				inbox := nats.NewInbox()
+				sub, err := nc.SubscribeSync(inbox)
+				require_NoError(t, err)
+				defer sub.Unsubscribe()
+				for i := range requests {
+					require_NoError(t, nc.PublishRequest(subj, inbox, []byte(body(i))))
+				}
+				for range requests {
+					msg, err := sub.NextMsg(5 * time.Second)
+					require_NoError(t, err)
+					var a answer
+					require_NoError(t, json.Unmarshal(msg.Data, &a))
+					check(a)
+				}
+				// Some answers are delayed to let the leader answer first.
+				if msg, err := sub.NextMsg(errRespDelay + 250*time.Millisecond); err == nil {
+					t.Fatalf("Second answer to a request on %q: %s", subj, msg.Data)
+				}
+			}
+			empty := func(int) string { return _EMPTY_ }
+			seq := func(i int) string { return fmt.Sprintf(`{"seq":%d}`, i+1) }
+
+			byLeader := func(a answer) {
+				t.Helper()
+				if a.Error != nil {
+					t.Fatalf("The leader didn't answer: %v", a.Error)
+				}
+				if a.Cluster != nil {
+					require_Equal(t, a.Cluster.Leader, leader().Name())
+				}
+			}
+			getMsg := fmt.Sprintf(JSApiMsgGetT, "TEST")
+			consumerInfo := fmt.Sprintf(JSApiConsumerInfoT, "TEST", "C")
+			if test.consumer {
+				requireOneAnswerEach(nc, consumerInfo, empty, byLeader)
+			} else {
+				requireOneAnswerEach(nc, fmt.Sprintf(JSApiStreamInfoT, "TEST"), empty, byLeader)
+				requireOneAnswerEach(snc, fmt.Sprintf(clusterStreamInfoT, globalAccountName, "TEST"), empty, byLeader)
+				requireOneAnswerEach(nc, getMsg, seq, byLeader)
+				requireOneAnswerEach(nc, fmt.Sprintf(JSApiMsgDeleteT, "TEST"), seq, byLeader)
+				requireOneAnswerEach(nc, fmt.Sprintf(JSApiStreamPurgeT, "TEST"), empty, byLeader)
+			}
+
+			// The last healthy member still reports that the group has no leader.
+			leader().Shutdown()
+			c.waitOnLeader()
+			checkFor(t, 20*time.Second, 50*time.Millisecond, func() error {
+				for _, s := range c.servers {
+					if s == failed || !s.Running() {
+						continue
+					}
+					mset, err := s.globalAccount().lookupStream("TEST")
+					if err != nil {
+						return err
+					}
+					n := mset.raftNode()
+					if test.consumer {
+						n = mset.lookupConsumer("C").raftNode()
+					}
+					if !n.Leaderless() {
+						return errors.New("group still has a leader")
+					}
+				}
+				return nil
+			})
+			noLeader := func(a answer) {
+				t.Helper()
+				require_NotNil(t, a.Error)
+				require_Equal(t, a.Error.ErrCode, uint16(JSClusterNotAvailErr))
+			}
+			if test.consumer {
+				requireOneAnswerEach(nc, consumerInfo, empty, noLeader)
+			} else {
+				requireOneAnswerEach(nc, getMsg, seq, noLeader)
+			}
+		})
+	}
+}
