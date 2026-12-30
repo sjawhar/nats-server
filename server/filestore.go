@@ -207,9 +207,13 @@ type fileStore struct {
 	psim        *stree.SubjectTree[psi]
 	lateLblk    map[string]struct{} // Subjects whose lblk can be past their last block. One listed without need only costs a lookup.
 	tsl         int
-	wfsmu       sync.Mutex   // Only one writeFullState at a time to protect from overwrites.
-	wfsrun      atomic.Int64 // Is writeFullState already running? For timer check only
-	wfsadml     int          // writeFullState average dmap length, protected by wfsmu.
+	wfsmu       sync.Mutex    // Only one writeFullState at a time to protect from overwrites.
+	wfsrun      atomic.Int64  // Is writeFullState already running? For timer check only
+	wfsadml     int           // writeFullState average dmap length, protected by wfsmu.
+	gone        atomic.Uint64 // Goes up whenever messages are removed or lost, as index.db can still name one as the last of its subject.
+	idxMu       sync.Mutex    // Held while index.db is created or removed. Protects the two below. Taken after all other locks.
+	idxGone     uint64        // The count of gone from before index.db was put together. Changing it needs wfsmu as well.
+	idxMin      uint64        // An index.db from before this count of gone must not be created any more.
 	hh          *highwayhash.Digest64
 	qch         chan struct{}
 	fsld        chan struct{}
@@ -1782,6 +1786,8 @@ func (mb *msgBlock) rebuildStateLocked() (*LostStreamData, []uint64, error) {
 // Lock should be held.
 func (mb *msgBlock) markLost() {
 	mb.lostTo.Store(max(mb.lostTo.Load(), atomic.LoadUint64(&mb.last.seq)))
+	// The next index.db must not name them, even if nothing else has changed.
+	mb.fs.gone.Add(1)
 }
 
 // Lock should be held.
@@ -2253,6 +2259,9 @@ func (fs *fileStore) recoverFullState() (rerr error) {
 					psi.lblk = uint32(lblk)
 					if lblk&lateLblkBit != 0 {
 						fs.markLateLblk(subj)
+					}
+					if last := lblk >> savedLastShift; last > 0 {
+						psi.last = state.FirstSeq + last - 1
 					}
 				} else {
 					psi.lblk = psi.fblk
@@ -6618,6 +6627,8 @@ func (fs *fileStore) removePerSubject(subj string, n, seq uint64) uint64 {
 	// We do not update sense of fblk here but will do so when we resolve during lookup.
 	bsubj := stringToBytes(subj)
 	if info, ok := fs.psim.Find(bsubj); ok {
+		// They can be the last ones in index.db, even if later ones have come since.
+		fs.gone.Add(1)
 		// The last message can be one of them.
 		if atomic.LoadUint64(&info.last) <= seq {
 			atomic.StoreUint64(&info.last, 0)
@@ -6809,6 +6820,9 @@ func (fs *fileStore) removeMsgFromBlock(mb *msgBlock, seq uint64, secure, viaLim
 				return false, err
 			}
 		}
+		// The tombstone can still wait for its flush, so it doesn't tell yet that index.db is outdated.
+		fs.gone.Add(1)
+		fs.dropOutdatedIndex()
 		// Grab record info, but use the pre-computed record length.
 		ri, _, _, err := mb.slotInfo(int(seq - mb.cache.fseq))
 		if err != nil {
@@ -7116,6 +7130,8 @@ func (mb *msgBlock) compactWithFloor(floor uint64, fsDmap *interiorDeletes) erro
 
 	// Close FDs first.
 	mb.closeFDsLocked()
+
+	mb.fs.dropOutdatedIndex()
 
 	// We will write to a new file and mv/rename it in case of failure.
 	mfn := filepath.Join(mb.fs.fcfg.StoreDir, msgDir, fmt.Sprintf(newScan, mb.index))
@@ -8932,7 +8948,8 @@ func (fs *fileStore) syncBlocks() {
 			fs.mu.RLock()
 			mb.mu.Lock()
 			// If the block has already been removed in the meantime, we can simply skip.
-			if _, ok := fs.bim[mb.index]; !ok {
+			// Also if the store has closed it, as index.db is written then and has to stay.
+			if _, ok := fs.bim[mb.index]; !ok || mb.closed {
 				mb.mu.Unlock()
 				fs.mu.RUnlock()
 				continue
@@ -11957,6 +11974,8 @@ func (fs *fileStore) compactLocked(seq uint64) (purged, bytes uint64, err error)
 				smb.bek.XORKeyStream(nbuf, nbuf)
 			}
 
+			fs.dropOutdatedIndex()
+
 			// We will write to a new file and mv/rename it in case of failure.
 			sync := fs.syncAlways.Load() || fs.syncOnFlush.Load()
 			err = writeAtomically(fs.dios, smb.mfn, nbuf, defaultFilePerms, sync)
@@ -13215,9 +13234,15 @@ const (
 	fullStateVersion    = uint8(4) // What is the current version written out to index.db?
 )
 
-// lateLblkBit marks a subject's last block in index.db as one that can be too late. It's above the bits of a block's
-// index, where versions that don't know it drop it.
-const lateLblkBit = uint64(1) << 32
+// A subject's last block in index.db has more above the bits of a block's index. Versions that don't know it drop it.
+const (
+	// lateLblkBit marks a last block that can be too late.
+	lateLblkBit = uint64(1) << 32
+	// The bits from savedLastShift on hold the subject's last sequence, relative to the first sequence in the same file
+	// and plus one. They are zero if it isn't known, or if it's too far from the first.
+	savedLastShift = 33
+	maxSavedLast   = uint64(1)<<(64-savedLastShift) - 1
+)
 
 // This go routine periodically writes out our full stream state index.
 func (fs *fileStore) flushStreamStateLoop(qch, done chan struct{}) {
@@ -13268,11 +13293,51 @@ func (fs *fileStore) forceWriteFullState() error {
 	return fs._writeFullState(true)
 }
 
+// dropOutdatedIndex removes index.db if messages have gone since it was written. A block's file that no longer has them
+// must not get in place before that. After a kill the start would take index.db as current if nothing has been written
+// to the last block since, and with it a last sequence whose message is gone.
+func (fs *fileStore) dropOutdatedIndex() {
+	fs.idxMu.Lock()
+	defer fs.idxMu.Unlock()
+	if gone := fs.gone.Load(); gone != fs.idxGone {
+		fs.idxMin = gone
+		os.Remove(filepath.Join(fs.fcfg.StoreDir, msgDir, streamStreamStateFile))
+	}
+}
+
+// writeIndex writes index.db, unless a block's file no longer has messages that went after gone was as given. Then buf
+// can still name one of them, and it's up to the next write.
+// The wfsmu lock should be held.
+func (fs *fileStore) writeIndex(buf []byte, gone uint64) (written bool, err error) {
+	fs.dios.acquire()
+	defer fs.dios.release()
+
+	fs.idxMu.Lock()
+	if gone < fs.idxMin {
+		fs.idxMu.Unlock()
+		return false, nil
+	}
+	// Once it's open, dropOutdatedIndex can remove it, and what we write is gone as well.
+	fd, err := os.OpenFile(filepath.Join(fs.fcfg.StoreDir, msgDir, streamStreamStateFile), os.O_WRONLY|os.O_CREATE|os.O_TRUNC, defaultFilePerms)
+	if err == nil {
+		fs.idxGone = gone
+	}
+	fs.idxMu.Unlock()
+	if err != nil {
+		return false, err
+	}
+	_, err = fd.Write(buf)
+	if cerr := fd.Close(); err == nil {
+		err = cerr
+	}
+	return err == nil, err
+}
+
 // This will write the full binary state for the stream.
 // This plus everything new since last hash will be the total recovered state.
 // This state dump will have the following.
 // 1. Stream summary - Msgs, Bytes, First and Last (Sequence and Timestamp)
-// 2. PSIM - Per Subject Index Map - Tracks first and last blocks with subjects present.
+// 2. PSIM - Per Subject Index Map - Tracks first and last blocks with subjects present, and the last sequence if known.
 // 3. MBs - Index, Bytes, First and Last Sequence and Timestamps, and the deleted map (avl.seqset).
 // 4. Last block index and hash of record inclusive to this stream state.
 func (fs *fileStore) _writeFullState(force bool) error {
@@ -13297,7 +13362,8 @@ func (fs *fileStore) _writeFullState(force bool) error {
 
 	start := time.Now()
 	fs.mu.RLock()
-	if fs.dirty == 0 {
+	gone := fs.gone.Load()
+	if fs.dirty == 0 && gone == fs.idxGone {
 		fs.mu.RUnlock()
 		return nil
 	}
@@ -13368,7 +13434,8 @@ func (fs *fileStore) _writeFullState(force bool) error {
 	buf[0], buf[1] = fullStateMagic, fullStateVersion
 	buf = binary.AppendUvarint(buf, fs.state.Msgs)
 	buf = binary.AppendUvarint(buf, fs.state.Bytes)
-	buf = binary.AppendUvarint(buf, fs.state.FirstSeq)
+	firstSeq := fs.state.FirstSeq
+	buf = binary.AppendUvarint(buf, firstSeq)
 	buf = binary.AppendVarint(buf, timestampNormalized(fs.state.FirstTime))
 	buf = binary.AppendUvarint(buf, fs.state.LastSeq)
 	buf = binary.AppendVarint(buf, timestampNormalized(fs.state.LastTime))
@@ -13384,6 +13451,9 @@ func (fs *fileStore) _writeFullState(force bool) error {
 			lblk := uint64(psi.lblk)
 			if _, ok := fs.lateLblk[string(subj)]; ok {
 				lblk |= lateLblkBit
+			}
+			if _, last := fs.knownLastSeq(psi); last > 0 && last-firstSeq < maxSavedLast {
+				lblk |= (last - firstSeq + 1) << savedLastShift
 			}
 			buf = binary.AppendUvarint(buf, lblk)
 		})
@@ -13461,8 +13531,6 @@ func (fs *fileStore) _writeFullState(force bool) error {
 		buf = fs.aek.Seal(nonce, nonce, buf, nil)
 	}
 
-	fn := filepath.Join(fs.fcfg.StoreDir, msgDir, streamStreamStateFile)
-
 	// Need to have our own hasher here, as under a read lock we can't mutate the
 	// fs.hh safely.
 	key := sha256.Sum256([]byte(fs.cfg.Name))
@@ -13518,19 +13586,18 @@ func (fs *fileStore) _writeFullState(force bool) error {
 	}
 
 	// Write our update index.db
-	// Protect with dios.
-	fs.dios.acquire()
-	err := os.WriteFile(fn, buf, defaultFilePerms)
 	// if file system is not writable isPermissionError is set to true
-	fs.dios.release()
+	written, err := fs.writeIndex(buf, gone)
 	if err != nil {
 		return err
 	}
 
 	// Update dirty if successful.
-	fs.mu.Lock()
-	fs.dirty -= priorDirty
-	fs.mu.Unlock()
+	if written {
+		fs.mu.Lock()
+		fs.dirty -= priorDirty
+		fs.mu.Unlock()
+	}
 
 	// Attempt to write other index files, an error in one should not prevent the other from being written.
 	ttlErr := fs.writeTTLState()

@@ -14219,3 +14219,96 @@ func TestJetStreamClusterConsumerInfoOfBusyConsumerDoesNotDelayAPI(t *testing.T)
 		return nil
 	})
 }
+
+// A server that has just started and takes the lead answers the first write to each quiet subject without reading its old
+// block. All other writes of the stream would have to wait for each of them.
+func TestJetStreamClusterExpectedPerSubjectAfterRestartReadsNoBlock(t *testing.T) {
+	c := createJetStreamClusterExplicit(t, "R3S", 3)
+	defer c.shutdown()
+
+	nc, js := jsClientConnect(t, c.randomServer())
+	defer nc.Close()
+	_, err := js.AddStream(&nats.StreamConfig{Name: "TEST", Subjects: []string{"foo.*"}, Replicas: 3})
+	require_NoError(t, err)
+
+	const blocks, perBlock = 20, 10
+	last := make(map[string]uint64, blocks*perBlock)
+	store := func(s *Server) *fileStore {
+		t.Helper()
+		mset, err := s.globalAccount().lookupStream("TEST")
+		require_NoError(t, err)
+		return mset.store.(*fileStore)
+	}
+	for b := range blocks {
+		var seq uint64
+		for i := range perBlock {
+			subj := fmt.Sprintf("foo.%d-%d", b, i)
+			pa, err := js.Publish(subj, []byte("first"))
+			require_NoError(t, err)
+			last[subj], seq = pa.Sequence, pa.Sequence
+		}
+		for _, s := range c.servers {
+			fs := store(s)
+			checkFor(t, 5*time.Second, 5*time.Millisecond, func() error {
+				if lseq := fs.lastSeq(); lseq != seq {
+					return fmt.Errorf("%s is at %d, want %d", s.Name(), lseq, seq)
+				}
+				return nil
+			})
+			fs.mu.Lock()
+			_, err := fs.newMsgBlockForWrite()
+			fs.mu.Unlock()
+			require_NoError(t, err)
+		}
+	}
+	nc.Close()
+
+	c.waitOnStreamLeader(globalAccountName, "TEST")
+	s := c.randomNonStreamLeader(globalAccountName, "TEST")
+	s.Shutdown()
+	s.WaitForShutdown()
+	s = c.restartServer(s)
+	c.waitOnServerHealthz(s)
+	c.waitOnStreamCurrent(s, globalAccountName, "TEST")
+	mset, err := s.globalAccount().lookupStream("TEST")
+	require_NoError(t, err)
+	checkFor(t, 20*time.Second, 200*time.Millisecond, func() error {
+		c.waitOnStreamLeader(globalAccountName, "TEST")
+		sl := c.streamLeader(globalAccountName, "TEST")
+		if sl == s {
+			return nil
+		}
+		lmset, err := sl.globalAccount().lookupStream("TEST")
+		if err != nil {
+			return err
+		}
+		if err := lmset.raftNode().StepDown(mset.raftNode().ID()); err != nil {
+			return err
+		}
+		return fmt.Errorf("%s leads", sl.Name())
+	})
+
+	// The start has read the blocks for their message IDs, as they are that new.
+	fs := store(s)
+	fs.mu.Lock()
+	for _, mb := range fs.blks {
+		mb.mu.Lock()
+		if mb.pendingWriteSizeLocked() == 0 {
+			mb.fss = nil
+			mb.clearCacheAndOffset()
+		}
+		mb.mu.Unlock()
+	}
+	fs.mu.Unlock()
+	before := fs.cacheLoads()
+	nc, js = jsClientConnect(t, s)
+	defer nc.Close()
+	for subj, seq := range last {
+		_, err := js.Publish(subj, []byte("stale"), nats.ExpectLastSequencePerSubject(seq+1))
+		require_Error(t, err, NewJSStreamWrongLastSequenceError(seq))
+		_, err = js.Publish(subj, []byte("second"), nats.ExpectLastSequencePerSubject(seq))
+		require_NoError(t, err)
+	}
+	require_Equal(t, c.streamLeader(globalAccountName, "TEST"), s)
+	require_Equal(t, fs.cacheLoads()-before, 0)
+}
