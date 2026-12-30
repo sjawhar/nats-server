@@ -5392,8 +5392,19 @@ func (mset *stream) subscribeToStream() error {
 	return nil
 }
 
+// isFailedReplica returns whether a write error of the stream or of its Raft log keeps this replica from following its
+// group. It can miss newer messages then.
+// Lock should be held.
+func (mset *stream) isFailedReplica() bool {
+	node := mset.clusteredNode()
+	return node != nil && (mset.werr != nil || node.State() == Closed && node.GetWriteErr() != nil)
+}
+
 // Lock should be held.
 func (mset *stream) subscribeToDirect() error {
+	if mset.isFailedReplica() {
+		return nil
+	}
 	// We will make this listen on a queue group by default, which can allow mirrors to participate on opt-in basis.
 	if mset.directSub == nil {
 		dsubj := fmt.Sprintf(JSDirectMsgGetT, mset.cfg.Name)
@@ -5431,7 +5442,7 @@ func (mset *stream) unsubscribeToDirect() {
 
 // Lock should be held.
 func (mset *stream) subscribeToMirrorDirect() error {
-	if mset.cfg.Mirror == nil {
+	if mset.cfg.Mirror == nil || mset.isFailedReplica() {
 		return nil
 	}
 	mirrorName := mset.cfg.Mirror.Name

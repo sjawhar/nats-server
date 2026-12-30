@@ -4443,6 +4443,13 @@ func (js *jetStream) monitorStream(mset *stream, sa *streamAssignment, sendSnaps
 		// We might be closing during shutdown, don't pre-emptively stop here since we'll still want to install snapshots.
 		if mset != nil && !mset.closed.Load() {
 			n.Stop()
+			// The monitor also ends when the stream keeps one replica, which must go on answering direct reads.
+			mset.mu.Lock()
+			if mset.isFailedReplica() {
+				mset.unsubscribeToDirect()
+				mset.unsubscribeToMirrorDirect()
+			}
+			mset.mu.Unlock()
 		}
 	}()
 
