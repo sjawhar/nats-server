@@ -14,6 +14,7 @@
 package server
 
 import (
+	"cmp"
 	"context"
 	"crypto/fips140"
 	"crypto/tls"
@@ -30,6 +31,7 @@ import (
 	"reflect"
 	"regexp"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -628,6 +630,14 @@ type Options struct {
 	// Used to mark that we had a top level authorization block.
 	authBlockDefined bool
 
+	// Used to mark that the accounts block has the global account, and that it is there next to
+	// others but without a jetstream field, so that JetStream is off for it.
+	gaccInBlock     bool
+	gaccNoJetStream bool
+
+	// Mappings of the global account that replaced one with the same source.
+	gaccDupMappings []error
+
 	// configDigest represents the state of configuration.
 	configDigest string
 }
@@ -1179,6 +1189,13 @@ func (o *Options) processConfigFile(configFile string, m map[string]any) error {
 		}
 	}
 
+	// Post-process: the accounts block and top-level mappings share the global account. The config
+	// is walked in no fixed order, so servers with the same config would not all keep the same one
+	// of two mappings with the same source.
+	if o.gaccInBlock {
+		errors = append(errors, o.gaccDupMappings...)
+	}
+
 	if len(errors) > 0 || len(warnings) > 0 {
 		return &processConfigErr{
 			errors:   errors,
@@ -1240,9 +1257,7 @@ func (o *Options) processConfigFileLine(k string, v any, errors *[]error, warnin
 		o.LogtimeUTC = v.(bool)
 		trackExplicitVal(&o.inConfig, "LogtimeUTC", o.LogtimeUTC)
 	case "mappings", "maps":
-		gacc := NewAccount(globalAccountName)
-		o.Accounts = append(o.Accounts, gacc)
-		err := parseAccountMappings(tk, gacc, errors)
+		err := parseAccountMappings(tk, o.configuredGlobalAccount(), errors, &o.gaccDupMappings)
 		if err != nil {
 			*errors = append(*errors, err)
 			return
@@ -3626,6 +3641,30 @@ func isReservedAccount(name string) bool {
 	return name == globalAccountName
 }
 
+// isReservedAccountField reports whether the accounts block may set the field for the
+// global account. Its users stay in the authorization block.
+func isReservedAccountField(field string) bool {
+	switch strings.ToLower(field) {
+	case "jetstream", "exports", "imports", "mappings", "maps":
+		return true
+	}
+	return false
+}
+
+// configuredGlobalAccount returns the options' one entry for the global account, adding it
+// if there is none. Top-level mappings and the accounts block share it, and the config is
+// walked in no fixed order.
+func (o *Options) configuredGlobalAccount() *Account {
+	for _, acc := range o.Accounts {
+		if acc.Name == globalAccountName {
+			return acc
+		}
+	}
+	gacc := NewAccount(globalAccountName)
+	o.Accounts = append(o.Accounts, gacc)
+	return gacc
+}
+
 func parseAccountMapDest(v any, tk token, errors *[]error) (*MapDest, *configErr) {
 	// These should be maps.
 	mv, ok := v.(map[string]any)
@@ -3695,7 +3734,8 @@ func parseAccountMapDest(v any, tk token, errors *[]error) (*MapDest, *configErr
 }
 
 // parseAccountMappings is called to parse account mappings.
-func parseAccountMappings(v any, acc *Account, errors *[]error) error {
+// Mappings that replace one with the same source are added to dups, if not nil.
+func parseAccountMappings(v any, acc *Account, errors, dups *[]error) error {
 	var lt token
 	defer convertPanicToErrorList(&lt, errors)
 
@@ -3709,6 +3749,7 @@ func parseAccountMappings(v any, acc *Account, errors *[]error) error {
 		}
 		tk, v := unwrapValue(mv, &lt)
 
+		numMappings := len(acc.mappings)
 		switch vv := v.(type) {
 		case string:
 			if err := acc.AddMapping(subj, v.(string)); err != nil {
@@ -3749,6 +3790,12 @@ func parseAccountMappings(v any, acc *Account, errors *[]error) error {
 			err := &configErr{tk, fmt.Sprintf("Unknown type %T for mapping destination", vv)}
 			*errors = append(*errors, err)
 			continue
+		}
+
+		// The new mapping replaced one with the same source.
+		if dups != nil && len(acc.mappings) == numMappings {
+			err := &configErr{tk, fmt.Sprintf("Duplicate mapping for %q in account %q", subj, acc.Name)}
+			*dups = append(*dups, err)
 		}
 	}
 
@@ -3858,6 +3905,8 @@ func parseAccounts(v any, opts *Options, errors *[]error, warnings *[]error) err
 		importServices []*importService
 		exportStreams  []*export
 		exportServices []*export
+		gacc           *Account // The global account, if the block has it.
+		gaccJSTk       token    // Its jetstream field, if it has one.
 		lt             token
 	)
 	defer convertPanicToErrorList(&lt, errors)
@@ -3907,21 +3956,31 @@ func parseAccounts(v any, opts *Options, errors *[]error, warnings *[]error) err
 				*errors = append(*errors, err)
 				continue
 			}
-			if isReservedAccount(aname) {
-				err := &configErr{tk, fmt.Sprintf("%q is a Reserved Account", aname)}
-				*errors = append(*errors, err)
-				continue
-			}
 			var (
 				users   []*User
 				nkeyUsr []*NkeyUser
 				usersTk token
+				acc     *Account
 			)
-			acc := NewAccount(aname)
-			opts.Accounts = append(opts.Accounts, acc)
+			reserved := isReservedAccount(aname)
+			if reserved {
+				acc = opts.configuredGlobalAccount()
+				gacc = acc
+				opts.gaccInBlock = true
+			} else {
+				acc = NewAccount(aname)
+				opts.Accounts = append(opts.Accounts, acc)
+			}
 
 			for k, v := range mv {
 				tk, mv := unwrapValue(v, &lt)
+				if reserved && !isReservedAccountField(k) {
+					if !tk.IsUsedVariable() {
+						err := &configErr{tk, fmt.Sprintf("%q can not be set for the Reserved Account %q", k, aname)}
+						*errors = append(*errors, err)
+					}
+					continue
+				}
 				switch strings.ToLower(k) {
 				case "nkey":
 					nk, ok := mv.(string)
@@ -3948,6 +4007,9 @@ func parseAccounts(v any, opts *Options, errors *[]error, warnings *[]error) err
 					exportStreams = append(exportStreams, streams...)
 					exportServices = append(exportServices, services...)
 				case "jetstream":
+					if reserved {
+						gaccJSTk = tk
+					}
 					err := parseJetStreamForAccount(mv, acc, errors)
 					if err != nil {
 						*errors = append(*errors, err)
@@ -3969,7 +4031,11 @@ func parseAccounts(v any, opts *Options, errors *[]error, warnings *[]error) err
 					}
 					acc.defaultPerms = permissions
 				case "mappings", "maps":
-					err := parseAccountMappings(tk, acc, errors)
+					var dups *[]error
+					if reserved {
+						dups = &opts.gaccDupMappings
+					}
+					err := parseAccountMappings(tk, acc, errors, dups)
 					if err != nil {
 						*errors = append(*errors, err)
 						continue
@@ -4050,6 +4116,21 @@ func parseAccounts(v any, opts *Options, errors *[]error, warnings *[]error) err
 	// Bail already if there are previous errors.
 	if len(*errors) > 0 {
 		return nil
+	}
+
+	if gacc != nil && gacc.jsLimits == nil {
+		// Same as globalAccountOnly().
+		sysName := cmp.Or(opts.SystemAccount, DEFAULT_SYSTEM_ACCOUNT)
+		alone := !slices.ContainsFunc(opts.Accounts, func(a *Account) bool {
+			return a != gacc && a.Name != sysName
+		})
+		if alone && gaccJSTk != nil {
+			// The server would turn it on regardless.
+			err := &configErr{gaccJSTk, fmt.Sprintf("JetStream can not be disabled for the Reserved Account %q without other accounts", gacc.Name)}
+			*errors = append(*errors, err)
+			return nil
+		}
+		opts.gaccNoJetStream = !alone && gaccJSTk == nil
 	}
 
 	// Parse Imports and Exports here after all accounts defined.

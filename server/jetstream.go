@@ -906,6 +906,11 @@ func (s *Server) configAllJetStreamAccounts(tq chan<- func()) error {
 		return nil
 	}
 
+	if s.getOpts().gaccNoJetStream {
+		s.Warnf("JetStream is off for account %q: the accounts block has it next to other accounts, but without a jetstream field",
+			globalAccountName)
+	}
+
 	// Snapshot into our own list. Might not be needed.
 	s.mu.RLock()
 	if s.sys != nil {

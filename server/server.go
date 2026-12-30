@@ -1350,16 +1350,34 @@ func (s *Server) configureAccounts(reloading bool) (map[string]struct{}, error) 
 	// account and hence no sublist, so will panic on inbound message.
 	siMap := make(map[*Account][][]byte)
 
+	// The service imports that the server itself adds to an account are from this one.
+	var sacc *Account
+	if s.sys != nil {
+		sacc = s.sys.account
+	}
+
 	// Check opts and walk through them. We need to copy them here
 	// so that we do not keep a real one sitting in the options.
 	for _, acc := range opts.Accounts {
 		var a *Account
 		create := true
-		// For the global account, we want to skip the reload process
-		// and fall back into the "create" case which will in that
-		// case really be just an update (shallowCopy will make sure
-		// that mappings are copied over).
-		if reloading && acc.Name != globalAccountName {
+		update := reloading
+		// Track old mappings if global account.
+		var oldGMappings []*mapping
+		if acc.Name == globalAccountName {
+			s.gacc.mu.RLock()
+			oldGMappings = append(oldGMappings, s.gacc.mappings...)
+			s.gacc.mu.RUnlock()
+			// For the global account, we want to skip the reload process
+			// and fall back into the "create" case which will in that
+			// case really be just an update (shallowCopy will make sure
+			// that mappings are copied over). Only imports from the config
+			// need the reload process, which also drops the subscriptions
+			// of the system imports, for JetStream among others, until
+			// they are added again.
+			update = reloading && (s.gacc.hasImportsNotFrom(sacc) || acc.hasImportsNotFrom(sacc))
+		}
+		if update {
 			if ai, ok := s.accounts.Load(acc.Name); ok {
 				a = ai.(*Account)
 				// Before updating the account, check if stream imports have changed.
@@ -1393,14 +1411,9 @@ func (s *Server) configureAccounts(reloading bool) (map[string]struct{}, error) 
 				create = false
 			}
 		}
-		// Track old mappings if global account.
-		var oldGMappings []*mapping
 		if create {
 			if acc.Name == globalAccountName {
 				a = s.gacc
-				a.mu.Lock()
-				oldGMappings = append(oldGMappings, a.mappings...)
-				a.mu.Unlock()
 			} else {
 				a = NewAccount(acc.Name)
 			}
@@ -1415,11 +1428,9 @@ func (s *Server) configureAccounts(reloading bool) (map[string]struct{}, error) 
 			// existing-account path above, so none of the service imports copied
 			// by shallowCopy would get a subscription (the ones added by
 			// registerSystemImports are subscribed there). Queue it for the same
-			// pass as the existing accounts. The global account is left out: it
-			// is updated in place, so its previous import subscriptions are never
-			// collected for unsubscribing and queueing it here would subscribe
-			// them twice.
-			if reloading && acc.Name != globalAccountName && len(acc.imports.services) > 0 {
+			// pass as the existing accounts. The global account has no imports
+			// here, or it would have been updated above.
+			if reloading && len(acc.imports.services) > 0 {
 				// No sids: there is nothing to unsubscribe for this account yet.
 				siMap[a] = nil
 			}

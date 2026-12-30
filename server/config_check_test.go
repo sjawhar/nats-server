@@ -692,18 +692,19 @@ func TestConfigCheck(t *testing.T) {
 			errorPos:  5,
 		},
 		{
-			name: "when accounts block defines a global account",
+			name: "when accounts block defines users of the global account",
 			config: `
 		http_port = 8222
 
 		accounts {
                   $G = {
+                    users = []
                   }
 		}
 				`,
-			err:       errors.New(`"$G" is a Reserved Account`),
-			errorLine: 5,
-			errorPos:  19,
+			err:       errors.New(`"users" can not be set for the Reserved Account "$G"`),
+			errorLine: 6,
+			errorPos:  21,
 		},
 		{
 			name: "when accounts block uses an invalid public key",

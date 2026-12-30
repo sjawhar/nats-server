@@ -3387,6 +3387,26 @@ func (a *Account) isIssuerClaimTrusted(claims *jwt.ActivationClaims) bool {
 	return ok && scope == nil
 }
 
+// Returns true if `a` has a stream import, or a service import from an account
+// other than `ea`.
+// Acquires `a` read lock.
+func (a *Account) hasImportsNotFrom(ea *Account) bool {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+
+	if len(a.imports.streams) > 0 {
+		return true
+	}
+	for _, sis := range a.imports.services {
+		for _, si := range sis {
+			if si.acc != ea {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // Returns true if `a` and `b` stream imports are the same. Note that the
 // check is done with the account's name, not the pointer. This is used
 // during config reload where we are comparing current and new config

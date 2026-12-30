@@ -10672,3 +10672,193 @@ func TestLookupExpiredAccountNotRevivedBySameClaimShortcut(t *testing.T) {
 	_, err = s.LookupAccount(expAccPub)
 	require_Error(t, err, ErrAccountExpired)
 }
+
+// Runs a server with the global account in its accounts block, next to an account SVC. The returned function
+// reloads it with other fields for the global account.
+func runReloadServerWithGlobalAccount(t *testing.T, fields string) (*Server, func(fields string)) {
+	t.Helper()
+	storeDir := t.TempDir()
+	content := func(fields string) string {
+		return fmt.Sprintf(`
+			listen: 127.0.0.1:-1
+			jetstream: { max_mem_store: 64MB, max_file_store: 64MB, store_dir: %q }
+			authorization { users = [ { user: g, password: pwd } ] }
+			accounts {
+				$G {
+					%s
+				}
+				SVC {
+					users = [ { user: svc, password: pwd } ]
+					exports = [ { service: "svc.one" }, { service: "svc.two" }, { stream: "feed.>" } ]
+				}
+			}
+		`, storeDir, fields)
+	}
+	conf := createConfFile(t, []byte(content(fields)))
+	_, err := ProcessConfigFile(conf)
+	require_NoError(t, err)
+	s, _ := RunServerWithConfig(conf)
+	return s, func(fields string) {
+		t.Helper()
+		reloadUpdateConfig(t, s, conf, content(fields))
+	}
+}
+
+func TestConfigReloadGlobalAccountImports(t *testing.T) {
+	s, reload := runReloadServerWithGlobalAccount(t, "jetstream: enabled")
+	defer s.Shutdown()
+
+	svc := natsConnect(t, s.ClientURL(), nats.UserInfo("svc", "pwd"))
+	defer svc.Close()
+	natsSub(t, svc, "svc.*", func(m *nats.Msg) { m.Respond([]byte("svc")) })
+	natsFlush(t, svc)
+
+	nc := natsConnect(t, s.ClientURL(), nats.UserInfo("g", "pwd"))
+	defer nc.Close()
+	js, err := nc.JetStream()
+	require_NoError(t, err)
+	_, err = js.AddStream(&nats.StreamConfig{Name: "TEST", Subjects: []string{"foo"}})
+	require_NoError(t, err)
+	feed := natsSubSync(t, nc, "feed.foo")
+	natsFlush(t, nc)
+
+	answers := func(subj string) (n int) {
+		t.Helper()
+		inbox := nats.NewInbox()
+		sub := natsSubSync(t, nc, inbox)
+		defer sub.Unsubscribe()
+		require_NoError(t, nc.PublishRequest(subj, inbox, nil))
+		for {
+			m, err := sub.NextMsg(250 * time.Millisecond)
+			if errors.Is(err, nats.ErrTimeout) || errors.Is(err, nats.ErrNoResponders) {
+				return n
+			}
+			require_NoError(t, err)
+			if m.Header.Get("Status") != "503" {
+				n++
+			}
+		}
+	}
+	check := func(one, two, feeds int) {
+		t.Helper()
+		require_Equal(t, answers(fmt.Sprintf(JSApiStreamInfoT, "TEST")), 1)
+		require_Equal(t, answers("$SYS.REQ.USER.INFO"), 1)
+		require_Equal(t, answers("svc.one"), one)
+		require_Equal(t, answers("svc.two"), two)
+		natsPub(t, svc, "feed.foo", nil)
+		natsFlush(t, svc)
+		for range feeds {
+			natsNexMsg(t, feed, time.Second)
+		}
+		_, err := feed.NextMsg(100 * time.Millisecond)
+		require_Error(t, err, nats.ErrTimeout)
+	}
+	check(0, 0, 0)
+
+	for range 3 {
+		reload(`
+			jetstream: enabled
+			imports = [
+				{ service: { account: SVC, subject: "svc.one" } }
+				{ stream: { account: SVC, subject: "feed.>" } }
+			]
+		`)
+		check(1, 0, 1)
+	}
+	reload(`
+		jetstream: enabled
+		imports = [ { service: { account: SVC, subject: "svc.two" } } ]
+	`)
+	check(0, 1, 0)
+	reload("jetstream: enabled")
+	check(0, 0, 0)
+}
+
+func TestConfigReloadGlobalAccountKeepsJetStreamAPI(t *testing.T) {
+	s, reload := runReloadServerWithGlobalAccount(t, "jetstream: enabled")
+	defer s.Shutdown()
+
+	nc := natsConnect(t, s.ClientURL(), nats.UserInfo("g", "pwd"))
+	defer nc.Close()
+	js, err := nc.JetStream()
+	require_NoError(t, err)
+	_, err = js.AddStream(&nats.StreamConfig{Name: "TEST", Subjects: []string{"foo"}})
+	require_NoError(t, err)
+
+	done, failed := make(chan struct{}), make(chan error, 1)
+	go func() {
+		defer close(failed)
+		for {
+			select {
+			case <-done:
+				return
+			default:
+			}
+			if _, err := js.StreamInfo("TEST"); err != nil {
+				failed <- err
+				return
+			}
+		}
+	}()
+	for i := range 25 {
+		reload(fmt.Sprintf(`
+			jetstream: enabled
+			exports = [ { service: "info.%d" } ]
+		`, i))
+	}
+	close(done)
+	require_NoError(t, <-failed)
+}
+
+func TestConfigReloadGlobalAccountJetStreamLimits(t *testing.T) {
+	limit := func(maxStore int64) string { return fmt.Sprintf("jetstream { max_store: %d }", maxStore) }
+	s, reload := runReloadServerWithGlobalAccount(t, limit(32*1024*1024))
+	defer s.Shutdown()
+
+	nc := natsConnect(t, s.ClientURL(), nats.UserInfo("g", "pwd"))
+	defer nc.Close()
+	js, err := nc.JetStream()
+	require_NoError(t, err)
+	check := func(maxStore int64) {
+		t.Helper()
+		ai, err := js.AccountInfo()
+		require_NoError(t, err)
+		require_Equal(t, ai.Limits.MaxStore, maxStore)
+	}
+	check(32 * 1024 * 1024)
+	reload(limit(32 * 1024 * 1024))
+	check(32 * 1024 * 1024)
+	reload(limit(16 * 1024 * 1024))
+	check(16 * 1024 * 1024)
+}
+
+func TestConfigReloadGlobalAccountWithoutJetStreamWarns(t *testing.T) {
+	// With command line flags from an earlier test, a reload replaces the logger.
+	FlagSnapshot = nil
+	s, reload := runReloadServerWithGlobalAccount(t, "jetstream: enabled")
+	defer s.Shutdown()
+	l := &captureWarnLogger{warn: make(chan string, 100)}
+	s.SetLogger(l, false, false)
+
+	warned := func() bool {
+		for {
+			select {
+			case w := <-l.warn:
+				if strings.Contains(w, `JetStream is off for account "$G"`) {
+					return true
+				}
+			default:
+				return false
+			}
+		}
+	}
+	reload(`
+		jetstream: enabled
+		exports = [ { service: "info" } ]
+	`)
+	require_False(t, warned())
+	reload(`exports = [ { service: "info" } ]`)
+	require_True(t, warned())
+	reload(`jetstream: disabled`)
+	require_False(t, warned())
+}

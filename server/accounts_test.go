@@ -2352,8 +2352,8 @@ func TestAccountGlobalDefault(t *testing.T) {
 		t.Fatalf("Expected error trying to create a new reserved account")
 	}
 
-	// Make sure we can not define one in a config file either.
-	confFileName := createConfFile(t, []byte(`accounts { $G {} }`))
+	// Make sure we can not define its users in a config file either.
+	confFileName := createConfFile(t, []byte(`accounts { $G { users: [ { user: a, password: b } ] } }`))
 
 	if _, err := ProcessConfigFile(confFileName); err == nil {
 		t.Fatalf("Expected an error parsing config file with reserved account")
@@ -4960,4 +4960,156 @@ func TestAccountUserPermissionsAccountFunctionsNotResolved(t *testing.T) {
 	require_True(t, c.perms.pub.deny.HasInterest("deny.{{account-hash()}}"))
 	require_False(t, c.perms.sub.deny.HasInterest("deny."+hash+".x"))
 	require_True(t, c.perms.sub.deny.HasInterest("deny.{{account-hash()}}.x"))
+}
+
+func TestAccountGlobalInAccountsBlock(t *testing.T) {
+	conf := createConfFile(t, fmt.Appendf(nil, `
+		listen: 127.0.0.1:-1
+		jetstream: { max_mem_store: 64MB, max_file_store: 64MB, store_dir: %q }
+		authorization { users = [ { user: g, password: pwd } ] }
+		accounts {
+			$G {
+				jetstream: enabled
+				exports = [ { service: "info" } ]
+			}
+			A {
+				jetstream: enabled
+				users = [ { user: a, password: pwd } ]
+				imports = [ { service: { account: "$G", subject: "info" } } ]
+			}
+		}
+	`, t.TempDir()))
+	_, err := ProcessConfigFile(conf)
+	require_NoError(t, err)
+	s, _ := RunServerWithConfig(conf)
+	defer func() { s.Shutdown() }()
+
+	nc := natsConnect(t, s.ClientURL(), nats.UserInfo("g", "pwd"))
+	defer nc.Close()
+	js, err := nc.JetStream()
+	require_NoError(t, err)
+	_, err = js.AddStream(&nats.StreamConfig{Name: "TEST", Subjects: []string{"foo"}})
+	require_NoError(t, err)
+	_, err = js.Publish("foo", nil)
+	require_NoError(t, err)
+
+	// The other account reaches the export.
+	natsSub(t, nc, "info", func(m *nats.Msg) { m.Respond([]byte("g")) })
+	natsFlush(t, nc)
+	anc := natsConnect(t, s.ClientURL(), nats.UserInfo("a", "pwd"))
+	defer anc.Close()
+	resp, err := anc.Request("info", nil, time.Second)
+	require_NoError(t, err)
+	require_Equal(t, string(resp.Data), "g")
+
+	nc.Close()
+	anc.Close()
+	s.Shutdown()
+	s.WaitForShutdown()
+	s, _ = RunServerWithConfig(conf)
+	nc = natsConnect(t, s.ClientURL(), nats.UserInfo("g", "pwd"))
+	defer nc.Close()
+	js, err = nc.JetStream()
+	require_NoError(t, err)
+	si, err := js.StreamInfo("TEST")
+	require_NoError(t, err)
+	require_Equal(t, si.State.Msgs, 1)
+}
+
+func TestAccountGlobalInAccountsBlockFields(t *testing.T) {
+	for _, field := range []string{
+		`users = [ { user: u, password: pwd } ]`,
+		`nkey = "nkey"`,
+		`limits = { max_connections: 1 }`,
+		`default_permissions = { publish: "foo" }`,
+		`msg_trace = "trace"`,
+		`unknown = 1`,
+	} {
+		t.Run(strings.Fields(field)[0], func(t *testing.T) {
+			opts := &Options{}
+			err := opts.ProcessConfigString(fmt.Sprintf("accounts { $G {\n %s \n} }", field))
+			require_Error(t, err)
+			require_Contains(t, err.Error(), `can not be set for the Reserved Account "$G"`)
+		})
+	}
+
+	// A field that is only a variable for another one is not set.
+	opts := &Options{}
+	require_NoError(t, opts.ProcessConfigString(`
+		accounts {
+			$G {
+				msg_trace = "bar"
+				mappings = { foo: $msg_trace }
+			}
+		}
+	`))
+	require_Len(t, len(opts.Accounts), 1)
+	require_Len(t, len(opts.Accounts[0].mappings), 1)
+	require_Equal(t, opts.Accounts[0].traceDest, _EMPTY_)
+}
+
+func TestAccountGlobalInAccountsBlockMappings(t *testing.T) {
+	top := "mappings = { foo: foo.top }\n"
+	block := "accounts { $G { mappings = { %s: bar.block } } }\n"
+	for _, test := range []struct {
+		name    string
+		config  string
+		sources []string
+	}{
+		{"top-level first", top + fmt.Sprintf(block, "bar"), []string{"bar", "foo"}},
+		{"block first", fmt.Sprintf(block, "bar") + top, []string{"bar", "foo"}},
+		{"block only", fmt.Sprintf(block, "bar"), []string{"bar"}},
+		{"same source", top + fmt.Sprintf(block, "foo"), nil},
+		{"same source in block", "accounts { $G { mappings = { foo: a }, maps = { foo: b } } }", nil},
+		{"same source at top level only", top + "maps = { foo: foo.top }\n", []string{"foo"}},
+		{"same source in other account", "accounts { A { mappings = { foo: a }, maps = { foo: b } } }", []string{"foo"}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			// The order in which the config is walked is random.
+			for range 25 {
+				opts := &Options{}
+				err := opts.ProcessConfigString(test.config)
+				if test.sources == nil {
+					require_Error(t, err)
+					require_Contains(t, err.Error(), `Duplicate mapping for "foo" in account "$G"`)
+					continue
+				}
+				require_NoError(t, err)
+				require_Len(t, len(opts.Accounts), 1)
+				var sources []string
+				for _, m := range opts.Accounts[0].mappings {
+					sources = append(sources, m.src)
+				}
+				slices.Sort(sources)
+				require_True(t, slices.Equal(sources, test.sources))
+			}
+		})
+	}
+}
+
+func TestAccountGlobalInAccountsBlockJetStreamDisabled(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		config  string
+		refused bool
+	}{
+		{"alone", `accounts { $G { jetstream: disabled } }`, true},
+		{"alone with false", `accounts { $G { jetstream: false } }`, true},
+		{"with default system account", "accounts {\n $G { jetstream: disabled }\n $SYS {}\n }", true},
+		{"with system account", "system_account: S\n accounts {\n $G { jetstream: disabled }\n S {}\n }", true},
+		{"with other account", "accounts {\n $G { jetstream: disabled }\n A {}\n }", false},
+		{"alone and enabled", `accounts { $G { jetstream: enabled } }`, false},
+		{"alone without field", `accounts { $G {} }`, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			opts := &Options{}
+			err := opts.ProcessConfigString(test.config)
+			if !test.refused {
+				require_NoError(t, err)
+				return
+			}
+			require_Error(t, err)
+			require_Contains(t, err.Error(), `JetStream can not be disabled for the Reserved Account "$G"`)
+		})
+	}
 }
