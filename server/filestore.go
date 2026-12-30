@@ -10338,7 +10338,7 @@ func (fs *fileStore) LoadLastMsg(subject string, smv *StoreMsg) (sm *StoreMsg, e
 	} else {
 		sm, err = fs.loadLast(subject, smv)
 	}
-	if sm == nil {
+	if sm == nil && (err == nil || isMsgGone(err)) {
 		err = ErrStoreMsgNotFound
 	}
 	return sm, err

@@ -703,6 +703,10 @@ func checkMsgHeadersPreClusteredProposal(
 			// Load last message, and store as inflight running total.
 			var smv StoreMsg
 			sm, err := mset.store.LoadLastMsg(subject, &smv)
+			if err != nil && !isMsgGone(err) {
+				// Without its last value the counter would start anew.
+				return hdr, msg, 0, NewJSStreamStoreFailedError(err, Unless(err)), err
+			}
 			if err == nil && sm != nil {
 				var val CounterValue
 				// Return an error if the counter is broken somehow.

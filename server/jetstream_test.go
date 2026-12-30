@@ -23614,6 +23614,97 @@ func TestJetStreamAllowMsgCounterIncompatibleSettings(t *testing.T) {
 	}
 }
 
+// An increment whose counter can't be read is refused. A counter that starts anew has lost its value for good.
+func TestJetStreamMsgCounterInUnreadableBlock(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		replicas int
+		batch    bool
+	}{
+		{"Single", 1, false},
+		{"Batch", 1, true},
+		{"Clustered", 3, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var s *Server
+			var c *cluster
+			if test.replicas == 1 {
+				s = RunBasicJetStreamServer(t)
+				defer s.Shutdown()
+			} else {
+				c = createJetStreamClusterExplicit(t, "R3S", 3)
+				defer c.shutdown()
+				s = c.randomServer()
+			}
+			nc, js := jsClientConnect(t, s)
+			defer nc.Close()
+			_, err := jsStreamCreate(t, nc, &StreamConfig{
+				Name:               "TEST",
+				Subjects:           []string{"foo"},
+				Storage:            FileStorage,
+				Replicas:           test.replicas,
+				AllowMsgCounter:    true,
+				AllowAtomicPublish: test.batch,
+			})
+			require_NoError(t, err)
+			increment := func() *ApiError {
+				t.Helper()
+				m := nats.NewMsg("foo")
+				m.Header.Set("Nats-Incr", "1")
+				if test.batch {
+					m.Header.Set("Nats-Batch-Id", nuid.Next())
+					m.Header.Set("Nats-Batch-Sequence", "1")
+					m.Header.Set("Nats-Batch-Commit", "1")
+				}
+				msg, err := nc.RequestMsg(m, 5*time.Second)
+				require_NoError(t, err)
+				var resp JSPubAckResponse
+				require_NoError(t, json.Unmarshal(msg.Data, &resp))
+				return resp.Error
+			}
+			requireTotal := func(want string) {
+				t.Helper()
+				sm, err := js.GetLastMsg("TEST", "foo")
+				require_NoError(t, err)
+				require_Equal(t, string(sm.Data), fmt.Sprintf(`{"val":%q}`, want))
+			}
+			require_True(t, increment() == nil)
+			requireTotal("1")
+
+			if c != nil {
+				s = c.streamLeader(globalAccountName, "TEST")
+			}
+			mset, err := s.globalAccount().lookupStream("TEST")
+			require_NoError(t, err)
+			// Until then the total comes from the increment that is under way.
+			checkFor(t, 5*time.Second, 10*time.Millisecond, func() error {
+				mset.clMu.Lock()
+				defer mset.clMu.Unlock()
+				if len(mset.clusteredCounterTotal) > 0 {
+					return errors.New("the increment is still under way")
+				}
+				return nil
+			})
+			fs := mset.store.(*fileStore)
+			fs.mu.Lock()
+			mb := fs.blks[0]
+			_, err = fs.newMsgBlockForWrite()
+			fs.mu.Unlock()
+			require_NoError(t, err)
+			repair := breakBlock(mb)
+			apiErr := increment()
+			require_NotNil(t, apiErr)
+			require_Equal(t, apiErr.ErrCode, uint16(JSStreamStoreFailedF))
+
+			mb.mu.Lock()
+			repair()
+			mb.mu.Unlock()
+			require_True(t, increment() == nil)
+			requireTotal("2")
+		})
+	}
+}
+
 func TestJetStreamAllowMsgCounterMirror(t *testing.T) {
 	test := func(t *testing.T, replicas int) {
 		var s *Server
