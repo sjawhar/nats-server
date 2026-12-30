@@ -31,9 +31,11 @@ import (
 	"net/url"
 	"os"
 	"path"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1601,6 +1603,34 @@ func (c *cluster) stepDownConsumerLeader(nc *nats.Conn, account, stream, consume
 	})
 }
 
+// addStreamToMetaLeader adds a stream TEST for foo on one server, which then leads the meta group too. So this server
+// alone answers all requests for the stream and its consumers, and creates them.
+func (c *cluster) addStreamToMetaLeader() *Server {
+	c.t.Helper()
+	nc, js := jsClientConnect(c.t, c.randomServer())
+	defer nc.Close()
+	_, err := js.AddStream(&nats.StreamConfig{Name: "TEST", Subjects: []string{"foo"}})
+	require_NoError(c.t, err)
+	s := c.streamLeader(globalAccountName, "TEST")
+	require_NotNil(c.t, s)
+
+	snc, _ := jsClientConnect(c.t, s, nats.UserInfo("admin", "s3cr3t!"))
+	defer snc.Close()
+	req, err := json.Marshal(JSApiLeaderStepdownRequest{Placement: &Placement{Preferred: s.Name()}})
+	require_NoError(c.t, err)
+	// The leader skips the preferred peer if it hasn't heard from it yet, retry until it's picked.
+	checkFor(c.t, 10*time.Second, 100*time.Millisecond, func() error {
+		c.waitOnLeader()
+		if c.leader() == s {
+			return nil
+		}
+		_, err = snc.Request(JSApiLeaderStepDown, req, 5*time.Second)
+		require_NoError(c.t, err)
+		return errors.New("another server leads the meta group")
+	})
+	return s
+}
+
 func (c *cluster) waitOnStreamLeader(account, stream string) {
 	c.t.Helper()
 	expires := time.Now().Add(30 * time.Second)
@@ -2655,4 +2685,59 @@ func requireNoWait(t *testing.T, what string, f func() error) {
 	case <-time.After(10 * time.Second):
 		t.Fatalf("%s waited for a busy consumer", what)
 	}
+}
+
+// numAPIWorkers returns how many goroutines of a server answer its JetStream API requests.
+func numAPIWorkers() int {
+	return min(runtime.GOMAXPROCS(0), 16)
+}
+
+// sendInfoRequests asks n times for the info of a consumer of TEST. The result waits for the answers, one for each.
+func sendInfoRequests(t *testing.T, nc *nats.Conn, consumer string, n int) (answers func() []JSApiConsumerInfoResponse) {
+	t.Helper()
+	inbox := nats.NewInbox()
+	ch := make(chan *nats.Msg, 2*n)
+	_, err := nc.ChanSubscribe(inbox+".*", ch)
+	require_NoError(t, err)
+	for i := range n {
+		require_NoError(t, nc.PublishRequest(fmt.Sprintf(JSApiConsumerInfoT, "TEST", consumer), fmt.Sprintf("%s.%d", inbox, i), nil))
+	}
+	require_NoError(t, nc.Flush())
+	return func() (resps []JSApiConsumerInfoResponse) {
+		t.Helper()
+		answered := make(map[string]struct{}, n)
+		for range n {
+			msg := require_ChanRead(t, ch, 10*time.Second)
+			answered[msg.Subject] = struct{}{}
+			var resp JSApiConsumerInfoResponse
+			require_NoError(t, json.Unmarshal(msg.Data, &resp))
+			resps = append(resps, resp)
+		}
+		require_Len(t, len(answered), n)
+		require_NoChanRead(t, ch, 100*time.Millisecond)
+		return resps
+	}
+}
+
+// requireInfoWaiters waits until n API requests are inflight, while no more than one goroutine waits for the lock of a
+// consumer to get its info.
+func requireInfoWaiters(t *testing.T, s *Server, n int64) {
+	t.Helper()
+	buf := make([]byte, 8<<20)
+	checkFor(t, 5*time.Second, 10*time.Millisecond, func() error {
+		var waiters int
+		for _, stack := range strings.Split(string(buf[:runtime.Stack(buf, true)]), "\n\n") {
+			// The first function of the server is the one that waits for the lock.
+			if _, in, _ := strings.Cut(stack, "/server."); strings.HasPrefix(in, "(*consumer).info") {
+				waiters++
+			}
+		}
+		if waiters > 1 {
+			t.Fatalf("%d goroutines wait for a busy consumer", waiters)
+		}
+		if inflight := atomic.LoadInt64(&s.getJetStream().apiInflight); inflight != n || waiters != 1 {
+			return fmt.Errorf("%d requests are inflight, want %d, and %d goroutines wait", inflight, n, waiters)
+		}
+		return nil
+	})
 }

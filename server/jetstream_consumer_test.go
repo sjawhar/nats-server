@@ -16626,3 +16626,211 @@ func TestJetStreamConsumerStopsAfterPurgeWhileBusy(t *testing.T) {
 		})
 	}
 }
+
+// addConsumerForInfo adds a consumer to a stream TEST that holds three messages. It has one of them, without an ack.
+func addConsumerForInfo(t *testing.T, s *Server, nc *nats.Conn, js nats.JetStreamContext) *consumer {
+	t.Helper()
+	_, err := js.AddStream(&nats.StreamConfig{Name: "TEST", Subjects: []string{"foo"}})
+	require_NoError(t, err)
+	for range 3 {
+		_, err = js.Publish("foo", nil)
+		require_NoError(t, err)
+	}
+	sub, err := js.PullSubscribe("foo", "C")
+	require_NoError(t, err)
+	msgs, err := sub.Fetch(1)
+	require_NoError(t, err)
+	require_Len(t, len(msgs), 1)
+	mset, err := s.globalAccount().lookupStream("TEST")
+	require_NoError(t, err)
+	o := mset.lookupConsumer("C")
+	require_NotNil(t, o)
+	return o
+}
+
+// An API worker itself answers for a consumer that is not busy.
+func TestJetStreamConsumerInfoOfIdleConsumerStartsNoGoroutine(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+	nc, js := jsClientConnect(t, s)
+	defer nc.Close()
+	addConsumerForInfo(t, s, nc, js)
+
+	// The server can't start one now.
+	s.grMu.Lock()
+	unlock := sync.OnceFunc(s.grMu.Unlock)
+	defer unlock()
+	info, err := js.ConsumerInfo("TEST", "C")
+	require_NoError(t, err)
+	unlock()
+	require_Equal(t, info.Stream, "TEST")
+	require_Equal(t, info.Name, "C")
+	require_Equal(t, info.NumPending, 2)
+	require_Equal(t, info.NumAckPending, 1)
+	require_Equal(t, info.Delivered.Consumer, 1)
+	require_Equal(t, info.Delivered.Stream, 1)
+	require_Equal(t, info.AckFloor.Stream, 0)
+}
+
+func TestJetStreamConsumerInfoOfConsumerDeletedMeanwhile(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+	nc, js := jsClientConnect(t, s)
+	defer nc.Close()
+	o := addConsumerForInfo(t, s, nc, js)
+
+	// The deletion takes the lock of the consumer and then waits for its client.
+	o.mu.RLock()
+	client := o.client
+	o.mu.RUnlock()
+	client.mu.Lock()
+	release := sync.OnceFunc(client.mu.Unlock)
+	defer release()
+	deleted := make(chan error, 1)
+	go func() { deleted <- o.delete() }()
+	checkFor(t, 5*time.Second, time.Millisecond, func() error {
+		if o.mu.TryRLock() {
+			o.mu.RUnlock()
+			return errors.New("the deletion has not taken the lock")
+		}
+		return nil
+	})
+
+	requests := 2 * numAPIWorkers()
+	answers := sendInfoRequests(t, nc, "C", requests)
+	requireInfoWaiters(t, s, int64(requests))
+	release()
+	require_NoError(t, require_ChanRead(t, deleted, 5*time.Second))
+	for _, resp := range answers() {
+		require_True(t, resp.ConsumerInfo == nil)
+		require_NotNil(t, resp.Error)
+		require_Equal(t, resp.Error.ErrCode, 10014)
+		require_Equal(t, resp.Error.Description, "consumer not found")
+	}
+}
+
+// The requests that wait for a busy consumer have the limit of the queue that they come from, and are dropped alike.
+func TestJetStreamConsumerInfoOfBusyConsumerLimit(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+	nc, js := jsClientConnect(t, s)
+	defer nc.Close()
+	o := addConsumerForInfo(t, s, nc, js)
+
+	const limit = 20
+	atomic.StoreInt64(&s.getJetStream().infoQueueLimit, limit)
+	dropped := make(chan int64, limit)
+	_, err := s.sysSubscribe(JSAdvisoryAPILimitReached, func(_ *subscription, _ *client, _ *Account, _, _ string, msg []byte) {
+		var adv JSAPILimitReachedAdvisory
+		if json.Unmarshal(msg, &adv) == nil {
+			dropped <- adv.Dropped
+		}
+	})
+	require_NoError(t, err)
+
+	o.mu.Lock()
+	release := sync.OnceFunc(o.mu.Unlock)
+	defer release()
+	// Not all at once, so that they don't reach the limit in the queue already.
+	inbox := nats.NewInbox()
+	lost, err := nc.SubscribeSync(inbox)
+	require_NoError(t, err)
+	for i := range int64(limit - 1) {
+		require_NoError(t, nc.PublishRequest(fmt.Sprintf(JSApiConsumerInfoT, "TEST", "C"), inbox, nil))
+		requireInfoWaiters(t, s, i+1)
+	}
+	require_NoError(t, nc.PublishRequest(fmt.Sprintf(JSApiConsumerInfoT, "TEST", "C"), inbox, nil))
+	require_Equal(t, require_ChanRead(t, dropped, 5*time.Second), limit)
+	requireInfoWaiters(t, s, 0)
+
+	// Those that come later still get their answers, and the goroutine that waited already gives them.
+	answers := sendInfoRequests(t, nc, "C", 2)
+	requireInfoWaiters(t, s, 2)
+	release()
+	for _, resp := range answers() {
+		require_True(t, resp.Error == nil)
+		require_Equal(t, resp.NumPending, 2)
+	}
+	n, _, err := lost.Pending()
+	require_NoError(t, err)
+	require_Equal(t, n, 0)
+	require_Len(t, len(dropped), 0)
+}
+
+func TestJetStreamConsumerInfoOfBusyConsumerEndsWithServer(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+	nc, js := jsClientConnect(t, s)
+	defer nc.Close()
+	o := addConsumerForInfo(t, s, nc, js)
+
+	o.mu.Lock()
+	release := sync.OnceFunc(o.mu.Unlock)
+	defer release()
+	requests := 2 * numAPIWorkers()
+	sendInfoRequests(t, nc, "C", requests)
+	requireInfoWaiters(t, s, int64(requests))
+
+	stopped := make(chan struct{})
+	go func() {
+		defer close(stopped)
+		s.Shutdown()
+	}()
+	checkFor(t, 5*time.Second, time.Millisecond, func() error {
+		if !s.isShuttingDown() {
+			return errors.New("the server is not shutting down")
+		}
+		return nil
+	})
+	release()
+	require_ChanRead(t, stopped, 10*time.Second)
+	buf := make([]byte, 8<<20)
+	require_False(t, bytes.Contains(buf[:runtime.Stack(buf, true)], []byte("(*consumer).info")))
+}
+
+// After a purge a consumer counts its pending messages again, and its info can come before its delivery loop to that.
+// The API workers don't count, also if they find the lock free.
+func TestJetStreamConsumerInfoThatCountsDoesNotDelayAPI(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+	nc, _ := jsClientConnect(t, s)
+	defer nc.Close()
+	mset, blks := addStreamInBlocks(t, s)
+
+	// One for each worker, since the other requests for a consumer find its lock taken by the first.
+	var consumers []*consumer
+	for i := range numAPIWorkers() {
+		o, err := mset.addConsumer(&ConsumerConfig{
+			Durable:        fmt.Sprintf("C%d", i),
+			FilterSubjects: []string{"foo"},
+			DeliverPolicy:  DeliverByStartSequence,
+			OptStartSeq:    16,
+			AckPolicy:      AckExplicit,
+		})
+		require_NoError(t, err)
+		consumers = append(consumers, o)
+	}
+	held := blks[6]
+	held.mu.RLock()
+	release := sync.OnceFunc(held.mu.RUnlock)
+	defer release()
+	var answers []func() []JSApiConsumerInfoResponse
+	for _, o := range consumers {
+		// What processStreamBulkRemoval leaves, without waking the delivery loop.
+		o.notes.mu.Lock()
+		o.notes.recount = true
+		o.notes.mu.Unlock()
+		answers = append(answers, sendInfoRequests(t, nc, o.name, 1))
+	}
+	waitForBlockWaiter(t, held)
+
+	if _, err := nc.Request(fmt.Sprintf(JSApiStreamInfoT, "TEST"), nil, time.Second); err != nil {
+		t.Fatalf("STREAM.INFO waited for consumers that count: %v", err)
+	}
+	release()
+	for _, answer := range answers {
+		resp := answer()[0]
+		require_True(t, resp.Error == nil)
+		require_Equal(t, resp.NumPending, 6)
+	}
+}

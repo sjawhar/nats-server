@@ -14017,3 +14017,86 @@ func TestJetStreamClusterKeepsConsumerThatDeliversToStoredSubject(t *testing.T) 
 		check(t, c.randomServer(), 3)
 	})
 }
+
+// Requests for the info of a busy consumer, more than there are API workers, wait for it without stopping other requests.
+func TestJetStreamClusterConsumerInfoOfBusyConsumerDoesNotDelayAPI(t *testing.T) {
+	c := createJetStreamClusterExplicit(t, "R3S", 3)
+	defer c.shutdown()
+
+	leader := c.addStreamToMetaLeader()
+	nc, js := jsClientConnect(t, leader)
+	defer nc.Close()
+	for range 3 {
+		_, err := js.Publish("foo", nil)
+		require_NoError(t, err)
+	}
+	_, err := js.AddConsumer("TEST", &nats.ConsumerConfig{Durable: "BUSY", AckPolicy: nats.AckExplicitPolicy})
+	require_NoError(t, err)
+
+	infoSubj := fmt.Sprintf(JSApiConsumerInfoT, "TEST", "BUSY")
+	audits := make(chan *nats.Msg, 128)
+	_, err = nc.ChanSubscribe(JSAuditAdvisory, audits)
+	require_NoError(t, err)
+
+	mset, err := leader.globalAccount().lookupStream("TEST")
+	require_NoError(t, err)
+	o := mset.lookupConsumer("BUSY")
+	require_NotNil(t, o)
+	o.mu.Lock()
+	release := sync.OnceFunc(o.mu.Unlock)
+	defer release()
+	requests := 2 * numAPIWorkers()
+	answers := sendInfoRequests(t, nc, "BUSY", requests)
+
+	for _, test := range []struct {
+		subject string
+		req     any
+	}{
+		{fmt.Sprintf(JSApiStreamInfoT, "TEST"), nil},
+		{fmt.Sprintf(JSApiMsgGetT, "TEST"), &JSApiMsgGetRequest{Seq: 1}},
+		{fmt.Sprintf(JSApiDurableCreateT, "TEST", "NEW"), &CreateConsumerRequest{
+			Stream: "TEST",
+			Config: ConsumerConfig{Durable: "NEW", AckPolicy: AckExplicit},
+		}},
+	} {
+		var req []byte
+		if test.req != nil {
+			req, err = json.Marshal(test.req)
+			require_NoError(t, err)
+		}
+		msg, err := nc.Request(test.subject, req, time.Second)
+		if err != nil {
+			t.Fatalf("%s waited for a busy consumer: %v", test.subject, err)
+		}
+		var resp ApiResponse
+		require_NoError(t, json.Unmarshal(msg.Data, &resp))
+		require_True(t, resp.Error == nil)
+	}
+	requireInfoWaiters(t, leader, int64(requests))
+	require_Equal(t, c.leader(), leader)
+	require_NotNil(t, mset.lookupConsumer("NEW"))
+
+	release()
+	for _, resp := range answers() {
+		require_True(t, resp.Error == nil)
+		require_Equal(t, resp.Type, JSApiConsumerInfoResponseType)
+		require_Equal(t, resp.Stream, "TEST")
+		require_Equal(t, resp.Name, "BUSY")
+		require_Equal(t, resp.NumPending, 3)
+		require_Equal(t, resp.Cluster.Leader, leader.Name())
+	}
+	for audited := 0; audited < requests; {
+		var audit JSAPIAudit
+		require_NoError(t, json.Unmarshal(require_ChanRead(t, audits, 5*time.Second).Data, &audit))
+		if audit.Subject == infoSubj {
+			require_NotNil(t, audit.Client)
+			audited++
+		}
+	}
+	checkFor(t, 5*time.Second, 10*time.Millisecond, func() error {
+		if n := atomic.LoadInt64(&leader.getJetStream().apiInflight); n != 0 {
+			return fmt.Errorf("%d requests are still inflight", n)
+		}
+		return nil
+	})
+}

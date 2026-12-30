@@ -1034,20 +1034,23 @@ func (js *jetStream) apiDispatch(sub *subscription, c *client, acc *Account, sub
 	pending, _ := queue.push(&jsAPIRoutedReq{jsub, sub, acc, subject, reply, copyBytes(rmsg), c.pa})
 	if pending >= int(limit) {
 		s.rateLimitFormatWarnf("%s limit reached, dropping %d requests", queue.name, pending)
-		drained := int64(queue.drain())
-		atomic.AddInt64(&js.apiInflight, -drained)
-
-		s.publishAdvisory(nil, JSAdvisoryAPILimitReached, JSAPILimitReachedAdvisory{
-			TypedEvent: TypedEvent{
-				Type: JSAPILimitReachedAdvisoryType,
-				ID:   nuid.Next(),
-				Time: time.Now().UTC(),
-			},
-			Server:  s.Name(),
-			Domain:  js.config.Domain,
-			Dropped: drained,
-		})
+		js.apiRequestsDropped(int64(queue.drain()))
 	}
+}
+
+func (js *jetStream) apiRequestsDropped(dropped int64) {
+	atomic.AddInt64(&js.apiInflight, -dropped)
+
+	js.srv.publishAdvisory(nil, JSAdvisoryAPILimitReached, JSAPILimitReachedAdvisory{
+		TypedEvent: TypedEvent{
+			Type: JSAPILimitReachedAdvisoryType,
+			ID:   nuid.Next(),
+			Time: time.Now().UTC(),
+		},
+		Server:  js.srv.Name(),
+		Domain:  js.config.Domain,
+		Dropped: dropped,
+	})
 }
 
 func (s *Server) processJSAPIRoutedRequests() {
@@ -5770,13 +5773,42 @@ func (s *Server) jsConsumerInfoRequest(sub *subscription, c *client, _ *Account,
 		return
 	}
 
-	if resp.ConsumerInfo = setDynamicConsumerInfoMetadata(obs.info()); resp.ConsumerInfo == nil {
-		// This consumer returned nil which means it's closed. Respond with not found.
-		resp.Error = NewJSConsumerNotFoundError()
-		s.sendAPIErrResponse(ci, acc, subject, reply, string(msg), s.jsonResponse(&resp))
+	answer := func(info *ConsumerInfo) {
+		if resp.ConsumerInfo = setDynamicConsumerInfoMetadata(info); resp.ConsumerInfo == nil {
+			// This consumer returned nil which means it's closed. Respond with not found.
+			resp.Error = NewJSConsumerNotFoundError()
+			s.sendAPIErrResponse(ci, acc, subject, reply, string(msg), s.jsonResponse(&resp))
+			return
+		}
+		s.sendAPIResponse(ci, acc, subject, reply, string(msg), s.jsonResponse(resp))
+	}
+	if info, ok := obs.infoIfFree(); ok {
+		answer(info)
 		return
 	}
-	s.sendAPIResponse(ci, acc, subject, reply, string(msg), s.jsonResponse(resp))
+
+	// The consumer can be busy for many seconds, and all other requests need this worker.
+	js := s.getJetStream()
+	if js == nil {
+		return
+	}
+	// Stays inflight until it is answered, the worker only takes off its own count.
+	atomic.AddInt64(&js.apiInflight, 1)
+	start, dropped := obs.addInfoWaiter(func(info *ConsumerInfo) {
+		answer(info)
+		atomic.AddInt64(&js.apiInflight, -1)
+	}, int(atomic.LoadInt64(&js.infoQueueLimit)))
+	if start {
+		s.startGoRoutine(func() {
+			defer s.grWG.Done()
+			obs.infoForWaiters()
+		})
+	}
+	if dropped > 0 {
+		s.rateLimitFormatWarnf("JetStream API info limit reached for consumer '%s > %s > %q', dropping %d requests",
+			acc, streamName, clientLogText(consumerName), dropped)
+		js.apiRequestsDropped(int64(dropped))
+	}
 }
 
 // Request to delete an Consumer.

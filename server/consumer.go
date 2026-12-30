@@ -560,6 +560,10 @@ type consumer struct {
 	// What the stream stored and removed while the lock was taken.
 	notes streamNotes
 
+	// Info requests that wait for the lock, nil if no goroutine waits to answer them.
+	infoMu      sync.Mutex
+	infoWaiters []func(*ConsumerInfo)
+
 	// for stream signaling when multiple filters are set, guarded by mset.clsMu.
 	sigSubs []string
 
@@ -3722,8 +3726,54 @@ func (o *consumer) infoWithSnap(snap bool) *ConsumerInfo {
 	return o.infoWithSnapAndReply(snap, _EMPTY_)
 }
 
+// infoIfFree is info for the API workers, which must not wait for one consumer. It returns false if the lock is taken, or
+// if the stream has left notes, since a count of the pending messages can be among them.
+func (o *consumer) infoIfFree() (*ConsumerInfo, bool) {
+	if !o.mu.TryLock() {
+		return nil, false
+	}
+	if o.hasStreamNotes() {
+		o.mu.Unlock()
+		return nil, false
+	}
+	return o.infoLocked(false, _EMPTY_, false), true
+}
+
+// addInfoWaiter has answer called with the info once the lock is free. If start is true, the caller has to run
+// infoForWaiters for that. At the limit all that wait are dropped, like the requests in a queue of the API.
+func (o *consumer) addInfoWaiter(answer func(*ConsumerInfo), limit int) (start bool, dropped int) {
+	o.infoMu.Lock()
+	defer o.infoMu.Unlock()
+	start = o.infoWaiters == nil
+	o.infoWaiters = append(o.infoWaiters, answer)
+	if n := len(o.infoWaiters); n >= limit {
+		clear(o.infoWaiters)
+		// Not nil, the goroutine still waits.
+		o.infoWaiters, dropped = o.infoWaiters[:0], n
+	}
+	return start, dropped
+}
+
+func (o *consumer) infoForWaiters() {
+	o.mu.Lock()
+	// Take them before the info is gathered, so that none gets an info that is older than its request.
+	o.infoMu.Lock()
+	waiters := o.infoWaiters
+	o.infoWaiters = nil
+	o.infoMu.Unlock()
+	info := o.infoLocked(false, _EMPTY_, true)
+	for _, answer := range waiters {
+		answer(info)
+	}
+}
+
 func (o *consumer) infoWithSnapAndReply(snap bool, reply string) *ConsumerInfo {
 	o.mu.Lock()
+	return o.infoLocked(snap, reply, true)
+}
+
+// Lock should be held, and is released.
+func (o *consumer) infoLocked(snap bool, reply string, processNotes bool) *ConsumerInfo {
 	mset := o.mset
 	if o.closed || mset == nil || mset.srv == nil {
 		o.mu.Unlock()
@@ -3751,7 +3801,9 @@ func (o *consumer) infoWithSnapAndReply(snap bool, reply string) *ConsumerInfo {
 		})
 	}
 
-	o.processStreamNotesLocked()
+	if processNotes {
+		o.processStreamNotesLocked()
+	}
 	np, err := o.checkNumPending()
 	if err != nil {
 		o.mu.Unlock()
@@ -7345,6 +7397,12 @@ func (o *consumer) noteStreamMsg(seqs *avl.SequenceSet, seq uint64) {
 	o.notes.mu.Unlock()
 	// Only now, so that the delivery loop finds the note.
 	o.signalNewMessages()
+}
+
+func (o *consumer) hasStreamNotes() bool {
+	o.notes.mu.Lock()
+	defer o.notes.mu.Unlock()
+	return o.notes.recount || len(o.notes.purges) > 0 || !o.notes.stored.IsEmpty() || !o.notes.removed.IsEmpty()
 }
 
 // Accounts for all that the stream has noted.
