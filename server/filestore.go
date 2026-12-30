@@ -7427,7 +7427,10 @@ func (mb *msgBlock) truncate(tseq uint64, ts int64) (nmsgs, nbytes uint64, err e
 	checkDmap := mb.dmap.Size() > 0
 	var smv StoreMsg
 
-	for seq := atomic.LoadUint64(&mb.last.seq); seq > tseq; seq-- {
+	// Deleted messages at the end of the block can be after its last sequence. That's so if the file was rewritten without
+	// them, but a kill left an index.db that has them. New messages get their sequences, so they must not stay deleted.
+	_, last := mb.dmap.MinMax()
+	for seq := max(last, atomic.LoadUint64(&mb.last.seq)); seq > tseq; seq-- {
 		if checkDmap {
 			if mb.dmap.Exists(seq) {
 				// Delete and skip to next.
@@ -12480,15 +12483,22 @@ SKIP:
 			fs.mu.Unlock()
 			return err
 		}
-	} else if smb != nil {
-		last := smb.index
-		if removeSmb {
-			last--
+	} else {
+		var last uint32
+		if smb != nil {
+			last = smb.index
+			if removeSmb {
+				last--
+			}
 		}
+		var gone []string
 		// The last block of a subject that lost its last message is only known if it's the selected one. Searching for
 		// it would read blocks that the truncate leaves alone, so that's up to whoever needs it.
 		fs.psim.IterFast(func(bsubj []byte, info *psi) bool {
-			if info.lblk >= smb.index {
+			if info.fblk > last {
+				// All its messages are cut. If it still counts some, they were gone before, but not in index.db.
+				gone = append(gone, string(bsubj))
+			} else if info.lblk >= smb.index {
 				info.lblk = last
 				if _, ok := left.Find(bsubj); !ok {
 					fs.markLateLblk(bsubj)
@@ -12496,6 +12506,9 @@ SKIP:
 			}
 			return true
 		})
+		for _, subj := range gone {
+			fs.removePerSubject(subj, math.MaxUint64, math.MaxUint64)
+		}
 	}
 
 	fs.dirty++

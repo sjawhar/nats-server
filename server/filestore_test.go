@@ -23412,3 +23412,95 @@ func TestFileStoreLoadNextMsgLetsAStateSnapshotPassBetweenBlocks(t *testing.T) {
 		require_Equal(t, r.sm.seq, 8)
 	})
 }
+
+// openWithOlderIndex opens a store as a kill can leave it, with an index.db from before some blocks were rewritten. The
+// messages in removed are deleted before index.db is written, those in limited are removed by a limit after that.
+func openWithOlderIndex(t *testing.T, cfg StreamConfig, blocks [][]string, removed, limited []uint64) *fileStore {
+	t.Helper()
+	cfg.Name, cfg.Subjects, cfg.Storage = "zzz", []string{">"}, FileStorage
+	fcfg := FileStoreConfig{StoreDir: t.TempDir()}
+	fs, err := newFileStore(fcfg, cfg)
+	require_NoError(t, err)
+	defer func() { fs.Stop() }()
+	var seq uint64
+	for _, subjs := range blocks {
+		for _, subj := range subjs {
+			// Without its large messages a block is worth a rewrite.
+			size := 10
+			if seq++; slices.Contains(removed, seq) || slices.Contains(limited, seq) {
+				size = 1000
+			}
+			_, _, err = fs.StoreMsg(subj, nil, make([]byte, size), 0)
+			require_NoError(t, err)
+		}
+		fs.mu.Lock()
+		_, err = fs.newMsgBlockForWrite()
+		fs.mu.Unlock()
+		require_NoError(t, err)
+	}
+	_, _, err = fs.StoreMsg("last", nil, nil, 0)
+	require_NoError(t, err)
+	for _, seq := range removed {
+		_, err = fs.RemoveMsg(seq)
+		require_NoError(t, err)
+	}
+	require_NoError(t, fs.forceWriteFullState())
+	index := filepath.Join(fcfg.StoreDir, msgDir, streamStreamStateFile)
+	buf, err := os.ReadFile(index)
+	require_NoError(t, err)
+	for _, seq := range limited {
+		fs.mu.Lock()
+		_, err = fs.removeMsgViaLimits(seq)
+		fs.mu.Unlock()
+		require_NoError(t, err)
+	}
+	fs.syncBlocks()
+	require_NoError(t, fs.Stop())
+	require_NoError(t, os.WriteFile(index, buf, defaultFilePerms))
+	left, err := newFileStore(fcfg, cfg)
+	require_NoError(t, err)
+	t.Cleanup(func() { left.Stop() })
+	left.mu.RLock()
+	defer left.mu.RUnlock()
+	require_Equal(t, left.dirty, 0) // It took index.db.
+	return left
+}
+
+func TestFileStoreTruncateWithOlderIndex(t *testing.T) {
+	// index.db has the deleted messages at the end of the block, and its file no longer has them.
+	t.Run("DeletedAtEnd", func(t *testing.T) {
+		fs := openWithOlderIndex(t, StreamConfig{}, [][]string{{"a", "b", "c"}}, []uint64{2, 3}, nil)
+		require_NoError(t, fs.Truncate(1))
+		for _, subj := range []string{"b", "c"} {
+			seq, _, err := fs.StoreMsg(subj, nil, nil, 0)
+			require_NoError(t, err)
+			sm, err := fs.LoadMsg(seq, nil)
+			require_NoError(t, err)
+			require_Equal(t, sm.subj, subj)
+			removed, err := fs.RemoveMsg(seq)
+			require_NoError(t, err)
+			require_True(t, removed)
+		}
+		state := fs.State()
+		require_Equal(t, state.Msgs, 1)
+		require_Equal(t, state.LastSeq, 3)
+	})
+
+	// index.db still counts a message in the second block that a limit has removed. The next one goes to the first block.
+	t.Run("RemovedByLimit", func(t *testing.T) {
+		fs := openWithOlderIndex(t, StreamConfig{}, [][]string{{"a"}, {"gone", "b"}}, nil, []uint64{2})
+		// A read corrects what the store knows of the block, but not the count.
+		_, err := fs.LoadMsg(3, nil)
+		require_NoError(t, err)
+		require_NoError(t, fs.Truncate(1))
+		require_Equal(t, len(fs.SubjectsTotals("gone")), 0)
+		seq, _, err := fs.StoreMsg("gone", nil, nil, 0)
+		require_NoError(t, err)
+		require_Equal(t, seq, 2)
+		last, err := fs.LoadLastSeq("gone")
+		require_NoError(t, err)
+		require_Equal(t, last, seq)
+		require_Equal(t, fs.SubjectsTotals("gone")["gone"], 1)
+		require_Equal(t, fs.State().Msgs, 2)
+	})
+}
