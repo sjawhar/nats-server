@@ -4257,8 +4257,14 @@ retry:
 		preferred = rg.Desired.Preferred
 	}
 	// See if we are preferred and should start campaign immediately.
-	if n.ID() == preferred && n.Term() == 0 {
-		n.CampaignImmediately()
+	if n.ID() == preferred {
+		// The node is running and can hold its lock during a slow write, don't wait for that under the JS lock.
+		// If the node is stopped meanwhile, the campaign has no effect.
+		js.mu.Unlock()
+		if n.Term() == 0 {
+			n.CampaignImmediately()
+		}
+		js.mu.Lock()
 	}
 	return n, nil
 }
@@ -5679,27 +5685,36 @@ func (mset *stream) isMigrating() bool {
 	mset.mu.RUnlock()
 
 	js.mu.RLock()
-	defer js.mu.RUnlock()
-
 	// During migration we will always be R>1, even when we start R1.
 	// So if we do not have a group or node, we know we are not migrating.
 	if sa == nil || sa.Group == nil || sa.Group.node == nil {
+		js.mu.RUnlock()
 		return false
 	}
 	if sa.Group.Desired != nil {
+		js.mu.RUnlock()
 		return true
 	}
+	node, assigned, replicas := sa.Group.node, copyStrings(sa.Group.Peers), sa.Config.Replicas
+	js.mu.RUnlock()
+
+	return hasPeersToMigrate(node, assigned, replicas)
+}
+
+// hasPeersToMigrate returns whether a group without desired state is migrating.
+// The JS lock must not be held, since this waits for the Raft lock.
+func hasPeersToMigrate(node RaftNode, assigned []string, replicas int) bool {
 	// Without desired state, more peers than replicas is a legacy move left to finish.
 	// Fewer is under-replicated, healed by the meta leader; migrating would never converge.
-	if len(sa.Group.Peers) > sa.Config.Replicas {
+	if len(assigned) > replicas {
 		return true
 	}
 	// Final sanity check is that the actual peer set equals the one in the assignment.
-	peers := sa.Group.node.PeerNames()
-	if len(peers) > sa.Config.Replicas {
+	peers := node.PeerNames()
+	if len(peers) > replicas {
 		return true
 	}
-	for _, peer := range sa.Group.Peers {
+	for _, peer := range assigned {
 		if !slices.Contains(peers, peer) {
 			return true
 		}
@@ -6811,6 +6826,9 @@ func (js *jetStream) processStreamAssignment(sa *streamAssignment) {
 	// Remove this stream from the inflight proposals
 	cc.removeInflightStreamProposal(accName, sa.Config.Name)
 
+	// Set if the assignment names us a member of the group we already run.
+	var member RaftNode
+
 	accStreams := cc.streams[accName]
 	if accStreams == nil {
 		accStreams = make(map[string]*streamAssignment)
@@ -6822,7 +6840,7 @@ func (js *jetStream) processStreamAssignment(sa *streamAssignment) {
 				sa.Group.migration = osa.Group.migration
 				// The assignment naming us a member lifts scale up, also when there's no leader to do so.
 				if node := sa.Group.node; node != nil && isMember && !sa.Group.isScaleUpPeer(ourID, false) {
-					node.SetScaleUp(false)
+					member = node
 				}
 			}
 			sa.consumers = osa.consumers
@@ -6866,6 +6884,11 @@ func (js *jetStream) processStreamAssignment(sa *streamAssignment) {
 		return
 	}
 	js.mu.Unlock()
+
+	// This waits for the Raft lock, so don't do so under the JS lock.
+	if member != nil {
+		member.SetScaleUp(false)
+	}
 
 	acc, err := s.lookupOrFetchAccount(accName, isMember)
 	if err != nil {
@@ -6945,12 +6968,13 @@ func (js *jetStream) processUpdateStreamAssignment(sa *streamAssignment) {
 	}
 
 	// Copy over private existing state from former SA.
+	var member RaftNode // Set if the assignment names us a member of the group we already run.
 	if sa.Group != nil {
 		sa.Group.node = osa.Group.node
 		sa.Group.migration = osa.Group.migration
 		// The assignment naming us a member lifts scale up, also when there's no leader to do so.
 		if node := sa.Group.node; node != nil && isMember && !sa.Group.isScaleUpPeer(ourID, false) {
-			node.SetScaleUp(false)
+			member = node
 		}
 	}
 	sa.consumers = osa.consumers
@@ -7005,6 +7029,11 @@ func (js *jetStream) processUpdateStreamAssignment(sa *streamAssignment) {
 		return
 	}
 	js.mu.Unlock()
+
+	// This waits for the Raft lock, so don't do so under the JS lock.
+	if member != nil {
+		member.SetScaleUp(false)
+	}
 
 	acc, err := s.lookupOrFetchAccount(accName, isMember)
 	if err != nil {
@@ -7517,12 +7546,11 @@ func (js *jetStream) processStreamRemoval(sa *streamAssignment) {
 	// Check if we already have this assigned.
 	accStreams := cc.streams[accName]
 	needDelete := accStreams != nil && accStreams[stream] != nil
+	var node RaftNode
 	if needDelete {
 		osa := accStreams[stream]
-		if osa.Group != nil && osa.Group.node != nil {
-			// Check if we were leader of a node that was already deleted
-			n := osa.Group.node
-			wasLeader = wasLeader || (n.IsDeleted() && n.GroupLeader() == n.ID())
+		if osa.Group != nil {
+			node = osa.Group.node
 		}
 		if osa.unsupported != nil {
 			osa.unsupported.closeInfoSub(js.srv)
@@ -7544,6 +7572,12 @@ func (js *jetStream) processStreamRemoval(sa *streamAssignment) {
 	}
 	cc.removeInflightStreamProposal(accName, sa.Config.Name)
 	js.mu.Unlock()
+
+	// Check if we were leader of a node that was already deleted.
+	// This waits for the Raft lock, so don't do so under the JS lock.
+	if node != nil {
+		wasLeader = wasLeader || (node.IsDeleted() && node.GroupLeader() == node.ID())
+	}
 
 	// During initial/startup recovery we'll not have registered the stream assignment,
 	// but might have recovered the stream from disk. We'll need to make sure that we only
@@ -7700,6 +7734,8 @@ func (js *jetStream) processConsumerAssignment(ca *consumerAssignment) {
 
 	// Track if this existed already.
 	var wasExisting bool
+	// Set if the assignment names us a member of the group we already run.
+	var member RaftNode
 
 	// Check if we have an existing consumer assignment.
 	if sa.consumers == nil {
@@ -7714,7 +7750,7 @@ func (js *jetStream) processConsumerAssignment(ca *consumerAssignment) {
 			ca.Group.migration = oca.Group.migration
 			// The assignment naming us a member lifts scale up, also when there's no leader to do so.
 			if node := ca.Group.node; node != nil && isMember && !ca.Group.isScaleUpPeer(ourID, false) {
-				node.SetScaleUp(false)
+				member = node
 			}
 		}
 		if oca.hasResponded() {
@@ -7782,6 +7818,11 @@ func (js *jetStream) processConsumerAssignment(ca *consumerAssignment) {
 		return
 	}
 	js.mu.Unlock()
+
+	// This waits for the Raft lock, so don't do so under the JS lock.
+	if member != nil {
+		member.SetScaleUp(false)
+	}
 
 	acc, err := s.lookupOrFetchAccount(accName, isMember)
 	if err != nil {
@@ -9282,42 +9323,26 @@ func (o *consumer) isMigrating() bool {
 	o.mu.RUnlock()
 
 	js.mu.RLock()
-	defer js.mu.RUnlock()
-
 	// During migration we will always be R>1, even when we start R1.
 	// So if we do not have a group or node, we know we are not migrating.
 	if ca == nil || ca.Group == nil || ca.Group.node == nil {
+		js.mu.RUnlock()
 		return false
 	}
 	if ca.Group.Desired != nil {
+		js.mu.RUnlock()
 		return true
 	}
 	// Use the stream assignment, it carries the target config, while the running stream
 	// still reports the origin retention until the change is applied.
-	sa := js.streamAssignment(ca.Client.serviceAccount(), ca.Stream)
-	if sa == nil || sa.Config == nil {
-		return false
+	var replicas int
+	if sa := js.streamAssignment(ca.Client.serviceAccount(), ca.Stream); sa != nil && sa.Config != nil {
+		replicas = ca.targetReplicas(sa.Config)
 	}
-	replicas := ca.targetReplicas(sa.Config)
-	if replicas == 0 {
-		return false
-	}
-	// Without desired state, more peers than replicas is a legacy move left to finish.
-	// Fewer is under-replicated, healed by the meta leader; migrating would never converge.
-	if len(ca.Group.Peers) > replicas {
-		return true
-	}
-	// Final sanity check is that the actual peer set equals the one in the assignment.
-	peers := ca.Group.node.PeerNames()
-	if len(peers) > replicas {
-		return true
-	}
-	for _, peer := range ca.Group.Peers {
-		if !slices.Contains(peers, peer) {
-			return true
-		}
-	}
-	return false
+	node, assigned := ca.Group.node, copyStrings(ca.Group.Peers)
+	js.mu.RUnlock()
+
+	return replicas != 0 && hasPeersToMigrate(node, assigned, replicas)
 }
 
 func (js *jetStream) applyConsumerEntries(o *consumer, ce *CommittedEntry) error {

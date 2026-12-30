@@ -14372,3 +14372,167 @@ func TestJetStreamClusterConsumerInfoDoesNotWaitForRaftGroup(t *testing.T) {
 		require_Equal(t, resp.Name, "BLOCKED")
 	}
 }
+
+// The lock of a Raft group is held during a slow write. Whoever waits for it must not hold the JetStream lock, or all
+// streams and consumers of the server wait too.
+func TestJetStreamClusterJetStreamLockIsFreeDuringWaitForRaftGroup(t *testing.T) {
+	c := createJetStreamClusterExplicit(t, "R3S", 3)
+	defer c.shutdown()
+
+	nc, js := jsClientConnect(t, c.randomServer())
+	defer nc.Close()
+	scfg := &nats.StreamConfig{Name: "TEST", Subjects: []string{"foo"}, Replicas: 3}
+	_, err := js.AddStream(scfg)
+	require_NoError(t, err)
+	ccfg := &nats.ConsumerConfig{Durable: "C", AckPolicy: nats.AckExplicitPolicy}
+	_, err = js.AddConsumer("TEST", ccfg)
+	require_NoError(t, err)
+	c.waitOnConsumerLeader(globalAccountName, "TEST", "C")
+
+	sl, cl := c.streamLeader(globalAccountName, "TEST"), c.consumerLeader(globalAccountName, "TEST", "C")
+	var s *Server
+	for _, s = range c.servers {
+		if s != sl && s != cl {
+			break
+		}
+	}
+	var mset *stream
+	var o *consumer
+	checkFor(t, 10*time.Second, 100*time.Millisecond, func() error {
+		if mset, err = s.globalAccount().lookupStream("TEST"); err != nil {
+			return err
+		}
+		if o = mset.lookupConsumer("C"); o == nil || o.raftNode() == nil || mset.raftNode() == nil {
+			return errors.New("not all assets are running")
+		}
+		return nil
+	})
+
+	for _, test := range []struct {
+		name string
+		node RaftNode
+		in   string
+		do   func() error
+	}{
+		{"StreamMigrating", mset.raftNode(), "(*raft).PeerNames", func() error {
+			mset.isMigrating()
+			return nil
+		}},
+		{"ConsumerMigrating", o.raftNode(), "(*raft).PeerNames", func() error {
+			o.isMigrating()
+			return nil
+		}},
+		{"UpdateConsumer", o.raftNode(), "(*raft).SetScaleUp", func() error {
+			ccfg.Description = "updated"
+			_, err := js.UpdateConsumer("TEST", ccfg)
+			return err
+		}},
+		{"UpdateStream", mset.raftNode(), "(*raft).SetScaleUp", func() error {
+			scfg.Description = "updated"
+			_, err := js.UpdateStream(scfg)
+			return err
+		}},
+		{"AssignStreamAgain", mset.raftNode(), "(*raft).SetScaleUp", func() error {
+			mjs := c.leader().getJetStream()
+			mjs.mu.RLock()
+			defer mjs.mu.RUnlock()
+			cc := mjs.cluster
+			return cc.meta.Propose(cc.term, encodeAddStreamAssignment(mjs.streamAssignment(globalAccountName, "TEST")))
+		}},
+		{"DeleteStream", mset.raftNode(), "(*raft).IsDeleted", func() error {
+			return js.DeleteStream("TEST")
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			node := test.node.(*raft)
+			c.waitOnLeader()
+			checkFor(t, 20*time.Second, 100*time.Millisecond, func() error {
+				if node.Leader() {
+					require_NoError(t, node.StepDown())
+				}
+				if node.State() != Follower || node.Leaderless() {
+					return errors.New("the server doesn't follow another leader yet")
+				}
+				return nil
+			})
+			node.Lock()
+			release := sync.OnceFunc(node.Unlock)
+			defer release()
+			done := make(chan error, 1)
+			go func() { done <- test.do() }()
+			requireWaitsForLock(t, test.in)
+			requireJSLockFree(t, s)
+			release()
+			require_NoError(t, require_ChanRead(t, done, 10*time.Second))
+			checkFor(t, 10*time.Second, 10*time.Millisecond, func() error {
+				if waitsForLock(test.in) {
+					return fmt.Errorf("a goroutine still waits in %s", test.in)
+				}
+				return nil
+			})
+		})
+	}
+}
+
+// The preferred member campaigns once its group is registered. It must not hold the JetStream lock while it waits for the
+// lock of the group, and a group that is stopped meanwhile must not start an election.
+func TestJetStreamClusterJetStreamLockIsFreeBeforeFirstCampaign(t *testing.T) {
+	c := createJetStreamClusterExplicit(t, "R3S", 3)
+	defer c.shutdown()
+
+	s := c.randomServer()
+	js := s.getJetStream()
+	var peers []string
+	for _, s := range c.servers {
+		peers = append(peers, s.Node())
+	}
+
+	var node *raft
+	var created chan error
+	for i := 0; node == nil; i++ {
+		require_True(t, i < 100)
+		rg := &raftGroup{Name: fmt.Sprintf("TEST-%d", i), Peers: peers, Storage: MemoryStorage, Preferred: s.Node()}
+		created = make(chan error, 1)
+		go func() {
+			_, err := js.createRaftGroup(globalAccountName, rg, false, MemoryStorage, pprofLabels{})
+			created <- err
+		}()
+		// Hold the JetStream lock from before the group is registered, so its own lock can be taken before it campaigns.
+		for {
+			js.mu.RLock()
+			if _, ok := js.cluster.creatingRaftGroups[rg.Name]; ok {
+				break
+			}
+			js.mu.RUnlock()
+			if n := s.lookupRaftNode(rg.Name); n != nil {
+				// It was too fast, try again.
+				require_NoError(t, require_ChanRead(t, created, 10*time.Second))
+				n.Delete()
+				rg = nil
+				break
+			}
+			runtime.Gosched()
+		}
+		if rg == nil {
+			continue
+		}
+		unlock := sync.OnceFunc(js.mu.RUnlock)
+		defer unlock()
+		requireWaitsForLock(t, "(*jetStream).createRaftGroup")
+		node = s.lookupRaftNode(rg.Name).(*raft)
+		defer node.Delete()
+		node.Lock()
+		unlock()
+	}
+	release := sync.OnceFunc(node.Unlock)
+	defer release()
+
+	requireWaitsForLock(t, "(*raft).Term")
+	requireJSLockFree(t, s)
+	node.Stop()
+	release()
+	require_NoError(t, require_ChanRead(t, created, 10*time.Second))
+	node.WaitForStop()
+	require_Equal(t, node.State(), Closed)
+	require_Equal(t, node.Term(), 0)
+}
