@@ -15,6 +15,7 @@ package server
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -441,6 +442,7 @@ type consumer struct {
 	// and let ack be processed in priority.
 	awl               int64
 	leader            atomic.Bool
+	deliver           atomic.Pointer[string] // The deliver subject, see deliverSubject.
 	mu                sync.RWMutex
 	js                *jetStream
 	mset              *stream
@@ -1107,6 +1109,28 @@ func (mset *stream) addConsumerWithAssignmentAndMode(config *ConsumerConfig, ona
 
 	if err := checkConsumerCfg(config, srvLim, &cfg, acc, selectedLimits, isRecovering); err != nil {
 		return nil, err
+	}
+	// A push consumer can't deliver to a subject that any stream of the account stores, but one
+	// that already does so can be updated. The meta leader checked a consumer that has an
+	// assignment, and we have to take what it assigned. Standalone, direct and restored
+	// consumers are only checked here.
+	if config.DeliverSubject != _EMPTY_ && ca == nil && !isRecovering {
+		eo := mset.lookupConsumer(cmp.Or(config.Durable, config.Name))
+		if eo == nil || eo.deliverSubject() != config.DeliverSubject {
+			var overlap bool
+			if s.JetStreamIsClustered() {
+				js.mu.RLock()
+				overlap = js.subjectsOverlap(acc.Name, []string{config.DeliverSubject}, nil)
+				js.mu.RUnlock()
+			} else {
+				jsa.mu.RLock()
+				overlap = jsa.subjectsOverlap([]string{config.DeliverSubject}, nil)
+				jsa.mu.RUnlock()
+			}
+			if overlap {
+				return nil, NewJSConsumerDeliverCycleError()
+			}
+		}
 	}
 	sampleFreq := 0
 	if config.SampleFrequency != _EMPTY_ {
@@ -2458,6 +2482,12 @@ func (o *consumer) config() ConsumerConfig {
 	return o.cfg
 }
 
+// deliverSubject returns the deliver subject of a consumer that was added to its stream.
+// Does not wait for the consumer lock, which a busy consumer can hold for long.
+func (o *consumer) deliverSubject() string {
+	return *o.deliver.Load()
+}
+
 // Check if we have hit max deliveries. If so do notification and cleanup.
 // Return whether or not the max was hit.
 // Lock should be held.
@@ -2834,6 +2864,7 @@ func (o *consumer) updateDeliverSubjectLocked(newDeliver string) {
 
 	o.acc.sl.clearNotification(o.dsubj, o.cfg.DeliverGroup, o.inch)
 	o.dsubj, o.cfg.DeliverSubject = newDeliver, newDeliver
+	o.deliver.Store(&newDeliver)
 	// When we register new one it will deliver to update state loop.
 	o.acc.sl.registerNotification(newDeliver, o.cfg.DeliverGroup, o.inch)
 }

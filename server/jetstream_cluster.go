@@ -1253,6 +1253,20 @@ func (js *jetStream) subjectsOverlap(acc string, subjects []string, osa *streamA
 	return false
 }
 
+// takesDeliverSubject checks the assigned push consumers of all streams of the account.
+// Use only for clustered JetStream
+// Read lock should be held.
+func (js *jetStream) takesDeliverSubject(acc string, subjects, old []string) bool {
+	for sa := range js.streamAssignmentsOrInflightSeq(acc) {
+		for ca := range js.consumerAssignmentsOrInflightSeq(acc, sa.Config.Name) {
+			if ca.Config != nil && takesDeliverSubject(ca.Config.DeliverSubject, subjects, old) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (a *Account) getJetStreamFromAccount() (*Server, *jetStream, *jsAccount) {
 	a.mu.RLock()
 	jsa := a.js
@@ -11631,6 +11645,11 @@ func (s *Server) jsClusteredStreamRequest(ci *ClientInfo, acc *Account, subject,
 		s.sendAPIErrResponse(ci, acc, subject, reply, string(rmsg), s.jsonResponse(&resp))
 		return
 	}
+	if self == nil && js.takesDeliverSubject(acc.Name, cfg.Subjects, nil) {
+		resp.Error = NewJSStreamInvalidConfigError(errStreamTakesDeliverSubject)
+		s.sendAPIErrResponse(ci, acc, subject, reply, string(rmsg), s.jsonResponse(&resp))
+		return
+	}
 
 	apiErr = js.jsClusteredStreamLimitsCheck(acc, cfg)
 	// Check for stream limits here before proposing. These need to be tracked from meta layer, not jsa.
@@ -11847,6 +11866,11 @@ func (s *Server) jsClusteredStreamUpdateRequestLocked(ci *ClientInfo, acc *Accou
 	// Check for subject collisions here.
 	if js.subjectsOverlap(acc.Name, newCfg.Subjects, osa) {
 		resp.Error = NewJSStreamSubjectOverlapError()
+		s.sendAPIErrResponse(ci, acc, subject, reply, string(rmsg), s.jsonResponse(&resp))
+		return
+	}
+	if js.takesDeliverSubject(acc.Name, newCfg.Subjects, osa.Config.Subjects) {
+		resp.Error = NewJSStreamInvalidConfigError(errStreamTakesDeliverSubject)
 		s.sendAPIErrResponse(ci, acc, subject, reply, string(rmsg), s.jsonResponse(&resp))
 		return
 	}
@@ -12177,6 +12201,11 @@ func (s *Server) jsClusteredStreamRestoreRequest(
 
 	if sa := js.streamAssignmentOrInflight(ci.serviceAccount(), cfg.Name); sa != nil {
 		resp.Error = NewJSStreamNameExistRestoreFailedError()
+		s.sendAPIErrResponse(ci, acc, subject, reply, string(rmsg), s.jsonResponse(&resp))
+		return
+	}
+	if js.takesDeliverSubject(acc.Name, cfg.Subjects, nil) {
+		resp.Error = NewJSStreamInvalidConfigError(errStreamTakesDeliverSubject)
 		s.sendAPIErrResponse(ci, acc, subject, reply, string(rmsg), s.jsonResponse(&resp))
 		return
 	}
@@ -13063,6 +13092,19 @@ func (s *Server) jsClusteredConsumerRequest(ci *ClientInfo, acc *Account, subjec
 			oname = cfg.Name
 		} else {
 			oname = cfg.Durable
+		}
+	}
+
+	// A push consumer can't deliver to a subject that any stream of the account stores, but one
+	// that already does so can be updated. Checked here only, a replica has to take what the
+	// meta leader assigned.
+	if cfg.DeliverSubject != _EMPTY_ {
+		oca := js.consumerAssignmentOrInflight(acc.Name, stream, oname)
+		if (oca == nil || oca.Config == nil || oca.Config.DeliverSubject != cfg.DeliverSubject) &&
+			js.subjectsOverlap(acc.Name, []string{cfg.DeliverSubject}, nil) {
+			resp.Error = NewJSConsumerDeliverCycleError()
+			s.sendAPIErrResponse(ci, acc, subject, reply, string(msg), s.jsonResponse(&resp))
+			return
 		}
 	}
 

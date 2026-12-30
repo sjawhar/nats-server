@@ -1017,6 +1017,11 @@ func (a *Account) addStreamWithAssignmentAndMode(config *StreamConfig, fsConfig 
 		jsa.mu.Unlock()
 		return nil, NewJSStreamSubjectOverlapError()
 	}
+	// In clustered mode the meta leader checked this, and we have to take what it assigned.
+	if !recovering && !s.JetStreamIsClustered() && jsa.takesDeliverSubject(cfg.Subjects, nil) {
+		jsa.mu.Unlock()
+		return nil, NewJSStreamInvalidConfigError(errStreamTakesDeliverSubject)
+	}
 
 	// Setup the internal clients.
 	c := s.createInternalJetStreamClient()
@@ -1941,6 +1946,30 @@ func (jsa *jsAccount) subjectsOverlap(subjects []string, self *stream) bool {
 	return false
 }
 
+var errStreamTakesDeliverSubject = errors.New("subjects overlap with the deliver subject of a push consumer")
+
+// takesDeliverSubject reports whether the subjects of a stream take a push consumer's deliver
+// subject that its old subjects, if any, did not take.
+func takesDeliverSubject(deliver string, subjects, old []string) bool {
+	collides := func(subj string) bool { return SubjectsCollide(deliver, subj) }
+	return deliver != _EMPTY_ && slices.ContainsFunc(subjects, collides) && !slices.ContainsFunc(old, collides)
+}
+
+// takesDeliverSubject checks the push consumers of all streams.
+// Waits for no stream lock and no consumer lock, since the whole account would wait too.
+// Use only for non-clustered JetStream
+// RLock minimum should be held.
+func (jsa *jsAccount) takesDeliverSubject(subjects, old []string) bool {
+	for _, mset := range jsa.streams {
+		for _, o := range mset.getConsumers() {
+			if takesDeliverSubject(o.deliverSubject(), subjects, old) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // StreamDefaultDuplicatesWindow default duplicates window.
 const StreamDefaultDuplicatesWindow = 2 * time.Minute
 
@@ -2794,6 +2823,10 @@ func (mset *stream) updateWithAdvisory(config *StreamConfig, sendAdvisory bool, 
 	if jsa.subjectsOverlap(cfg.Subjects, mset) {
 		jsa.mu.RUnlock()
 		return NewJSStreamSubjectOverlapError()
+	}
+	if !mset.js.isClustered() && jsa.takesDeliverSubject(cfg.Subjects, ocfg.Subjects) {
+		jsa.mu.RUnlock()
+		return NewJSStreamInvalidConfigError(errStreamTakesDeliverSubject)
 	}
 	jsa.mu.RUnlock()
 
@@ -9237,6 +9270,8 @@ func (mset *stream) setConsumer(o *consumer) {
 		return
 	}
 	mset.consumers[o.name] = o
+	deliver := o.cfg.DeliverSubject
+	o.deliver.Store(&deliver)
 	if o.direct || o.sourcing {
 		mset.sourcingConsumers++
 	}
@@ -9814,6 +9849,14 @@ func (a *Account) RestoreStream(ncfg *StreamConfig, r io.Reader) (*stream, error
 			cfg.ConsumerConfig.Durable = ofi.Name()
 		}
 		obs, err := mset.addConsumer(&cfg.ConsumerConfig)
+		if IsNatsErr(err, JSConsumerDeliverCycleErr) {
+			// Leave this one out rather than lose the stream. Its files have to go as well, since
+			// it would be recovered from them.
+			s.Warnf("Restore of stream '%s > %s' leaves out consumer %q (with interest retention, messages that only it had not read can go with it): %v",
+				a.Name, mset.name(), clientLogText(ofi.Name()), err)
+			os.RemoveAll(filepath.Join(odir, ofi.Name()))
+			continue
+		}
 		if err != nil {
 			mset.stop(true, false)
 			return nil, fmt.Errorf("error restoring consumer [%q]: %v", ofi.Name(), err)

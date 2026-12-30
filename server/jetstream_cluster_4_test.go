@@ -16,6 +16,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"encoding/json"
@@ -13582,5 +13583,437 @@ func TestJetStreamClusterExpectedPerSubjectBlockLoadError(t *testing.T) {
 			}
 		}
 		return nil
+	})
+}
+
+var (
+	errTestDeliverCycle  = NewJSConsumerDeliverCycleError()
+	errTestDeliverStored = errors.New("subjects overlap with the deliver subject of a push consumer")
+)
+
+// Creates or updates a push consumer of the stream, as clients do that don't look for an existing one first.
+func upsertPushConsumer(t *testing.T, nc *nats.Conn, stream string, cfg ConsumerConfig) error {
+	t.Helper()
+	cfg.AckPolicy = AckExplicit
+	if _, apiErr := addConsumerWithError(t, nc, &CreateConsumerRequest{Stream: stream, Config: cfg}); apiErr != nil {
+		return apiErr
+	}
+	return nil
+}
+
+func TestJetStreamClusterDeliverToStoredSubject(t *testing.T) {
+	test := func(t *testing.T, replicas int) {
+		var s *Server
+		if replicas == 1 {
+			s = RunBasicJetStreamServer(t)
+			defer s.Shutdown()
+		} else {
+			c := createJetStreamClusterExplicit(t, "R3S", 3)
+			defer c.shutdown()
+			s = c.randomServer()
+		}
+		nc, js := jsClientConnect(t, s)
+		defer nc.Close()
+
+		addStream := func(name string, subjects ...string) error {
+			_, err := js.AddStream(&nats.StreamConfig{Name: name, Subjects: subjects, Replicas: replicas})
+			return err
+		}
+		updateStream := func(name string, subjects ...string) error {
+			_, err := js.UpdateStream(&nats.StreamConfig{Name: name, Subjects: subjects, Replicas: replicas})
+			return err
+		}
+		deliverTo := func(subject string) error {
+			t.Helper()
+			return upsertPushConsumer(t, nc, "A", ConsumerConfig{Durable: "C", DeliverSubject: subject})
+		}
+		require_NoError(t, addStream("A", "a"))
+		require_NoError(t, addStream("B", "b.>"))
+
+		// The consumer side.
+		require_Error(t, deliverTo("b.1"), errTestDeliverCycle)
+		require_NoError(t, deliverTo("out.1"))
+		require_Error(t, deliverTo("b.1"), errTestDeliverCycle)
+		require_NoError(t, deliverTo("out.2"))
+
+		// The stream side.
+		require_Error(t, addStream("D", "out.2"), errTestDeliverStored)
+		require_Error(t, addStream("D", "out.*"), errTestDeliverStored)
+		require_NoError(t, addStream("D", "out.1"))
+		require_Error(t, updateStream("D", "out.1", "out.2"), errTestDeliverStored)
+		require_NoError(t, updateStream("D", "out.1", "out.3"))
+
+		// Each side is checked against what an update gave to the other.
+		require_Error(t, deliverTo("out.3"), errTestDeliverCycle)
+		require_NoError(t, js.DeleteConsumer("A", "C"))
+		require_NoError(t, updateStream("D", "out.>"))
+	}
+	for _, replicas := range []int{1, 3} {
+		t.Run(fmt.Sprintf("R%d", replicas), func(t *testing.T) { test(t, replicas) })
+	}
+}
+
+func TestJetStreamClusterDeliverToStoredSubjectInflight(t *testing.T) {
+	c := createJetStreamClusterExplicit(t, "R3S", 3)
+	defer c.shutdown()
+	nc, js := jsClientConnect(t, c.randomServer())
+	defer nc.Close()
+
+	for _, name := range []string{"A", "U"} {
+		_, err := js.AddStream(&nats.StreamConfig{Name: name, Subjects: []string{name}, Replicas: 3})
+		require_NoError(t, err)
+	}
+	inbox := nats.NewInbox()
+	sub := natsSubSync(t, nc, inbox)
+	send := func(subject string, req any) {
+		t.Helper()
+		b, err := json.Marshal(req)
+		require_NoError(t, err)
+		require_NoError(t, nc.PublishRequest(subject, inbox, b))
+	}
+	for i := range 40 {
+		subject, consumer := fmt.Sprintf("x.%d", i), fmt.Sprintf("C%d", i)
+		addConsumer := func() {
+			send(fmt.Sprintf(JSApiDurableCreateT, "A", consumer), &CreateConsumerRequest{
+				Stream: "A",
+				Config: ConsumerConfig{Durable: consumer, DeliverSubject: subject, AckPolicy: AckExplicit},
+			})
+		}
+		takeSubject := func() {
+			if i%4 < 2 {
+				name := fmt.Sprintf("S%d", i)
+				send(fmt.Sprintf(JSApiStreamCreateT, name),
+					&StreamConfig{Name: name, Subjects: []string{subject}, Storage: FileStorage, Replicas: 3})
+			} else {
+				send(fmt.Sprintf(JSApiStreamUpdateT, "U"),
+					&StreamConfig{Name: "U", Subjects: []string{"U", subject}, Storage: FileStorage, Replicas: 3})
+			}
+		}
+		// Neither waits for the other's response, so the second finds the first one in flight.
+		if i%2 == 0 {
+			addConsumer()
+			takeSubject()
+		} else {
+			takeSubject()
+			addConsumer()
+		}
+		var refused int
+		for range 2 {
+			var resp ApiResponse
+			require_NoError(t, json.Unmarshal(natsNexMsg(t, sub, 10*time.Second).Data, &resp))
+			if resp.Error != nil {
+				require_Error(t, resp.Error, errTestDeliverCycle, errTestDeliverStored)
+				refused++
+			}
+		}
+		require_Equal(t, refused, 1)
+	}
+}
+
+// A server that is not clustered asks each consumer for its deliver subject.
+func TestJetStreamClusterDeliverToStoredSubjectBusyConsumer(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+	nc, js := jsClientConnect(t, s)
+	defer nc.Close()
+
+	_, err := js.AddStream(&nats.StreamConfig{Name: "A", Subjects: []string{"a"}})
+	require_NoError(t, err)
+	require_NoError(t, upsertPushConsumer(t, nc, "A", ConsumerConfig{Durable: "C", DeliverSubject: "out"}))
+	mset, err := s.globalAccount().lookupStream("A")
+	require_NoError(t, err)
+	o := mset.lookupConsumer("C")
+	require_NotNil(t, o)
+
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	requireNoWait(t, "a new stream", func() error {
+		_, err := js.AddStream(&nats.StreamConfig{Name: "B", Subjects: []string{"b.1"}})
+		return err
+	})
+	requireNoWait(t, "the update of a stream", func() error {
+		_, err := js.UpdateStream(&nats.StreamConfig{Name: "B", Subjects: []string{"b.1", "b.2"}})
+		return err
+	})
+	_, err = js.AddStream(&nats.StreamConfig{Name: "D", Subjects: []string{"out"}})
+	require_Error(t, err, errTestDeliverStored)
+	_, err = js.UpdateStream(&nats.StreamConfig{Name: "B", Subjects: []string{"b.1", "out"}})
+	require_Error(t, err, errTestDeliverStored)
+}
+
+func TestJetStreamClusterDeliverToStoredSubjectDirect(t *testing.T) {
+	test := func(t *testing.T, replicas int) {
+		var s *Server
+		streamLeader := func() *Server { return s }
+		if replicas == 1 {
+			s = RunBasicJetStreamServer(t)
+			defer s.Shutdown()
+		} else {
+			c := createJetStreamClusterExplicit(t, "R3S", 3)
+			defer c.shutdown()
+			s = c.randomServer()
+			streamLeader = func() *Server {
+				c.waitOnStreamLeader(globalAccountName, "A")
+				return c.streamLeader(globalAccountName, "A")
+			}
+		}
+		nc, js := jsClientConnect(t, s)
+		defer nc.Close()
+		for name, subject := range map[string]string{"A": "a", "B": "b.>"} {
+			_, err := js.AddStream(&nats.StreamConfig{Name: name, Subjects: []string{subject}, Replicas: replicas})
+			require_NoError(t, err)
+		}
+
+		mset, err := streamLeader().globalAccount().lookupStream("A")
+		require_NoError(t, err)
+		_, err = mset.addConsumer(&ConsumerConfig{DeliverSubject: "b.1", AckPolicy: AckNone, Direct: true})
+		require_Error(t, err, errTestDeliverCycle)
+		_, err = mset.addConsumer(&ConsumerConfig{DeliverSubject: "out", AckPolicy: AckNone, Direct: true})
+		require_NoError(t, err)
+
+		// Mirrors and sources read with direct consumers.
+		_, err = js.AddStream(&nats.StreamConfig{Name: "M", Mirror: &nats.StreamSource{Name: "A"}, Replicas: replicas})
+		require_NoError(t, err)
+		_, err = js.AddStream(&nats.StreamConfig{Name: "S", Sources: []*nats.StreamSource{{Name: "A"}}, Replicas: replicas})
+		require_NoError(t, err)
+		_, err = js.Publish("a", nil)
+		require_NoError(t, err)
+		checkFor(t, 10*time.Second, 100*time.Millisecond, func() error {
+			for _, name := range []string{"M", "S"} {
+				if si, err := js.StreamInfo(name); err != nil {
+					return err
+				} else if si.State.Msgs != 1 {
+					return fmt.Errorf("expected 1 message in %q, got %d", name, si.State.Msgs)
+				}
+			}
+			return nil
+		})
+	}
+	for _, replicas := range []int{1, 3} {
+		t.Run(fmt.Sprintf("R%d", replicas), func(t *testing.T) { test(t, replicas) })
+	}
+}
+
+func TestJetStreamClusterRestoreConsumerDeliversToStoredSubject(t *testing.T) {
+	test := func(t *testing.T, replicas int, v2 bool) {
+		var s *Server
+		streamLeader := func() *Server { return s }
+		if replicas == 1 {
+			s = RunBasicJetStreamServer(t)
+			defer func() { s.Shutdown() }()
+		} else {
+			c := createJetStreamClusterExplicit(t, "R3S", 3)
+			defer c.shutdown()
+			s = c.randomServer()
+			streamLeader = func() *Server {
+				c.waitOnStreamLeader(globalAccountName, "A")
+				return c.streamLeader(globalAccountName, "A")
+			}
+		}
+		nc, js := jsClientConnect(t, s)
+		defer func() { nc.Close() }()
+
+		_, err := js.AddStream(&nats.StreamConfig{Name: "A", Subjects: []string{"a"}, Replicas: replicas})
+		require_NoError(t, err)
+		for name, deliver := range map[string]string{"GOOD": "out", "BAD": "x.1"} {
+			require_NoError(t, upsertPushConsumer(t, nc, "A", ConsumerConfig{Durable: name, DeliverSubject: deliver}))
+		}
+		for range 5 {
+			_, err = js.Publish("a", nil)
+			require_NoError(t, err)
+		}
+		cfg, state, snapshot := performStreamBackup(t, nc, "A")
+		if !v2 {
+			mset, err := streamLeader().globalAccount().lookupStream("A")
+			require_NoError(t, err)
+			sr, err := mset.store.(*fileStore).Snapshot(5*time.Second, false, true)
+			require_NoError(t, err)
+			snapshot, err = io.ReadAll(sr.Reader)
+			require_NoError(t, err)
+		}
+		require_NoError(t, js.DeleteStream("A"))
+		_, err = js.AddStream(&nats.StreamConfig{Name: "X", Subjects: []string{"x.>"}, Replicas: replicas})
+		require_NoError(t, err)
+
+		require_True(t, performStreamRestore(t, nc, cfg, state, snapshot))
+		check := func() {
+			t.Helper()
+			checkFor(t, 20*time.Second, 100*time.Millisecond, func() error {
+				if si, err := js.StreamInfo("A"); err != nil {
+					return err
+				} else if si.State.Msgs != 5 {
+					return fmt.Errorf("expected 5 messages, got %d", si.State.Msgs)
+				}
+				_, err := js.ConsumerInfo("A", "GOOD")
+				return err
+			})
+			_, err := js.ConsumerInfo("A", "BAD")
+			require_Error(t, err, nats.ErrConsumerNotFound)
+		}
+		check()
+		if replicas > 1 {
+			return
+		}
+		// Its files are gone too, so a restart does not recover it.
+		sd := s.JetStreamConfig().StoreDir
+		nc.Close()
+		s.Shutdown()
+		s.WaitForShutdown()
+		s = RunJetStreamServerOnPort(-1, sd)
+		nc, js = jsClientConnect(t, s)
+		check()
+	}
+	for _, replicas := range []int{1, 3} {
+		for _, v2 := range []bool{false, true} {
+			t.Run(fmt.Sprintf("R%d/V2=%v", replicas, v2), func(t *testing.T) { test(t, replicas, v2) })
+		}
+	}
+}
+
+func TestJetStreamClusterRestoreStreamTakesDeliverSubject(t *testing.T) {
+	test := func(t *testing.T, replicas int) {
+		var s *Server
+		if replicas == 1 {
+			s = RunBasicJetStreamServer(t)
+			defer s.Shutdown()
+		} else {
+			c := createJetStreamClusterExplicit(t, "R3S", 3)
+			defer c.shutdown()
+			s = c.randomServer()
+		}
+		nc, js := jsClientConnect(t, s)
+		defer nc.Close()
+
+		_, err := js.AddStream(&nats.StreamConfig{Name: "X", Subjects: []string{"x.>"}, Replicas: replicas})
+		require_NoError(t, err)
+		cfg, state, snapshot := performStreamBackup(t, nc, "X")
+		require_NoError(t, js.DeleteStream("X"))
+
+		_, err = js.AddStream(&nats.StreamConfig{Name: "A", Subjects: []string{"a"}, Replicas: replicas})
+		require_NoError(t, err)
+		require_NoError(t, upsertPushConsumer(t, nc, "A", ConsumerConfig{Durable: "C", DeliverSubject: "x.1"}))
+
+		if replicas == 1 {
+			_, err = s.globalAccount().RestoreStreamV2(&cfg, bytes.NewReader(snapshot))
+			require_Error(t, err, errTestDeliverStored)
+		} else {
+			// The meta leader refuses it before the snapshot is sent.
+			require_False(t, performStreamRestore(t, nc, cfg, state, snapshot))
+		}
+		_, err = js.StreamInfo("X")
+		require_Error(t, err, nats.ErrStreamNotFound)
+
+		require_NoError(t, js.DeleteConsumer("A", "C"))
+		require_True(t, performStreamRestore(t, nc, cfg, state, snapshot))
+		checkFor(t, 20*time.Second, 100*time.Millisecond, func() error {
+			_, err := js.StreamInfo("X")
+			return err
+		})
+	}
+	for _, replicas := range []int{1, 3} {
+		t.Run(fmt.Sprintf("R%d", replicas), func(t *testing.T) { test(t, replicas) })
+	}
+}
+
+// A consumer that delivers to a stored subject since before this was refused.
+func TestJetStreamClusterKeepsConsumerThatDeliversToStoredSubject(t *testing.T) {
+	check := func(t *testing.T, s *Server, replicas int) {
+		t.Helper()
+		nc, js := jsClientConnect(t, s)
+		defer nc.Close()
+		checkFor(t, 20*time.Second, 100*time.Millisecond, func() error {
+			ci, err := js.ConsumerInfo("A", "C")
+			if err == nil && ci.Config.DeliverSubject != "b.1" {
+				err = fmt.Errorf("expected deliver subject %q, got %q", "b.1", ci.Config.DeliverSubject)
+			}
+			return err
+		})
+		require_NoError(t, upsertPushConsumer(t, nc, "A", ConsumerConfig{Durable: "C", DeliverSubject: "b.1"}))
+		require_NoError(t, upsertPushConsumer(t, nc, "A",
+			ConsumerConfig{Durable: "C", DeliverSubject: "b.1", AckWait: 10 * time.Second}))
+		require_Error(t, upsertPushConsumer(t, nc, "A", ConsumerConfig{Durable: "C", DeliverSubject: "b.2"}), errTestDeliverCycle)
+
+		// The stream that stores it can be updated too.
+		_, err := js.UpdateStream(&nats.StreamConfig{Name: "B", Subjects: []string{"b.>", "c"}, Replicas: replicas})
+		require_NoError(t, err)
+		ci, err := js.ConsumerInfo("A", "C")
+		require_NoError(t, err)
+		require_Equal(t, ci.Config.DeliverSubject, "b.1")
+		require_Equal(t, ci.Config.AckWait, 10*time.Second)
+	}
+	setup := func(t *testing.T, s *Server, replicas int) {
+		t.Helper()
+		nc, js := jsClientConnect(t, s)
+		defer nc.Close()
+		for name, subject := range map[string]string{"A": "a", "B": "b.>"} {
+			_, err := js.AddStream(&nats.StreamConfig{Name: name, Subjects: []string{subject}, Replicas: replicas})
+			require_NoError(t, err)
+		}
+		require_NoError(t, upsertPushConsumer(t, nc, "A", ConsumerConfig{Durable: "C", DeliverSubject: "out"}))
+	}
+
+	t.Run("R1", func(t *testing.T) {
+		s := RunBasicJetStreamServer(t)
+		defer func() { s.Shutdown() }()
+		setup(t, s, 1)
+
+		mset, err := s.globalAccount().lookupStream("A")
+		require_NoError(t, err)
+		o := mset.lookupConsumer("C")
+		require_NotNil(t, o)
+		cfg := o.config()
+		cfg.DeliverSubject = "b.1"
+		require_NoError(t, o.store.UpdateConfig(&cfg))
+
+		sd := s.JetStreamConfig().StoreDir
+		s.Shutdown()
+		s.WaitForShutdown()
+		s = RunJetStreamServerOnPort(-1, sd)
+		check(t, s, 1)
+	})
+
+	t.Run("R3", func(t *testing.T) {
+		c := createJetStreamClusterExplicit(t, "R3S", 3)
+		defer c.shutdown()
+		setup(t, c.randomServer(), 3)
+
+		// Assign it without a request, as a meta leader that does not check would have.
+		sjs := c.leader().getJetStream()
+		sjs.mu.Lock()
+		meta := sjs.cluster.meta
+		ca := sjs.consumerAssignment(globalAccountName, "A", "C")
+		if ca == nil {
+			sjs.mu.Unlock()
+			t.Fatal("consumer is not assigned")
+		}
+		nca, cfg := ca.clone(), *ca.Config
+		cfg.DeliverSubject = "b.1"
+		nca.Config = &cfg
+		err := meta.Propose(meta.Term(), encodeAddConsumerAssignment(nca))
+		sjs.mu.Unlock()
+		require_NoError(t, err)
+
+		// Each replica takes it.
+		checkFor(t, 10*time.Second, 100*time.Millisecond, func() error {
+			for _, s := range c.servers {
+				mset, err := s.globalAccount().lookupStream("A")
+				if err != nil {
+					return err
+				}
+				if o := mset.lookupConsumer("C"); o == nil {
+					return fmt.Errorf("%s has no consumer", s)
+				} else if deliver := o.config().DeliverSubject; deliver != "b.1" {
+					return fmt.Errorf("%s still delivers to %q", s, deliver)
+				}
+			}
+			return nil
+		})
+
+		c.stopAll()
+		c.restartAll()
+		c.waitOnConsumerLeader(globalAccountName, "A", "C")
+		// Only the leader of a stream answers its update.
+		c.waitOnStreamLeader(globalAccountName, "B")
+		check(t, c.randomServer(), 3)
 	})
 }

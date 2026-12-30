@@ -473,6 +473,12 @@ func (a *Account) RestoreStreamV2(ncfg *StreamConfig, r io.Reader) (retMset *str
 			consumer.Durable = name
 		}
 		o, err := mset.addConsumerForRestore(consumer.ConsumerConfig)
+		if IsNatsErr(err, JSConsumerDeliverCycleErr) {
+			// Leave this one out rather than lose the stream.
+			s.Warnf("Restore of stream '%s > %s' leaves out consumer %q (with interest retention, messages that only it had not read can go with it): %v",
+				a.Name, cfg.Name, clientLogText(name), err)
+			continue
+		}
 		if err != nil {
 			return nil, fmt.Errorf("failed to add consumer %q: %w", name, err)
 		}
