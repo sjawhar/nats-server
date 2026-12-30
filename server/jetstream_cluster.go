@@ -119,6 +119,9 @@ type inflightConsumerInfo struct {
 	ops     uint64 // Inflight operations, i.e. inflight consumer creates/updates/deletes.
 	deleted bool   // Whether the consumer has been deleted.
 	*consumerAssignment
+
+	// Refusals of the newest request, which came before we applied it. At most one for each member.
+	early []*consumerAssignmentResult
 }
 
 // Used by the meta leader to count the assets per peer.
@@ -633,6 +636,11 @@ type consumerAssignment struct {
 	catchup     bool // First seen via meta catchup, the raft group still needs empty-log protection.
 	err         error
 	unsupported *unsupportedConsumerAssignment
+	repeated    bool     // A client asked again for this consumer, so it needs an answer of its own.
+	refusals    []string // Members that could not create it for this request. Only the meta leader knows them.
+
+	// Later requests for a consumer that has no leader yet. The first leader answers them too.
+	waiting []*consumerAssignment
 }
 
 func (ca *consumerAssignment) hasResponded() bool {
@@ -681,6 +689,9 @@ func (ca *consumerAssignment) clone() *consumerAssignment {
 		catchup:     ca.catchup,
 		err:         ca.err,
 		unsupported: ca.unsupported,
+		repeated:    ca.repeated,
+		refusals:    ca.refusals,
+		waiting:     ca.waiting,
 	}
 	cca.responded.Store(ca.responded.Load())
 	return cca
@@ -1018,6 +1029,18 @@ func (cc *jetStreamCluster) streamGroupNode(account, stream string) (RaftNode, b
 // assetStartGrace is how long a newly assigned stream or consumer can still be starting.
 // Health checks don't report it as broken during that time.
 const assetStartGrace = 5 * time.Second
+
+// maxWaitingRequests is how many later requests wait for a consumer's first leader. A client that keeps asking
+// has given up on its oldest ones.
+const maxWaitingRequests = 64
+
+// addWaitingRequest returns a new list, since an earlier assignment can still use the old one.
+func addWaitingRequest(waiting []*consumerAssignment, ca *consumerAssignment) []*consumerAssignment {
+	if over := len(waiting) + 1 - maxWaitingRequests; over > 0 {
+		waiting = waiting[over:]
+	}
+	return append(slices.Clip(waiting), ca)
+}
 
 // hasApplied returns whether the group has applied any entries.
 func hasApplied(n RaftNode) bool {
@@ -1803,8 +1826,36 @@ func (cc *jetStreamCluster) trackInflightConsumerProposal(accName, streamName st
 		inflight.deleted = deleted
 		inflight.consumerAssignment = ca
 	} else {
-		consumers[ca.Name] = &inflightConsumerInfo{1, deleted, ca}
+		consumers[ca.Name] = &inflightConsumerInfo{ops: 1, deleted: deleted, consumerAssignment: ca}
 	}
+}
+
+// keepEarlyRefusal keeps a refusal of our newest request for the consumer, until we apply that request ourselves.
+// Lock should be held.
+func (cc *jetStreamCluster) keepEarlyRefusal(result *consumerAssignmentResult) {
+	inflight := cc.inflightConsumers[result.Account][result.Stream][result.Consumer]
+	// A slow member can still refuse an earlier request.
+	if inflight == nil || result.Reply != inflight.Reply || !inflight.Group.isMember(result.Peer) {
+		return
+	}
+	if len(inflight.early) > 0 && inflight.early[0].Reply != result.Reply {
+		inflight.early = nil
+	}
+	if !slices.ContainsFunc(inflight.early, func(r *consumerAssignmentResult) bool { return r.Peer == result.Peer }) {
+		inflight.early = append(inflight.early, result)
+	}
+}
+
+// takeEarlyRefusals returns the kept refusals of the request that we apply now.
+// Lock should be held.
+func (cc *jetStreamCluster) takeEarlyRefusals(accName, streamName string, ca *consumerAssignment) []*consumerAssignmentResult {
+	inflight := cc.inflightConsumers[accName][streamName][ca.Name]
+	if inflight == nil || len(inflight.early) == 0 || inflight.early[0].Reply != ca.Reply {
+		return nil
+	}
+	early := inflight.early
+	inflight.early = nil
+	return early
 }
 
 // Remove the consumer `consumerName` for the `streamName` and account `accName` from the inflight proposals map.
@@ -7668,6 +7719,8 @@ func (js *jetStream) processConsumerAssignment(ca *consumerAssignment) {
 		if oca.hasResponded() {
 			ca.markResponded()
 		}
+		// Only a client brings a new reply, an internal proposal keeps the one it copied.
+		ca.repeated = ca.Reply != _EMPTY_ && ca.Reply != oca.Reply
 		ca.err = oca.err
 
 		// Unsubscribe if it was previously unsupported.
@@ -7693,6 +7746,7 @@ func (js *jetStream) processConsumerAssignment(ca *consumerAssignment) {
 	// Place into our internal map under the stream assignment.
 	// Ok to replace an existing one, we check on process call below.
 	sa.consumers[ca.Name] = ca
+	early := cc.takeEarlyRefusals(accName, stream, ca)
 	cc.removeInflightConsumerProposal(accName, stream, consumerName)
 
 	// If this consumer just finished converging and it was the last one the stream's
@@ -7738,6 +7792,8 @@ func (js *jetStream) processConsumerAssignment(ca *consumerAssignment) {
 					Account:  accName,
 					Stream:   stream,
 					Consumer: consumerName,
+					Reply:    ca.Reply,
+					Peer:     s.Node(),
 					Response: &JSApiConsumerCreateResponse{ApiResponse: ApiResponse{Type: JSApiConsumerCreateResponseType}},
 				}
 				result.Response.Error = NewJSNoAccountError()
@@ -7748,6 +7804,10 @@ func (js *jetStream) processConsumerAssignment(ca *consumerAssignment) {
 			s.Debugf(ll)
 		}
 		return
+	}
+
+	for _, result := range early {
+		js.processConsumerAssignmentResult(acc, result)
 	}
 
 	// Check if this is for us..
@@ -7864,6 +7924,8 @@ type consumerAssignmentResult struct {
 	Account  string                       `json:"account"`
 	Stream   string                       `json:"stream"`
 	Consumer string                       `json:"consumer"`
+	Reply    string                       `json:"reply,omitempty"` // Reply of the refused request. Older servers don't send it.
+	Peer     string                       `json:"peer,omitempty"`  // The server that refused, sent with the reply.
 	Response *JSApiConsumerCreateResponse `json:"response,omitempty"`
 }
 
@@ -7897,6 +7959,8 @@ func (js *jetStream) processClusterCreateConsumer(oca, ca *consumerAssignment, s
 				Account:  ca.Client.serviceAccount(),
 				Stream:   ca.Stream,
 				Consumer: ca.Name,
+				Reply:    ca.Reply,
+				Peer:     s.Node(),
 				Response: &JSApiConsumerCreateResponse{ApiResponse: ApiResponse{Type: JSApiConsumerCreateResponseType}},
 			}
 			result.Response.Error = NewJSStreamNotFoundError()
@@ -7964,6 +8028,8 @@ func (js *jetStream) processClusterCreateConsumer(oca, ca *consumerAssignment, s
 						Account:  accName,
 						Stream:   stream,
 						Consumer: consumer,
+						Reply:    ca.Reply,
+						Peer:     s.Node(),
 						Response: &JSApiConsumerCreateResponse{ApiResponse: ApiResponse{Type: JSApiConsumerCreateResponseType}},
 					}
 					result.Response.Error = NewJSConsumerNameExistError()
@@ -7991,8 +8057,13 @@ func (js *jetStream) processClusterCreateConsumer(oca, ca *consumerAssignment, s
 				cac := ca.clone()
 				cac.Client = oca.Client
 				cac.Reply = oca.Reply
+				if ca.Config.Direct || ca.Config.Sourcing {
+					needsLocalResponse = true
+				} else if ca.Reply != _EMPTY_ && ca.Reply != oca.Reply {
+					// We can't tell whether enough other members created it, so only a leader reports success.
+					cac.waiting = addWaitingRequest(oca.waiting, ca)
+				}
 				cca = cac
-				needsLocalResponse = true
 			}
 			// If we look like we are scaling up (legacy), let's send our current state to the group.
 			sendState = len(ca.Group.Peers) > len(oca.Group.Peers) && ca.Group.Desired == nil && wasLeader && n != nil
@@ -8042,7 +8113,7 @@ func (js *jetStream) processClusterCreateConsumer(oca, ca *consumerAssignment, s
 
 		js.mu.Lock()
 		ca.err = err
-		hasResponded := ca.hasResponded()
+		hasResponded := ca.hasResponded() && !ca.repeated
 
 		// If out of space do nothing for now.
 		if isOutOfSpaceErr(err) {
@@ -8066,6 +8137,8 @@ func (js *jetStream) processClusterCreateConsumer(oca, ca *consumerAssignment, s
 				Account:  ca.Client.serviceAccount(),
 				Stream:   ca.Stream,
 				Consumer: ca.Name,
+				Reply:    ca.Reply,
+				Peer:     s.Node(),
 				Response: &JSApiConsumerCreateResponse{ApiResponse: ApiResponse{Type: JSApiConsumerCreateResponseType}},
 			}
 			result.Response.Error = NewJSConsumerCreateError(err, Unless(err))
@@ -9625,7 +9698,7 @@ func (js *jetStream) processConsumerLeaderChangeWithAssignment(o *consumer, ca *
 	js.mu.RLock()
 	s, account, err := js.srv, ca.Client.serviceAccount(), ca.err
 	client, subject, reply, streamName, consumerName, sourcing := ca.Client, ca.Subject, ca.Reply, ca.Stream, ca.Name, ca.Config.Sourcing
-	hasResponded := ca.markResponded()
+	hasResponded, waiting := ca.markResponded(), ca.waiting
 	// A migration status is only valid for the leader and term that wrote it.
 	clearMigration := ca.Group.migration != nil
 	js.mu.RUnlock()
@@ -9672,6 +9745,15 @@ func (js *jetStream) processConsumerLeaderChangeWithAssignment(o *consumer, ca *
 	}
 
 	var resp = JSApiConsumerCreateResponse{ApiResponse: ApiResponse{Type: JSApiConsumerCreateResponseType}}
+	defer func() {
+		for _, w := range waiting {
+			if resp.Error != nil {
+				s.sendAPIErrResponse(w.Client, acc, w.Subject, w.Reply, _EMPTY_, s.jsonResponse(&resp))
+			} else {
+				s.sendAPIResponse(w.Client, acc, w.Subject, w.Reply, _EMPTY_, s.jsonResponse(&resp))
+			}
+		}
+	}()
 	if err != nil {
 		resp.Error = NewJSConsumerCreateError(err, Unless(err))
 		s.sendAPIErrResponse(client, acc, subject, reply, _EMPTY_, s.jsonResponse(&resp))
@@ -9919,7 +10001,10 @@ func (js *jetStream) processConsumerAssignmentResults(sub *subscription, c *clie
 		// TODO(dlc) - log
 		return
 	}
+	js.processConsumerAssignmentResult(acc, &result)
+}
 
+func (js *jetStream) processConsumerAssignmentResult(acc *Account, result *consumerAssignmentResult) {
 	js.mu.Lock()
 	defer js.mu.Unlock()
 
@@ -9928,15 +10013,44 @@ func (js *jetStream) processConsumerAssignmentResults(sub *subscription, c *clie
 		return
 	}
 
+	// A member that fails to update the consumer still runs it. So this says nothing about the quorum, and the consumer
+	// leader answers for the group.
+	updateFailed := IsNatsErr(result.Response.Error, JSConsumerNameExistErr)
+
+	// The other members don't wait for us. While we still try to create the consumer for one request, they can
+	// already refuse the next one. That counts once we have applied it.
+	if ca := js.consumerAssignment(result.Account, result.Stream, result.Consumer); result.Reply != _EMPTY_ && (ca == nil || result.Reply != ca.Reply) {
+		if !updateFailed {
+			cc.keepEarlyRefusal(result)
+		}
+		return
+	}
+
 	if sa := js.streamAssignment(result.Account, result.Stream); sa != nil && sa.consumers != nil {
-		if ca := sa.consumers[result.Consumer]; ca != nil && !ca.hasResponded() {
+		ca := sa.consumers[result.Consumer]
+		if ca == nil {
+			return
+		}
+		answer := !ca.hasResponded()
+		// Without a reply we can't tell which request was refused, so that only answers a client that still waits.
+		// The same goes for a failed update.
+		if result.Reply != _EMPTY_ && !updateFailed {
+			// A member that restarts can refuse the same request again.
+			if !ca.Group.isMember(result.Peer) || slices.Contains(ca.refusals, result.Peer) {
+				return
+			}
+			ca.refusals = append(slices.Clip(ca.refusals), result.Peer)
+			// True once, when the members that are left are too few for a quorum. Until then the consumer leader answers.
+			lostQuorum := len(ca.refusals) == len(ca.Group.Peers)-len(ca.Group.Peers)/2
+			answer = lostQuorum && (ca.repeated || answer)
+		}
+		if answer {
 			js.srv.sendAPIErrResponse(ca.Client, acc, ca.Subject, ca.Reply, _EMPTY_, s.jsonResponse(result.Response))
 			ca.markResponded()
 
 			// Check if this failed.
-			// TODO(dlc) - Could have mixed results, should track per peer.
 			// Make sure this is recent response.
-			if result.Response.Error != nil && result.Response.Error != NewJSConsumerNameExistError() && time.Since(ca.Created) < 2*time.Second {
+			if result.Response.Error != nil && !updateFailed && time.Since(ca.Created) < 2*time.Second {
 				// Do not list in consumer names/lists.
 				s.Warnf("Consumer assignment for '%s > %s > %q' rejected by assigned member: %q", ca.Client.serviceAccount(), ca.Stream, clientLogText(ca.Name), clientLogText(result.Response.Error.Error()))
 				ca.err = NewJSClusterNotAssignedError()

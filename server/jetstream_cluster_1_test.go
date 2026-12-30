@@ -11022,6 +11022,20 @@ func TestJetStreamClusterProcessStreamAssignmentResultsRetry(t *testing.T) {
 	require_True(t, reassigning)
 }
 
+// A consumer can stay without a leader for days while its client asks again and again.
+func TestJetStreamClusterWaitingRequestsAreBounded(t *testing.T) {
+	var waiting []*consumerAssignment
+	for i := range 3 * maxWaitingRequests {
+		waiting = addWaitingRequest(waiting, &consumerAssignment{Reply: fmt.Sprintf("%d", i)})
+	}
+	if len(waiting) != maxWaitingRequests {
+		t.Fatalf("WAITING_BOUND: %d requests wait, and the limit is %d", len(waiting), maxWaitingRequests)
+	}
+	for i, ca := range waiting {
+		require_Equal(t, ca.Reply, fmt.Sprintf("%d", 2*maxWaitingRequests+i))
+	}
+}
+
 func TestJetStreamClusterProcessConsumerAssignmentResults(t *testing.T) {
 	c := createJetStreamClusterExplicit(t, "R3S", 3)
 	defer c.shutdown()
