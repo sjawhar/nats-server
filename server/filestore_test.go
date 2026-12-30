@@ -10748,10 +10748,10 @@ func TestFileStoreLastSeqPSIMLastBlockUpdateAfterStore(t *testing.T) {
 
 				// A scan would now find the last "foo.a" in 1.blk, and defer moving lblk there.
 				fs.mu.RLock()
-				mb, lmbi := fs.bim[1], fs.lmb.index
+				mb, lmb := fs.bim[1], fs.lmb
 				fs.mu.RUnlock()
 				require_NotNil(t, mb)
-				require_Equal(t, lmbi, 4)
+				require_Equal(t, lmb.index, 4)
 
 				// A new "foo.a" goes into the last block before the deferred update.
 				if test.truncate {
@@ -10778,7 +10778,7 @@ func TestFileStoreLastSeqPSIMLastBlockUpdateAfterStore(t *testing.T) {
 				}
 
 				// The deferred update must not move lblk below the new message.
-				fs.updateLastBlock(filter, subjectHasWildcard(filter), 1, mb, lmbi)
+				fs.updateLastBlock(filter, subjectHasWildcard(filter), 1, mb, lmb)
 				fs.mu.RLock()
 				info, ok := fs.psim.Find([]byte("foo.a"))
 				fs.mu.RUnlock()
@@ -10789,6 +10789,79 @@ func TestFileStoreLastSeqPSIMLastBlockUpdateAfterStore(t *testing.T) {
 				require_Equal(t, lseq, seq)
 			})
 		}
+	}
+}
+
+// The deferred update of a lookup runs only after a truncate, and after the store has filled as many blocks again.
+func TestFileStoreLastSeqPSIMLastBlockUpdateAfterTruncate(t *testing.T) {
+	for _, filter := range []string{"foo.a", "foo.*"} {
+		t.Run(filter, func(t *testing.T) {
+			fcfg := FileStoreConfig{StoreDir: t.TempDir()}
+			cfg := StreamConfig{Name: "zzz", Subjects: []string{"foo.*", "bar"}, Storage: FileStorage}
+			fs, err := newFileStore(fcfg, cfg)
+			require_NoError(t, err)
+			defer func() { fs.Stop() }()
+
+			store := func(subj string) uint64 {
+				seq, _, err := fs.StoreMsg(subj, nil, nil, 0)
+				require_NoError(t, err)
+				return seq
+			}
+			newBlock := func() {
+				fs.mu.Lock()
+				defer fs.mu.Unlock()
+				_, err := fs.newMsgBlockForWrite()
+				require_NoError(t, err)
+			}
+
+			// 1.blk
+			store("foo.a")
+			newBlock()
+			// 2.blk
+			keep := store("bar")
+			newBlock()
+			// 3.blk, where "foo.a" goes again.
+			gone := store("foo.a")
+			store("bar")
+			newBlock()
+			// 4.blk
+			store("bar")
+			_, err = fs.RemoveMsg(gone)
+			require_NoError(t, err)
+
+			// A scan would now find the last "foo.a" in 1.blk, and defer moving lblk there.
+			fs.mu.RLock()
+			mb, lmb := fs.bim[1], fs.lmb
+			fs.mu.RUnlock()
+			require_NotNil(t, mb)
+			require_Equal(t, lmb.index, 4)
+
+			// The truncate goes below 3.blk, and a new "foo.a" is stored in a block before the one that was the last.
+			require_NoError(t, fs.Truncate(keep))
+			newBlock()
+			seq := store("foo.a")
+			fs.mu.RLock()
+			index := fs.lmb.index
+			fs.mu.RUnlock()
+			require_LessThan(t, index, lmb.index)
+			for next := index; next < lmb.index; next++ {
+				newBlock()
+				store("bar")
+			}
+
+			fs.updateLastBlock(filter, subjectHasWildcard(filter), 1, mb, lmb)
+			lseq, err := fs.LoadLastSeq(filter)
+			require_NoError(t, err)
+			require_Equal(t, lseq, seq)
+
+			// Also if the store has to look for it in the blocks, as after a start.
+			require_NoError(t, fs.Stop())
+			fs, err = newFileStore(fcfg, cfg)
+			require_NoError(t, err)
+			lseq, err = fs.LoadLastSeq(filter)
+			require_NoError(t, err)
+			require_Equal(t, lseq, seq)
+		})
 	}
 }
 

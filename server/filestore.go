@@ -10200,7 +10200,7 @@ func (fs *fileStore) lastSeqLocked(subj string) (*msgBlock, uint64, error) {
 		full := info != nil && fs.cfg.MaxMsgsPer > 0 && info.total >= uint64(fs.cfg.MaxMsgsPer)
 		if mb, l := fs.knownLastSeq(info); l > 0 && !full {
 			if mb.index < stop {
-				go fs.updateLastBlock(subj, wc, mb.index, mb, fs.lmb.index)
+				go fs.updateLastBlock(subj, wc, mb.index, mb, fs.lmb)
 			}
 			return mb, l, nil
 		}
@@ -10249,7 +10249,7 @@ func (fs *fileStore) lastSeqLocked(subj string) (*msgBlock, uint64, error) {
 			// The last match is below lblk, since lblk isn't moved down when messages are removed.
 			// We may only hold the read lock, so update in a go routine to acquire the write lock.
 			if i < start {
-				go fs.updateLastBlock(subj, wc, i, mb, fs.lmb.index)
+				go fs.updateLastBlock(subj, wc, i, mb, fs.lmb)
 			}
 			if info != nil {
 				atomic.StoreUint64(&info.last, l)
@@ -10280,18 +10280,19 @@ func (fs *fileStore) knownLastSeq(info *psi) (*msgBlock, uint64) {
 }
 
 // updateLastBlock moves lblk down to index i for subjects matching the filter.
-// mb is the block at index i that holds the last match, and lmbi was the last block's index then.
-func (fs *fileStore) updateLastBlock(filter string, wc bool, i uint32, mb *msgBlock, lmbi uint32) {
+// mb is the block at index i that holds the last match, and last was the last block then.
+func (fs *fileStore) updateLastBlock(filter string, wc bool, i uint32, mb, last *msgBlock) {
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
 	// The update runs after the scan, so block i could be removed by now.
-	if fs.bim[i] != mb || fs.lmb == nil {
+	// A truncate can have removed the last block, too. Then an earlier one was the last again, or a new one took its
+	// index, and any of them can hold a match stored since. The next lookup scans again.
+	if fs.bim[i] != mb || fs.lmb == nil || fs.bim[last.index] != last {
 		return
 	}
 	// Only the last block receives messages, so only it can hold matches stored since.
-	// A truncate can make an earlier block the last one, so check from the lowest of both.
 	bfilter := stringToBytes(filter)
-	for idx := max(min(lmbi, fs.lmb.index), i+1); idx <= fs.lmb.index; idx++ {
+	for idx := max(last.index, i+1); idx <= fs.lmb.index; idx++ {
 		lmb := fs.bim[idx]
 		if lmb == nil {
 			continue
