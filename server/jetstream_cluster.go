@@ -9396,9 +9396,7 @@ func (js *jetStream) applyConsumerMsgOpLocked(o *consumer, buf []byte) (afterUnl
 		if o.dseq == 0 {
 			o.dseq = 1
 		}
-		if o.store != nil {
-			o.store.UpdateStarting(sseq - 1)
-		}
+		o.applySkipped(sseq)
 	case resetSeqOp:
 		sseq, reply, err := decodeResetUpdate(buf[1:])
 		if err != nil {

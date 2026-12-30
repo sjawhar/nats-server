@@ -2997,6 +2997,18 @@ func (o *consumer) updateSkipped(seq uint64) {
 	o.propose(b[:])
 }
 
+// applySkipped stores that the consumer has been past all messages below seq.
+// Lock should be held.
+func (o *consumer) applySkipped(seq uint64) {
+	if o.store != nil {
+		o.store.UpdateStarting(seq - 1)
+	}
+	// The store moves its ack floor along then. An info request can tell that one, and a reset to the ack floor uses ours.
+	if o.cfg.AckPolicy == AckNone {
+		o.asflr = max(o.asflr, seq-1)
+	}
+}
+
 // resetRequest tracks a reset request that still needs to be responded to
 // once the reset has been applied.
 type resetRequest struct {
@@ -5149,8 +5161,18 @@ var (
 	errNoInterest    = errors.New("consumer requires interest for delivery subject when ephemeral")
 )
 
+const (
+	// A search for the next message holds the consumer's lock, which info requests, updates and the replicated
+	// deliveries and acks wait for. After this time it lets them go first.
+	maxSearchTime = 100 * time.Millisecond
+	// Some of them take the lock many times in a row, and each time would wait for a whole part of the search if that
+	// went on at once.
+	searchPauseTime = 10 * time.Millisecond
+)
+
 // Get next available message from underlying store.
 // Is partition aware and redeliver aware.
+// Returns errSearchPaused if there can be one, but the search for it has to go on later.
 // Lock should be held.
 func (o *consumer) getNextMsg() (*jsPubMsg, uint64, error) {
 	if o.mset == nil || o.mset.store == nil {
@@ -5241,15 +5263,22 @@ func (o *consumer) getNextMsg() (*jsPubMsg, uint64, error) {
 
 	// Grab next message applicable to us.
 	filters, subjf, fseq := o.filters, o.subjf, o.sseq
+	filter, wc := _EMPTY_, false
+	if filters == nil && len(subjf) > 0 { // Means single filtered subject since o.filters means > 1.
+		filter, wc = subjf[0].subject, subjf[0].hasWildcard
+	}
+	// Only a file store has blocks to read in, and so a search that takes long and a place to pause it.
+	fs, isFile := o.mset.store.(*fileStore)
 	// Check if we are multi-filtered or not.
-	if filters != nil {
+	switch {
+	case filters != nil && isFile:
+		sm, sseq, err = fs.loadNextMsgMulti(filters, fseq, &pmsg.StoreMsg, maxSearchTime)
+	case filters != nil:
 		sm, sseq, err = o.mset.store.LoadNextMsgMulti(filters, fseq, &pmsg.StoreMsg)
-	} else if len(subjf) > 0 { // Means single filtered subject since o.filters means > 1.
-		filter, wc := subjf[0].subject, subjf[0].hasWildcard
+	case isFile:
+		sm, sseq, err = fs.loadNextMsg(filter, wc, fseq, &pmsg.StoreMsg, maxSearchTime)
+	default:
 		sm, sseq, err = o.mset.store.LoadNextMsg(filter, wc, fseq, &pmsg.StoreMsg)
-	} else {
-		// No filter here.
-		sm, sseq, err = o.mset.store.LoadNextMsg(_EMPTY_, false, fseq, &pmsg.StoreMsg)
 	}
 	var found uint64
 	if sm != nil {
@@ -5265,8 +5294,12 @@ func (o *consumer) getNextMsg() (*jsPubMsg, uint64, error) {
 	if sseq >= o.sseq {
 		// If we are moving step by step then sseq == o.sseq.
 		// If we have jumped we should update skipped for other replicas.
-		if sseq != o.sseq && err == ErrStoreEOF {
+		if sseq != o.sseq && (err == ErrStoreEOF || err == errSearchPaused) {
 			o.updateSkipped(sseq + 1)
+		}
+		if err == errSearchPaused && !o.isClustered() {
+			// Filters can change during the pause. New ones count from here on, and a restart must not go back behind that.
+			o.applySkipped(sseq + 1)
 		}
 		o.sseq = sseq + 1
 	}
@@ -5369,7 +5402,8 @@ func (o *consumer) processWaiting(eos bool) (int, int, int, time.Time) {
 
 // Will check to make sure those waiting still have registered interest.
 func (o *consumer) checkWaitingForInterest() bool {
-	o.processWaiting(true)
+	// Only the delivery loop knows whether the stream has ended. It can be in the middle of a search now.
+	o.processWaiting(false)
 	return o.waiting.len() > 0
 }
 
@@ -5638,7 +5672,8 @@ func (o *consumer) loopAndGatherMsgs(qch chan struct{}) {
 		o.mu.Lock()
 
 		// consumer is closed when mset is set to nil.
-		if o.closed || o.mset == nil {
+		// If we waited for the lock while we lost the lead, the next leader delivers from here on.
+		if o.closed || o.mset == nil || o.qch != qch {
 			o.mu.Unlock()
 			return
 		}
@@ -5672,6 +5707,16 @@ func (o *consumer) loopAndGatherMsgs(qch chan struct{}) {
 		if o.closed || o.mset == nil {
 			o.mu.Unlock()
 			return
+		}
+
+		if err == errSearchPaused {
+			o.mu.Unlock()
+			select {
+			case <-qch:
+				return
+			case <-time.After(searchPauseTime):
+			}
+			continue
 		}
 
 		// On error either wait or return.

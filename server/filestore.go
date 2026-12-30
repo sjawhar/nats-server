@@ -10377,6 +10377,9 @@ type blockWalk struct {
 	next uint64 // Sequences below this have been scanned, can be moved forward to skip ahead.
 	last uint64 // Once the walk is done, the last sequence that is safe to report as scanned.
 	stop bool   // Once the walk is done, whether it ended because the store closes.
+
+	maxTime time.Duration // If set, the walk pauses at the end of a block after this time.
+	paused  bool          // Once the walk is done, whether it has paused before w.next.
 }
 
 // Yields the blocks holding sequences from w.next onwards, along with the sequence to scan each from.
@@ -10384,6 +10387,7 @@ type blockWalk struct {
 func (w *blockWalk) blocks() iter.Seq2[*msgBlock, uint64] {
 	return func(yield func(*msgBlock, uint64) bool) {
 		fs := w.fs
+		var began time.Time
 		fs.mu.RLock()
 		// A store that closes closes its blocks first, and a closed block's messages look removed.
 		for !fs.closing && !fs.isClosed() {
@@ -10397,6 +10401,14 @@ func (w *blockWalk) blocks() iter.Seq2[*msgBlock, uint64] {
 			w.next = max(w.next, atomic.LoadUint64(&mb.last.seq)+1)
 			fs.mu.RUnlock()
 			if !yield(mb, from) {
+				return
+			}
+			// The first block doesn't count. A search asks the subject index after it, which can take as long, and a
+			// search that goes on after a pause does so again.
+			if began.IsZero() {
+				began = time.Now()
+			} else if w.maxTime > 0 && time.Since(began) >= w.maxTime {
+				w.paused = true
 				return
 			}
 			// Stand behind whoever holds the store's lock before the next block, as countBlocks does.
@@ -10426,14 +10438,19 @@ func (w *blockWalk) canSkip(mb *msgBlock) (int, bool) {
 
 // LoadNextMsgMulti will find the next message matching any entry in the sublist.
 func (fs *fileStore) LoadNextMsgMulti(sl *gsl.SimpleSublist, start uint64, smp *StoreMsg) (sm *StoreMsg, skip uint64, err error) {
+	return fs.loadNextMsgMulti(sl, start, smp, 0)
+}
+
+// loadNextMsgMulti is LoadNextMsgMulti with a pause after maxTime, if that is set. See errSearchPaused.
+func (fs *fileStore) loadNextMsgMulti(sl *gsl.SimpleSublist, start uint64, smp *StoreMsg, maxTime time.Duration) (sm *StoreMsg, skip uint64, err error) {
 	if fs.isClosed() {
 		return nil, 0, ErrStoreClosed
 	}
 	if sl == nil || sl.MatchesFullWildcard() {
-		return fs.LoadNextMsg(_EMPTY_, false, start, smp)
+		return fs.loadNextMsg(_EMPTY_, false, start, smp, maxTime)
 	}
 	if filter, ok := sl.MatchesSingleFilter(); ok {
-		return fs.LoadNextMsg(filter, subjectHasWildcard(filter), start, smp)
+		return fs.loadNextMsg(filter, subjectHasWildcard(filter), start, smp, maxTime)
 	}
 	fs.mu.RLock()
 
@@ -10476,7 +10493,7 @@ func (fs *fileStore) LoadNextMsgMulti(sl *gsl.SimpleSublist, start uint64, smp *
 
 	fs.mu.RUnlock()
 
-	w := blockWalk{fs: fs, next: start}
+	w := blockWalk{fs: fs, next: start, maxTime: maxTime}
 	first := true
 	for mb, from := range w.blocks() {
 		if sm, expireOk, err := mb.firstMatchingMulti(sl, from, smp); err == nil {
@@ -10518,10 +10535,18 @@ func (fs *fileStore) LoadNextMsgMulti(sl *gsl.SimpleSublist, start uint64, smp *
 	if w.stop {
 		return nil, 0, ErrStoreClosed
 	}
+	if w.paused {
+		return nil, w.next - 1, errSearchPaused
+	}
 	return nil, w.last, ErrStoreEOF
 }
 
 func (fs *fileStore) LoadNextMsg(filter string, wc bool, start uint64, sm *StoreMsg) (*StoreMsg, uint64, error) {
+	return fs.loadNextMsg(filter, wc, start, sm, 0)
+}
+
+// loadNextMsg is LoadNextMsg with a pause after maxTime, if that is set. See errSearchPaused.
+func (fs *fileStore) loadNextMsg(filter string, wc bool, start uint64, sm *StoreMsg, maxTime time.Duration) (*StoreMsg, uint64, error) {
 	if fs.isClosed() {
 		return nil, 0, ErrStoreClosed
 	}
@@ -10561,7 +10586,7 @@ func (fs *fileStore) LoadNextMsg(filter string, wc bool, start uint64, sm *Store
 	preferLinearScan := wc && len(subjs) == 1 && subjs[0] == filter
 	fs.mu.RUnlock()
 
-	w := blockWalk{fs: fs, next: start}
+	w := blockWalk{fs: fs, next: start, maxTime: maxTime}
 	first := true
 	for mb, from := range w.blocks() {
 		if sm, expireOk, err := mb.firstMatching(filter, wc, preferLinearScan, from, sm); err == nil {
@@ -10609,6 +10634,9 @@ func (fs *fileStore) LoadNextMsg(filter string, wc bool, start uint64, sm *Store
 	}
 	if w.stop {
 		return nil, 0, ErrStoreClosed
+	}
+	if w.paused {
+		return nil, w.next - 1, errSearchPaused
 	}
 	return nil, w.last, ErrStoreEOF
 }

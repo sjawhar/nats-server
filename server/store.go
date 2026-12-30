@@ -71,6 +71,10 @@ var (
 	ErrStoreOldUpdate = errors.New("old update ignored")
 )
 
+// errSearchPaused ends a search that has taken its time. The sequence that comes with it has been searched, and the
+// next search can go on after it.
+var errSearchPaused = errors.New("search paused")
+
 // errSearchStopped tells where a search has met err. The sequence that LoadNextMsg returns can't tell it, since a
 // consumer goes on behind that one whatever the error is, and would skip the messages that could not be read.
 type errSearchStopped struct {
