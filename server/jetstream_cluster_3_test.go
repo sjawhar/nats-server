@@ -8744,9 +8744,11 @@ func TestJetStreamClusterScaleDownWaitsForMonitorRoutineQuit(t *testing.T) {
 	o.mu.RUnlock()
 	require_True(t, inMonitor)
 	o.monitorMu.Lock()
-	wg := &o.monitorWg
-	wg.Add(1)
+	o.monitorWg.Add(1)
 	o.monitorMu.Unlock()
+	// If the test fails before it calls this, the shutdown would wait forever.
+	monitorDone := sync.OnceFunc(o.monitorWg.Done)
+	defer monitorDone()
 
 	// The monitor routine should stop.
 	ccfg.Replicas = 1
@@ -8765,7 +8767,7 @@ func TestJetStreamClusterScaleDownWaitsForMonitorRoutineQuit(t *testing.T) {
 	require_NotNil(t, mset.lookupConsumer("CONSUMER"))
 
 	// Simulate the monitor routine being done now and the consumer being removed.
-	wg.Done()
+	monitorDone()
 	checkFor(t, 2*time.Second, 200*time.Millisecond, func() error {
 		if mset.lookupConsumer("CONSUMER") != nil {
 			return errors.New("consumer still exists")
@@ -8786,9 +8788,10 @@ func TestJetStreamClusterScaleDownWaitsForMonitorRoutineQuit(t *testing.T) {
 	mset.mu.RUnlock()
 	require_True(t, inMonitor)
 	mset.monitorMu.Lock()
-	wg = &mset.monitorWg
-	wg.Add(1)
+	mset.monitorWg.Add(1)
 	mset.monitorMu.Unlock()
+	monitorDone = sync.OnceFunc(mset.monitorWg.Done)
+	defer monitorDone()
 
 	// The monitor routine should stop.
 	scfg.Replicas = 1
@@ -8808,7 +8811,7 @@ func TestJetStreamClusterScaleDownWaitsForMonitorRoutineQuit(t *testing.T) {
 	require_NoError(t, err)
 
 	// Simulate the monitor routine being done now and the stream being removed.
-	wg.Done()
+	monitorDone()
 	checkFor(t, 2*time.Second, 200*time.Millisecond, func() error {
 		_, err = sf.globalAccount().lookupStream("TEST")
 		if !errors.Is(err, NewJSStreamNotFoundError()) {
@@ -8858,9 +8861,11 @@ func TestJetStreamClusterConsumerRemapWaitsForMonitorRoutineQuit(t *testing.T) {
 	o.mu.RUnlock()
 	require_True(t, inMonitor)
 	o.monitorMu.Lock()
-	wg := &o.monitorWg
-	wg.Add(1)
+	o.monitorWg.Add(1)
 	o.monitorMu.Unlock()
+	// If the test fails before it calls this, the shutdown would wait forever.
+	monitorDone := sync.OnceFunc(o.monitorWg.Done)
+	defer monitorDone()
 
 	// Simulate a consumer Raft group remapping that has been collapsed down into just a single update.
 	// Instead of one update to R1 and then to R3, it's just one update straight to the new R3 group.
@@ -8890,7 +8895,7 @@ func TestJetStreamClusterConsumerRemapWaitsForMonitorRoutineQuit(t *testing.T) {
 	require_Equal(t, rn.State(), Closed)
 
 	// Simulate the monitor routine being done now and the new monitor routine being started.
-	wg.Done()
+	monitorDone()
 	checkFor(t, 2*time.Second, 200*time.Millisecond, func() error {
 		o.mu.RLock()
 		defer o.mu.RUnlock()
